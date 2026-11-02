@@ -7,10 +7,11 @@ document began as a code-reading analysis at commit `091e495`; the table of
 expected behavior below is still from that reading unless a result says
 otherwise.
 
-Windows follows the macOS approach: Rust and Slint everywhere, and native
-platform services behind the existing `cfg`-gated adapters. Linux and macOS
-behavior must not change. Every Windows adaptation stays scoped to
-`target_os = "windows"`.
+Windows is an active target, starting at Windows 10 on x64; ARM64 is
+[phase 5](#phased-plan). It follows the macOS approach: Rust and Slint
+everywhere, and native platform services behind the existing `cfg`-gated
+adapters. Linux and macOS behavior must not change. Every Windows adaptation
+stays scoped to `target_os = "windows"`.
 
 ## Readiness summary
 
@@ -342,14 +343,23 @@ Each phase ends with recorded evidence, as on the other platforms.
 | 2. Audio | WASAPI playback, Opus/Ogg, voice recording, device settings, call audio | The voice-message and call checks from [voice messages](voice-messages.md) and [audio calling](audio-calling.md), on Windows hardware |
 | 3. Video | Media Foundation playback; video calls | Synthetic video fixtures play; the cancellation and teardown tests pass |
 | 4. Desktop integration | Taskbar badge, notifications, single-instance activation, installer and signing | A clean install passes smoke tests and uninstalls cleanly |
+| 5. ARM64 | `aarch64-pc-windows-msvc` builds of Heya, SQLCipher, libopus and Skia; an ARM64 package | The synthetic suite and the demo pass on Windows on Arm hardware. The owner has none, so this needs an Arm CI runner or a borrowed device; until then ARM64 stays unvalidated |
+
+Until phase 5, Windows 11 on Arm can run the x64 build under emulation.
+Windows 10 on Arm cannot: it emulates only 32-bit x86.
 
 ## Decisions for the owner
 
 1. **Media stack: decided on 2 November 2026, native.** WASAPI, Media
    Foundation and in-process libopus, as in the table above. GStreamer stays
    Linux-only, as it is for macOS.
-2. **Minimum version and architecture.** Windows 10 21H2 x64 is proposed (this
-   machine's LTSC 2021 baseline), with ARM64 later.
+2. **Minimum version and architecture: decided on 2 November 2026.** Windows
+   10 or later on x64, with no specific Windows 10 release. Rust's
+   `x86_64-pc-windows-msvc` target and Direct3D 12 set the Windows 10 floor.
+   Nothing used so far needs a later release: CNG's predefined algorithm
+   handles shipped with the first Windows 10 release, and Windows.Data.Pdf,
+   Direct2D on WARP and Job Objects are older. Raise the minimum only when a
+   needed API requires it, and record which. ARM64 is phase 5.
 3. **Packaging.** MSIX gives package identity for notifications and clean
    uninstall. MSI or Inno Setup avoids sideloading policy but needs an
    AppUserModelID shortcut. Code signing affects SmartScreen either way.
@@ -357,9 +367,9 @@ Each phase ends with recorded evidence, as on the other platforms.
    with `#![allow(unsafe_code)]` limited to a `windows*` module as in
    `macos.rs`. New native dependencies change `Cargo.lock`; update it with
    Cargo on a development machine.
-5. **Project guidance.** Once agreed, add Windows to `AGENTS.md`'s active
-   targets and technical direction (native services scoped to Windows, with
-   no regressions on Linux/macOS).
+5. **Project guidance: done on 2 November 2026.** `AGENTS.md` lists Windows
+   as an active target, with native services scoped to Windows and no
+   regressions on Linux or macOS.
 
 ## What validation will and will not establish
 

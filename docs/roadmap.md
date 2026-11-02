@@ -2,8 +2,9 @@
 
 Preparation is complete; M0 implementation and the first M2 text/archive slice
 are in progress. All milestone
-acceptance gates below remain open until their evidence is recorded. Linux and
-macOS are active targets; Windows follows later. Each milestone ends with a working
+acceptance gates below remain open until their evidence is recorded. Linux,
+macOS and Windows are active targets; the Windows port is in its first phases.
+Each milestone ends with a working
 demonstration and recorded evidence, rather than an assertion based on library
 capabilities.
 
@@ -395,7 +396,8 @@ video playback remains pending.
 
 Add Windows and macOS builds, native clipboard/menu/notification/keyring
 behavior and installers. [Windows port preparation](windows.md) records the
-Windows analysis, prerequisites and proposed phases; it is not yet validated.
+Windows analysis, prerequisites, phases and progress; the app is not yet
+validated there.
 Then prioritize polls/stickers/GIFs, advanced organization and additional accounts. Calls and other advanced service
 features remain separate projects within the roadmap, after core messaging is
 stable.

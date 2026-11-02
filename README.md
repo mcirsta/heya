@@ -16,7 +16,7 @@ cleanup command and how to recreate them; application binaries belong in release
 
 **Status: first live text-messaging and encrypted-archive implementation.**
 Linux is the reference implementation, and the native macOS port is now active.
-Windows is the next planned target; [Windows port preparation](docs/windows.md)
+Windows 10 or later on x64 is also an active target; [the Windows port](docs/windows.md)
 covers its analysis, prerequisites and plan. The Windows build and synthetic
 tests pass; the app itself is not yet validated there.
 Heya implements QR

@@ -10,16 +10,25 @@ proposed components or acceptance targets as implemented or measured behavior.
 ## Technical direction
 
 - Rust application, Slint UI, oxidezap/whatsapp-rust protocol implementation.
-- Linux and macOS are active targets. On macOS, prefer native Apple frameworks
-  for platform services (AppKit panels/clipboard, Keychain, Metal, Quartz PDF,
-  and eventually AVFoundation/Core Audio). Do not add GStreamer, X11, D-Bus,
-  Poppler or Linux command-line helpers to the macOS runtime. Audio playback
-  and recording may remain disabled until a native implementation is ready.
-- Keep Apple-specific dependencies, services and UI adjustments scoped to macOS.
-  Preserve Linux's existing behavior, GStreamer audio, desktop portals, Secret
-  Service, sandboxed Poppler previews and Vulkan/OpenGL renderers. Changes to the
-  macOS port must continue to build and pass tests on Linux with and without the
-  default media feature.
+- Linux, macOS and Windows are active targets. On macOS, prefer native Apple
+  frameworks for platform services (AppKit panels/clipboard, Keychain, Metal,
+  Quartz PDF, and eventually AVFoundation/Core Audio). Do not add GStreamer,
+  X11, D-Bus, Poppler or Linux command-line helpers to the macOS runtime. Audio
+  playback and recording may remain disabled until a native implementation is
+  ready.
+- Windows support starts at Windows 10 on x64; ARM64 is a later phase. Do not
+  require a specific Windows 10 release unless a needed API demands it, and
+  record which. Prefer native Windows services through the `windows` crate
+  (Credential Manager, CNG, Windows.Data.Pdf, Direct3D 12, and WASAPI/Media
+  Foundation for media). Do not add GStreamer, OpenSSL, Perl, Poppler or Unix
+  command-line helpers to the Windows build or runtime. Services without a
+  native implementation report themselves unavailable. See docs/windows.md.
+- Keep Apple-specific dependencies, services and UI adjustments scoped to macOS,
+  and Windows-specific ones to Windows. Preserve Linux's existing behavior,
+  GStreamer audio, desktop portals, Secret Service, sandboxed Poppler previews
+  and Vulkan/OpenGL renderers. Changes to the macOS or Windows port must
+  continue to build and pass tests on Linux with and without the default media
+  feature, and must not change the other ports' behavior.
 - ZapFast supplies the visual reference: layout, colors, spacing and appearance.
   It may also inform interaction and general design ideas. Write Heya's behavior,
   state, backend, storage and media logic independently;
@@ -39,7 +48,8 @@ proposed components or acceptance targets as implemented or measured behavior.
 - Choose dependencies for technical fit; permissive licensing is not a user
   requirement. Keep routine attribution without making licensing a development gate.
 - The user installs system packages and tools themselves. Provide pacman/paru
-  commands and explanations; do not install packages or change toolchains.
+  commands (download links on Windows) and explanations; do not install
+  packages or change toolchains.
 
 ## Quality and responsiveness
 
@@ -56,7 +66,8 @@ proposed components or acceptance targets as implemented or measured behavior.
   content when producing shortened display summaries.
 - Run automated screenshots and UI benchmarks offscreen with
   `scripts/ui-offscreen.sh`; they must not interfere with the owner's desktop.
-  Ask before any visible native performance/compositor check.
+  Ask before any visible native performance/compositor check. Windows has no
+  offscreen harness yet, so ask before opening any Heya window there.
 - Reopen the owner's normal Heya instance without `--offline`, so its saved
   session connects automatically. Reserve offline startup for explicitly
   requested offline use; automated checks use synthetic data separately.
