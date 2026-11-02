@@ -179,6 +179,37 @@ the SHA-256 from Cargo.lock, removes the omitted files and applies the patch.
 Status: local, not submitted. An upstream rusqlite option for a custom or
 Windows CNG provider would let Heya drop this copy.
 
+## Visual Studio Build Tools CMake
+
+`vendor/cmake` is the published cmake 0.1.58 crate (rust-lang/cmake-rs),
+without its Cargo.lock and CI workflows.
+[cmake-build-tools.patch](cmake-build-tools.patch) is the only source change.
+Its only dependent is `opusic-sys`, which builds libopus for the SDK's `voip`
+feature.
+
+**API gap.** When neither `CMAKE` nor a `cmake` on `PATH` is available, the
+crate looks for the CMake bundled with Visual Studio next to `devenv.exe`.
+Visual Studio Build Tools bundle CMake but not `devenv.exe`, so builds outside a
+Developer PowerShell failed with "is `cmake` not installed?".
+
+**Change.** On Windows hosts the same lookup also walks up from `cl.exe`, as
+located by `cc`, to the installation that holds
+`Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`. `devenv.exe`
+is still tried first, and `CMAKE` and `PATH` still take precedence. The
+non-Windows code is unchanged.
+
+**Validation.** On 3 November 2026, with no `CMAKE` and no `cmake` on `PATH`,
+`cargo build --locked --release -p opusic-sys` ran the Build Tools 18 CMake
+4.3.1, and `cargo clippy --locked --all-targets -- -D warnings` and
+`cargo test --locked` passed. The crate's two `cc::Tool::env` deprecation
+warnings are upstream's.
+
+**Reproduce.** `scripts/vendor-cmake.sh` downloads the crate, checks the SHA-256
+from Cargo.lock and applies the patch.
+
+Status: local, not submitted. Remove it when an upstream release finds Build
+Tools' CMake.
+
 ## Slint opacity layers
 
 [slint-skia-opacity-bounds.patch](slint-skia-opacity-bounds.patch) limits ordinary

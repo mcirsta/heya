@@ -56,8 +56,15 @@ def inspect_windows_sdk():
 def windows_checks(media):
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
                    "Microsoft Visual Studio", "Installer", "vswhere.exe")
-    # The cmake crate honors CMAKE, so Visual Studio's bundled CMake also works.
-    cmake = os.environ.get("CMAKE") or "cmake"
+    # Like the vendored cmake crate: CMAKE, then PATH, then the CMake bundled
+    # with Visual Studio or its Build Tools (patches/cmake-build-tools.patch).
+    cmake = os.environ.get("CMAKE") or shutil.which("cmake")
+    if not cmake and vswhere.is_file():
+        cmake = subprocess.run(
+            [str(vswhere), "-latest", "-products", "*", "-requires",
+             "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-find",
+             r"Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"],
+            capture_output=True, text=True).stdout.strip()
     checks = [
         inspect_command("Rust MSVC host", ["rustc", "-vV"], expect=r"^host: .*-pc-windows-msvc$"),
         # cc and openssl-src locate MSVC through Visual Studio, not PATH.
@@ -67,7 +74,7 @@ def windows_checks(media):
                          "-property", "installationVersion"], minimum=(17, 0)),
         inspect_windows_sdk(),
         # SQLCipher uses Windows CNG here, so neither Perl nor OpenSSL is needed.
-        inspect_command("CMake for the SDK's Opus codec (PATH or CMAKE)", [cmake, "--version"]),
+        inspect_command("CMake for the SDK's Opus codec", [cmake or "cmake", "--version"]),
     ]
     if media:
         checks.append({"check": "Windows audio/video", "status": "FAIL",

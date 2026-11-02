@@ -54,7 +54,7 @@ checks them on Windows. It does not install anything.
 | --- | --- | --- |
 | Rust 1.99+ with the MSVC host | `rust-version`; CI uses 1.99.1 | [rustup-init.exe](https://win.rustup.rs/x86_64) |
 | Visual Studio Build Tools (2022 or newer), *Desktop development with C++* (MSVC and a Windows 10/11 SDK) | Rust's MSVC linker; `cc` builds of ring, SQLCipher and libopus | [vs_BuildTools.exe](https://aka.ms/vs/17/release/vs_BuildTools.exe) |
-| CMake, on `PATH` or through the `CMAKE` variable | The SDK's `voip` feature builds libopus through `opusic-sys` | Bundled with the Build Tools' recommended components |
+| CMake | The SDK's `voip` feature builds libopus through `opusic-sys` | Bundled with the Build Tools' recommended components and found automatically |
 | Python 3.11+ (optional) | Project scripts only | [python.org](https://www.python.org/downloads/windows/) |
 
 Perl, NASM and OpenSSL are not needed: SQLCipher uses Windows CNG on Windows
@@ -65,13 +65,12 @@ Perl, NASM and OpenSSL are not needed: SQLCipher uses Windows CNG on Windows
 .\rustup-init.exe -y --default-host x86_64-pc-windows-msvc
 ```
 
-The Build Tools' CMake is only on `PATH` inside a Developer PowerShell. The
-`cmake` crate honors the `CMAKE` environment variable, so point it at the
-bundled copy once, for your user:
-
-```powershell
-[Environment]::SetEnvironmentVariable('CMAKE', "$(& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath)\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe", 'User')
-```
+The Build Tools' CMake is only on `PATH` inside a Developer PowerShell, but an
+ordinary shell needs no setup: the vendored `cmake` crate finds the copy bundled
+with the Visual Studio installation that provides the C compiler. Upstream only
+finds it through `devenv.exe`, which Build Tools lack; see
+[patches/README.md](../patches/README.md#visual-studio-build-tools-cmake). A
+`CMAKE` variable or a `cmake` on `PATH` still takes precedence.
 
 This machine (Windows 10 IoT Enterprise LTSC 2021, no winget) has Rust 1.99.1
 and Visual Studio 18 Build Tools with the Windows SDK 10.0.26100.

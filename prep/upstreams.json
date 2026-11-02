@@ -283,6 +283,23 @@
         }
       ]
     },
+    "cmake": {
+      "repository": "https://github.com/rust-lang/cmake-rs",
+      "package_version": "0.1.58",
+      "crate_sha256": "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678",
+      "role": "Build dependency of opusic-sys, which builds libopus for the SDK's voip feature",
+      "license": "MIT OR Apache-2.0",
+      "patches": [
+        {
+          "path": "patches/cmake-build-tools.patch",
+          "sha256": "fef2cbe7043c2633eb3929e929f2dd68bbc3425249be6ebe60bb82d9ee9d1a15",
+          "crate": "cmake",
+          "vendored_path": "vendor/cmake",
+          "status": "local, not submitted",
+          "reason": "Find the CMake bundled with Visual Studio Build Tools, which has no devenv.exe, without PATH or CMAKE"
+        }
+      ]
+    },
     "libsqlite3-sys": {
       "repository": "https://github.com/rusqlite/rusqlite",
       "package_version": "0.38.2",

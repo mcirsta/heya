@@ -164,6 +164,14 @@ amalgamation is Copyright 2008-2020 Zetetic LLC under the BSD-style license in
 Windows CNG crypto provider is the only addition; see
 [patches/libsqlite3-sys-windows-cng.patch](patches/libsqlite3-sys-windows-cng.patch).
 
+## CMake build helper
+
+`vendor/cmake` is the crates.io cmake 0.1.58 crate (rust-lang/cmake-rs),
+Copyright 2014 Alex Crichton, available under MIT OR Apache-2.0
+(`LICENSE-MIT`, `LICENSE-APACHE`). Heya's Visual Studio Build Tools lookup is
+the only change; see
+[patches/cmake-build-tools.patch](patches/cmake-build-tools.patch).
+
 ## Slint renderer source
 
 `vendor/i-slint-renderer-skia` preserves the upstream Slint 1.18.1 source headers

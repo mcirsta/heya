@@ -131,6 +131,9 @@ whatsapp-rust = { path = "vendor/whatsapp-rust" }
 winit-x11 = { path = "vendor/winit-x11" }
 # Standard Linux file-list framing; see patches/arboard-uri-list.patch.
 arboard = { path = "vendor/arboard" }
+# Find the CMake bundled with Visual Studio Build Tools for libopus; see
+# patches/cmake-build-tools.patch.
+cmake = { path = "vendor/cmake" }
 # Windows CNG SQLCipher provider; see patches/libsqlite3-sys-windows-cng.patch.
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 parley = { path = "vendor/parley" }

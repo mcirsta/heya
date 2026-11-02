@@ -1,0 +1,25 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 59bba9b..228a1ea 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1207,12 +1207,14 @@ fn find_cmake_executable(target: &str) -> Option<OsString> {
+     if cmake_in_path {
+         None
+     } else {
+-        find_tool(target, "devenv").and_then(|t| {
+-            t.path()
+-                .join("..\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe")
+-                .canonicalize()
+-                .ok()
+-                .map(OsString::from)
++        // Build Tools bundle CMake without devenv.exe, so also search upward
++        // from the compiler for the installation that holds it.
++        ["devenv", "cl.exe"].iter().find_map(|tool| {
++            let tool = find_tool(target, tool)?;
++            tool.path().ancestors().find_map(|dir| {
++                let cmake = dir.join("Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe");
++                cmake.is_file().then(|| cmake.into_os_string())
++            })
+         })
+     }
+ }
