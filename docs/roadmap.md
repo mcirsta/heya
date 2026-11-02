@@ -394,8 +394,9 @@ codec and lifecycle coverage; hardware and recipient checks remain open. Native
 video playback remains pending.
 
 Add Windows and macOS builds, native clipboard/menu/notification/keyring
-behavior and installers. Then prioritize polls/stickers/GIFs,
-advanced organization and additional accounts. Calls and other advanced service
+behavior and installers. [Windows port preparation](windows.md) records the
+Windows analysis, prerequisites and proposed phases; it is not yet validated.
+Then prioritize polls/stickers/GIFs, advanced organization and additional accounts. Calls and other advanced service
 features remain separate projects within the roadmap, after core messaging is
 stable.
 

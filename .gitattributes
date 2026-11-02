@@ -1,0 +1,18 @@
+# Check out LF everywhere, including Windows with core.autocrlf=true. Shell
+# scripts, patches, checksum files and include_str!/include_bytes! inputs must
+# match the Linux and macOS bytes.
+* text=auto eol=lf
+
+# Git's content check treats these PDF fixtures as text; CRLF corrupts them.
+*.pdf binary
+*.png binary
+*.ogg binary
+*.caf binary
+*.raw binary
+*.bin binary
+*.desc binary
+*.zst binary
+
+# Native Windows command scripts, if any are added, need CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf

@@ -11,6 +11,14 @@ fn native_pdf_child() {
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn platforms_without_an_isolated_renderer_never_parse_pdfs() {
+    let pdf = include_bytes!("../tests/fixtures/preview-portrait.pdf").to_vec();
+    assert_eq!(render(pdf).await, Err(Error::Unavailable));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn actual_pdf_renders_first_page_at_card_resolution_without_plaintext_files() {
     for (name, pdf) in [
@@ -93,6 +101,7 @@ async fn actual_pdf_renders_first_page_at_card_resolution_without_plaintext_file
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn verify_archive_and_presenter(png: &[u8]) {
     use crate::archive::{
         Batch,

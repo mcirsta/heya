@@ -22,6 +22,9 @@ pub const MAX_VIEW_EDGE: u32 = 3200;
 /// A MAX_VIEW_EDGE page of photographs still fits; text pages are far smaller.
 pub const MAX_VIEW_PNG: usize = 48 * 1024 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// Platforms with an isolated renderer. Elsewhere PDF cards keep the supplied
+/// thumbnail, and no parser found on PATH ever receives an untrusted PDF.
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -62,7 +65,7 @@ impl Job {
     }
 }
 
-fn command(job: Job) -> Command {
+fn command(job: Job) -> Result<Command, Error> {
     #[cfg(target_os = "linux")]
     {
         // Only system libraries/fonts are visible. No account files, network,
@@ -123,7 +126,7 @@ fn command(job: Job) -> Command {
                 "/usr/bin/pdftoppm"
             },
         ]);
-        command
+        Ok(command)
     }
     #[cfg(target_os = "macos")]
     {
@@ -148,15 +151,12 @@ fn command(job: Job) -> Command {
                     .collect::<Vec<_>>()
                     .join(" "),
             );
-        command
+        Ok(command)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Command::new(if job == Job::Info {
-            "pdfinfo"
-        } else {
-            "pdftoppm"
-        })
+        let _ = job;
+        Err(Error::Unavailable)
     }
 }
 
@@ -166,7 +166,7 @@ pub async fn render(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
     if bytes.len() > MAX_PDF_BYTES || !bytes.starts_with(b"%PDF-") {
         return Err(Error::Invalid);
     }
-    let command = command(Job::Strip);
+    let command = command(Job::Strip)?;
     #[cfg(not(target_os = "macos"))]
     let mut command = command;
     #[cfg(not(target_os = "macos"))]
@@ -207,7 +207,7 @@ pub async fn first_page(bytes: Vec<u8>) -> Result<Page, Error> {
     #[cfg(target_os = "macos")]
     {
         // The worker prefixes its PNG with the page count, big-endian.
-        let output = run(command(Job::Page), bytes, PAGE_TIMEOUT, MAX_BYTES).await?;
+        let output = run(command(Job::Page)?, bytes, PAGE_TIMEOUT, MAX_BYTES).await?;
         let (count, png) = output.split_first_chunk::<4>().ok_or(Error::Failed)?;
         Ok(Page {
             png: png.to_vec(),
@@ -216,7 +216,7 @@ pub async fn first_page(bytes: Vec<u8>) -> Result<Page, Error> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut render = command(Job::Page);
+        let mut render = command(Job::Page)?;
         render.args([
             "-f",
             "1",
@@ -230,7 +230,7 @@ pub async fn first_page(bytes: Vec<u8>) -> Result<Page, Error> {
             "-q",
             "-",
         ]);
-        let mut info = command(Job::Info);
+        let mut info = command(Job::Info)?;
         info.arg("-");
         let (png, info) = tokio::join!(
             run(render, bytes.clone(), PAGE_TIMEOUT, MAX_BYTES),
@@ -253,7 +253,7 @@ fn viewable(bytes: &[u8]) -> Result<(), Error> {
 /// The document's page count, for the viewer.
 pub async fn pages(bytes: Arc<[u8]>) -> Result<u32, Error> {
     viewable(&bytes)?;
-    let info = command(Job::Info);
+    let info = command(Job::Info)?;
     #[cfg(not(target_os = "macos"))]
     let mut info = info;
     #[cfg(not(target_os = "macos"))]
@@ -278,7 +278,7 @@ pub async fn view(bytes: Arc<[u8]>, page: u32, edge: u32) -> Result<Vec<u8>, Err
     if page == 0 || !(1..=MAX_VIEW_EDGE).contains(&edge) {
         return Err(Error::Invalid);
     }
-    let render = command(Job::View { page, edge });
+    let render = command(Job::View { page, edge })?;
     #[cfg(not(target_os = "macos"))]
     let mut render = render;
     #[cfg(not(target_os = "macos"))]

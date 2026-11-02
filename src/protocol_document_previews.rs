@@ -112,7 +112,9 @@ impl Source for Previews {
         {
             return thumbnail;
         }
-        if let Some(r) = pdf_reference(doc)
+        // Without a platform renderer, do not download a PDF only to discard it.
+        if crate::pdf_preview::SUPPORTED
+            && let Some(r) = pdf_reference(doc)
             && let Ok(bytes) =
                 crate::protocol_media::download(&self.0, &r, crate::pdf_preview::MAX_PDF_BYTES)
                     .await

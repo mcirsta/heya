@@ -16,7 +16,9 @@ cleanup command and how to recreate them; application binaries belong in release
 
 **Status: first live text-messaging and encrypted-archive implementation.**
 Linux is the reference implementation, and the native macOS port is now active.
-Windows is the next planned target. Heya implements QR
+Windows is the next planned target; [Windows port preparation](docs/windows.md)
+covers its analysis, prerequisites and plan (no Windows build is tested yet).
+Heya implements QR
 pairing, encrypted session resume, incoming direct/group text, history import,
 saved drafts, paged conversations, outgoing file/photo attachments, voice recording/sending and a durable outbox. Automated tests
 are offline. The owner has reached the connected chat list, and reopening the

@@ -3,14 +3,16 @@
 
 import argparse
 import json
+import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 
-def inspect_command(label, command, required=True, minimum=None):
+def inspect_command(label, command, required=True, minimum=None, expect=None):
     executable = shutil.which(command[0])
     if executable is None:
         return {"check": label, "status": "FAIL" if required else "WARN",
@@ -29,8 +31,52 @@ def inspect_command(label, command, required=True, minimum=None):
         passed = version is not None and version >= minimum
         if not passed:
             first_line += " (requires " + ".".join(map(str, minimum)) + "+)"
+    if passed and expect is not None:
+        match = re.search(expect, output, re.M)
+        passed = match is not None
+        first_line = match.group(0) if match else f"{first_line} (expected {expect})"
     return {"check": label, "status": "OK" if passed else ("FAIL" if required else "WARN"),
             "detail": first_line}
+
+
+def inspect_windows_sdk():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows Kits\Installed Roots") as key:
+            root = Path(winreg.QueryValueEx(key, "KitsRoot10")[0])
+        versions = sorted(p.name for p in (root / "Include").iterdir()
+                          if (p / "um" / "windows.h").is_file())
+    except OSError:
+        versions = []
+    return {"check": "Windows 10/11 SDK", "status": "OK" if versions else "FAIL",
+            "detail": versions[-1] if versions else "not found; install it with the MSVC build tools"}
+
+
+def windows_checks(media):
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                   "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    # SQLCipher's vendored OpenSSL reads OPENSSL_SRC_PERL, then PERL, then PATH.
+    perl = os.environ.get("OPENSSL_SRC_PERL") or os.environ.get("PERL") or "perl"
+    checks = [
+        inspect_command("Rust MSVC host", ["rustc", "-vV"], expect=r"^host: .*-pc-windows-msvc$"),
+        # cc and openssl-src locate MSVC through Visual Studio, not PATH.
+        inspect_command("MSVC C/C++ build tools",
+                        [str(vswhere), "-latest", "-products", "*", "-requires",
+                         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                         "-property", "installationVersion"], minimum=(17, 0)),
+        inspect_windows_sdk(),
+        # Git for Windows' MSYS perl reports "msys"; OpenSSL's MSVC build needs MSWin32.
+        inspect_command("Native Perl for SQLCipher's vendored OpenSSL",
+                        [perl, "-e", "print qq($^O $^V)"], expect=r"^MSWin32 .*"),
+        inspect_command("CMake for the SDK's Opus codec", ["cmake", "--version"]),
+        # Without NASM, OpenSSL builds with no-asm: slower SQLCipher page encryption.
+        inspect_command("NASM for OpenSSL assembly", ["nasm", "-v"], required=False),
+    ]
+    if media:
+        checks.append({"check": "Windows audio/video", "status": "FAIL",
+                       "detail": "Native playback/recording is not implemented; GStreamer is Linux-only"})
+    return checks
 
 
 def main():
@@ -82,9 +128,11 @@ def main():
         if args.media:
             checks.append({"check": "macOS audio/video", "status": "FAIL",
                            "detail": "Native playback/recording is not implemented; GStreamer is Linux-only"})
+    elif platform.system() == "Windows":
+        checks.extend(windows_checks(args.media))
     else:
         checks.append({"check": "Platform", "status": "FAIL" if args.media else "WARN",
-                       "detail": "Native checks currently cover Linux; Windows/macOS are roadmap work"})
+                       "detail": "Native checks cover Linux, macOS and Windows"})
     failures = sum(check["status"] == "FAIL" for check in checks)
     if args.json:
         print(json.dumps({"platform": platform.system(), "checks": checks,

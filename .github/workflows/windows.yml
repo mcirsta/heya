@@ -1,0 +1,79 @@
+name: Windows
+
+# Port bring-up: run manually until the Windows build, lint and synthetic tests
+# pass, then add the Linux workflow's push/pull_request triggers. It never
+# publishes, opens an account or uses a camera or microphone.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  # SQLCipher's vendored OpenSSL needs a native Windows Perl for Configure.
+  # Without NASM on PATH it builds with no-asm, which is sufficient for CI.
+  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+
+jobs:
+  build-and-test:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native Perl if the image lacks it
+        run: |
+          if (-not (Test-Path $env:OPENSSL_SRC_PERL)) { choco install strawberryperl --no-progress -y }
+          & $env:OPENSSL_SRC_PERL -e 'print qq($^O $^V\n)'
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows2025-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}-${{ github.sha }}
+          restore-keys: |
+            windows2025-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}-
+            windows2025-rust-1.99.1-
+      - name: Report build prerequisites
+        continue-on-error: true
+        run: python scripts/check_environment.py
+      - name: Build
+        run: cargo build --locked
+      - name: Lint Windows build
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run synthetic tests
+        run: cargo test --locked
+      - name: Start the synthetic demo until its first native redraw
+        timeout-minutes: 10
+        run: cargo run --locked -- --demo --startup-check --startup-trace "$env:RUNNER_TEMP\heya-startup.log"
+      - name: Start the synthetic demo with Skia CPU rendering
+        timeout-minutes: 10
+        run: cargo run --locked -- --demo --software-rendering --startup-check --startup-trace "$env:RUNNER_TEMP\heya-startup-software.log"
+      - name: Show startup checkpoints
+        if: always()
+        run: Get-Content -ErrorAction SilentlyContinue "$env:RUNNER_TEMP\heya-startup*.log"
+      - name: Save build progress
+        if: always() && !cancelled() && steps.cargo-cache.outputs.cache-primary-key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
