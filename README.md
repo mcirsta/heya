@@ -162,6 +162,10 @@ while preserving the encrypted archive and its account binding. Scan with the
 same WhatsApp account. An unconfirmed remote unlink is reported explicitly;
 reconnect or remove Heya from the phone's linked-device list.
 
+Heya names itself Heya (Linux), Heya (macOS) or Heya (Windows) when it links.
+WhatsApp keeps the name from the moment of linking, so a device linked by an
+earlier build shows the new name only after **Link again**.
+
 After connecting, choose a received chat or enter a phone number with its country
 code using the **New chat** header button. Enter sends by default; Shift+Enter
 inserts a newline. **Ctrl+Enter** or the send button queues text for that conversation. The composer clears only after the message

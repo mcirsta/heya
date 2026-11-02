@@ -181,6 +181,22 @@ fn requested(requests: &watch::Receiver<Request>) -> bool {
     requests.has_changed().is_ok() && requests.borrow().connects()
 }
 
+/// The name in the phone's Linked Devices list. WhatsApp keeps the name sent
+/// when the device is linked, so an existing link shows it after relinking.
+const DEVICE_NAME: &str = if cfg!(target_os = "linux") {
+    "Heya (Linux)"
+} else if cfg!(target_os = "macos") {
+    "Heya (macOS)"
+} else if cfg!(windows) {
+    "Heya (Windows)"
+} else {
+    "Heya"
+};
+
+fn device_props() -> whatsapp_rust::wacore::store::DevicePropsOverride {
+    whatsapp_rust::wacore::store::DevicePropsOverride::new().with_os(DEVICE_NAME)
+}
+
 pub struct LiveServices {
     pub own_account_sources: watch::Sender<crate::own_account::Sources>,
     pub chat_sources: watch::Sender<crate::chat_management::Sources>,
@@ -253,7 +269,7 @@ async fn connect(
     let bot = Bot::builder()
         .with_backend(store)
         .with_presence_policy(whatsapp_rust::PresencePolicy::Manual)
-        .with_device_props(whatsapp_rust::wacore::store::DevicePropsOverride::new().with_os("Heya"))
+        .with_device_props(device_props())
         .with_transport_factory(crate::protocol_timing::TimedDials(
             whatsapp_rust::transport::TokioWebSocketTransportFactory::new(),
             timing.clone(),
@@ -770,6 +786,29 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_links_name_the_platform_heya_runs_on() {
+        use whatsapp_rust::waproto::{buffa::Message, whatsapp::DeviceProps};
+        let mut device = whatsapp_rust::wacore::store::Device::new();
+        device.set_device_props(device_props());
+        let pairing = device
+            .get_client_payload()
+            .device_pairing_data
+            .into_option();
+        let bytes = pairing.unwrap().device_props.unwrap();
+        let props = DeviceProps::decode_from_slice(bytes.as_slice()).unwrap();
+        let expected = if cfg!(target_os = "linux") {
+            "Heya (Linux)"
+        } else if cfg!(target_os = "macos") {
+            "Heya (macOS)"
+        } else if cfg!(windows) {
+            "Heya (Windows)"
+        } else {
+            "Heya"
+        };
+        assert_eq!(props.os.as_deref(), Some(expected));
+    }
 
     #[tokio::test]
     async fn protocol_session_survives_decryption_and_reencryption_without_relinking() {
