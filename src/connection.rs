@@ -6,6 +6,8 @@ pub enum Failure {
     DataDirectory,
     AlreadyRunning,
     Keyring,
+    // Windows Credential Manager has no locked or starting state to retry.
+    #[cfg_attr(windows, allow(dead_code))]
     KeyringUnavailable,
     MissingKey,
     InvalidKey,

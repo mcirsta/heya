@@ -40,6 +40,8 @@ async fn protocol_store_uses_encrypted_connections_and_rejects_wrong_keys() {
     assert_eq!(provider, "commoncrypto");
     #[cfg(target_os = "linux")]
     assert_eq!(provider, "openssl");
+    #[cfg(windows)]
+    assert_eq!(provider, "cng");
     reader.execute_batch("CREATE VIRTUAL TABLE temp.search_probe USING fts5(text); INSERT INTO search_probe VALUES ('Hello Heya');").unwrap();
     let hits: i64 = reader
         .query_row(

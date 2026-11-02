@@ -21,9 +21,9 @@ const GROUPS: [(emojis::Group, &str, &str); 9] = [
 fn available(emoji: &emojis::Emoji) -> bool {
     #[cfg(target_os = "macos")]
     return crate::macos::supports_emoji(emoji.as_str());
-    #[cfg(target_os = "linux")]
-    return crate::linux_emoji::supports_emoji(emoji.as_str());
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(any(target_os = "linux", windows))]
+    return crate::font_emoji::supports_emoji(emoji.as_str());
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = emoji;
         true
@@ -51,9 +51,9 @@ impl Picker {
         self.frequent.truncate(40);
     }
     fn build(&mut self, ui: &AppWindow) {
-        #[cfg(target_os = "linux")]
-        let font_available = crate::linux_emoji::font_available();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", windows))]
+        let font_available = crate::font_emoji::font_available();
+        #[cfg(not(any(target_os = "linux", windows)))]
         let font_available = true;
         self.build_with_font(ui, font_available);
     }

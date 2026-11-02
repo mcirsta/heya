@@ -146,6 +146,39 @@ Patch status: local, not submitted upstream. Remove it when an upstream release
 includes the fix. To reproduce, unpack the crates.io `arboard-3.6.1` source and
 apply the patch with `patch -p1`; no binaries or generated files are required.
 
+## Windows SQLCipher crypto
+
+`vendor/libsqlite3-sys` is the published libsqlite3-sys 0.38.2 crate (SQLCipher
+4.14.0, SQLite 3.51.3) without the plain-SQLite amalgamation and linked-build
+bindings, which Heya never compiles.
+[libsqlite3-sys-windows-cng.patch](libsqlite3-sys-windows-cng.patch) is the only
+source change.
+
+**API gap.** The crate only offers OpenSSL on Windows. It either builds OpenSSL
+from source, which requires Perl, or links a preinstalled OpenSSL. Linux keeps
+the vendored OpenSSL, and macOS already uses Apple's CommonCrypto.
+
+**Change.** On Windows MSVC builds that use `bundled-sqlcipher`, and only when
+no OpenSSL directory is configured, the build compiles `sqlcipher/sqlite3_cng.c`
+in place of `sqlite3.c`. That file includes the amalgamation and adds a Windows
+CNG (bcrypt.dll) provider through SQLCipher's own `SQLCIPHER_CRYPTO_CUSTOM` hook.
+The provider mirrors SQLCipher's CommonCrypto one: AES-256-CBC without padding,
+HMAC-SHA1/256/512, PBKDF2 and the system RNG, using Windows 10 predefined
+algorithm handles. All other targets and features build exactly as upstream.
+
+**Validation.**
+`storage::tests::encrypted_databases_use_the_standard_sqlcipher_4_page_format`
+runs on every platform. It writes a database through Heya's own key path, then
+reads the file without SQLCipher: it verifies every page's HMAC-SHA512 with an
+independently derived PBKDF2 key, decrypts with AES-256-CBC, and checks the
+SQLite header and a row marker. It also asserts the expected provider name.
+
+**Reproduce.** `scripts/vendor-libsqlite3-sys.sh` downloads the crate, checks
+the SHA-256 from Cargo.lock, removes the omitted files and applies the patch.
+
+Status: local, not submitted. An upstream rusqlite option for a custom or
+Windows CNG provider would let Heya drop this copy.
+
 ## Slint opacity layers
 
 [slint-skia-opacity-bounds.patch](slint-skia-opacity-bounds.patch) limits ordinary

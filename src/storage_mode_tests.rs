@@ -195,6 +195,40 @@ fn an_empty_profile_can_change_its_choice_without_accessing_a_key_store() {
 }
 
 #[test]
+fn a_restarted_conversion_waits_for_the_exiting_process_to_release_its_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    configure_at(temp.path(), Mode::Encrypted).unwrap();
+    let previous = lock_directory(temp.path()).unwrap();
+    let exiting = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(previous);
+    });
+    let started = Instant::now();
+    let changed = change_after_previous_owner(
+        temp.path(),
+        Mode::Unencrypted,
+        &NoVault,
+        Duration::from_secs(5),
+    );
+    exiting.join().unwrap();
+    assert_eq!(changed.unwrap().mode, Mode::Unencrypted);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    // Another live owner is still reported after the bounded wait.
+    let _other = lock_directory(temp.path()).unwrap();
+    assert_eq!(
+        change_after_previous_owner(
+            temp.path(),
+            Mode::Encrypted,
+            &NoVault,
+            Duration::from_millis(200)
+        )
+        .err(),
+        Some(Failure::AlreadyRunning)
+    );
+    assert_eq!(read(temp.path()).unwrap().mode, Mode::Unencrypted);
+}
+
+#[test]
 fn corrupt_manifest_and_missing_key_never_reinterpret_or_replace_existing_data() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

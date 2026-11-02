@@ -1,7 +1,10 @@
 //! Native file choosers: Linux desktop portal and macOS AppKit sheets.
 use crate::downloads::{Control, Error, Picker};
 use std::path::PathBuf;
-pub struct NativePicker(pub tokio::sync::watch::Receiver<crate::preferences::Preferences>);
+pub struct NativePicker(
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub  tokio::sync::watch::Receiver<crate::preferences::Preferences>,
+);
 #[async_trait::async_trait]
 impl Picker for NativePicker {
     async fn save(

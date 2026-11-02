@@ -1,6 +1,14 @@
-//! Picker coverage through the same font and shaper used by Slint on Linux.
+//! Picker coverage through the same font and shaper used by Slint on Linux and
+//! Windows. macOS asks CoreText instead (see macos.rs).
 use i_slint_core::textlayout::sharedparley::{fontique, parley};
 use std::{collections::HashSet, sync::OnceLock};
+
+/// The emoji face Heya's theme renders with on this platform.
+const FAMILY: &str = if cfg!(windows) {
+    "Segoe UI Emoji"
+} else {
+    "Noto Color Emoji"
+};
 
 static EMOJI_SUPPORT: OnceLock<Option<HashSet<&'static str>>> = OnceLock::new();
 
@@ -14,7 +22,7 @@ pub fn prepare_emoji_support() {
                 values.push(emoji.as_str());
             }
         }
-        supported_emojis(values, "Noto Color Emoji")
+        supported_emojis(values, FAMILY)
     });
 }
 
@@ -69,7 +77,12 @@ fn supported_emojis(
                 }
             }
         }
-        (count > 0 && layout.len() == 1).then_some(layout.width())
+        // Without a flag ligature, regional indicators are separate letters that
+        // still fit one cell (Segoe UI Emoji has no flags). A flag is one glyph.
+        let flag = text
+            .chars()
+            .any(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c));
+        (count > 0 && layout.len() == 1 && (!flag || count == 1)).then_some(layout.width())
     };
     let cell_width = width("😀").filter(|w| *w > 0.)?;
     Some(
@@ -86,11 +99,14 @@ fn supported_emojis(
 mod tests {
     #[test]
     fn retains_complete_sequences_and_rejects_missing_or_split_glyphs() {
+        // Windows 10's Segoe UI Emoji has neither flags nor Emoji 14 sequences.
+        #[cfg(windows)]
+        let supported = ["😀", "👩🏽‍💻", "1️⃣", "👨‍👩‍👧‍👦"];
+        #[cfg(not(windows))]
         let supported = ["😀", "👩🏽‍💻", "🫱🏻‍🫲🏼", "🇷🇴", "1️⃣", "👨‍👩‍👧‍👦"];
         let rejected = ["", "\u{10ffff}", "😀😀", "😀\n😀", "Latin"];
         let choices =
-            super::supported_emojis(supported.into_iter().chain(rejected), "Noto Color Emoji")
-                .unwrap();
+            super::supported_emojis(supported.into_iter().chain(rejected), super::FAMILY).unwrap();
         for emoji in supported {
             assert!(choices.contains(emoji), "Missing installed emoji: {emoji}");
             assert!(
@@ -106,7 +122,17 @@ mod tests {
     #[test]
     fn missing_font_is_distinct_from_an_unsupported_sequence() {
         assert!(super::supported_emojis(["😀"], "Heya nonexistent test font").is_none());
-        let unsupported = super::supported_emojis(["\u{10ffff}"], "Noto Color Emoji").unwrap();
+        let unsupported = super::supported_emojis(["\u{10ffff}"], super::FAMILY).unwrap();
         assert!(unsupported.is_empty());
+    }
+
+    /// Segoe UI Emoji draws regional indicators as separate letters. A flag
+    /// would appear as two boxed letters, so the picker must not offer it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_flags_split_into_letters_are_not_offered() {
+        let choices = super::supported_emojis(["🇷🇴", "🏁"], super::FAMILY).unwrap();
+        assert!(!choices.contains("🇷🇴"));
+        assert!(choices.contains("🏁"));
     }
 }

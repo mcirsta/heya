@@ -1,7 +1,10 @@
 //! Win32 owns placement coordinates, normal bounds and off-screen adjustment.
 #![allow(unsafe_code)]
 use crate::window_state::Saved;
-use slint::winit_031::winit::{raw_window_handle::RawWindowHandle, window::Window};
+use slint::winit_031::winit::{
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    window::Window,
+};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{

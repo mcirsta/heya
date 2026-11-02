@@ -152,6 +152,7 @@ pub struct Outgoing {
 pub struct View {
     pub chats: Arc<[domain::ChatSummary]>,
     /// Unread listed chats before search/filtering, including manual unread marks.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub unread_chats: u32,
     pub archived_count: usize,
     pub archived_view: bool,

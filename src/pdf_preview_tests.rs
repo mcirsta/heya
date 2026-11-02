@@ -1,24 +1,95 @@
 use super::*;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 #[ignore = "subprocess fixture, invoked only by synthetic PDF tests"]
 fn native_pdf_child() {
     if let Ok(job) = std::env::var("HEYA_TEST_PDF_WORKER") {
         // Never filter by value: a page number can equal any marker.
         let args = job.split(' ').skip(1).collect::<Vec<_>>();
+        #[cfg(target_os = "macos")]
         crate::macos::pdf_worker(&args);
+        #[cfg(windows)]
+        crate::windows_native::pdf_worker(&args);
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[tokio::test]
 async fn platforms_without_an_isolated_renderer_never_parse_pdfs() {
     let pdf = include_bytes!("../tests/fixtures/preview-portrait.pdf").to_vec();
     assert_eq!(render(pdf).await, Err(Error::Unavailable));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess fixture, invoked only by the integrity-level regression"]
+fn low_integrity_child() {
+    if let Some(target) = std::env::var_os("HEYA_TEST_LOW_INTEGRITY") {
+        crate::windows_native::lower_integrity().unwrap();
+        let blocked = std::fs::write(target, b"synthetic").is_err();
+        std::process::exit(if blocked { 0 } else { 3 });
+    }
+}
+
+/// The helper drops to Low integrity before reading a PDF. Afterwards it must
+/// be unable to write a file in the user's medium-integrity temp directory.
+#[cfg(windows)]
+#[test]
+fn the_windows_pdf_helper_cannot_write_user_files_after_dropping_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("low-integrity-probe");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pdf_preview::tests::low_integrity_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HEYA_TEST_LOW_INTEGRITY", &target)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(!target.exists());
+}
+
+/// Each helper runs alone in a Job Object: it cannot start another process,
+/// and a runaway helper is stopped by the 5 s CPU limit, not only the timeout.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_helper_jobs_block_child_processes_and_runaway_cpu() {
+    // cmd waits for its stdin line (sent after confinement), then tries ping.
+    let mut spawner = Command::new("cmd");
+    spawner.args(["/d", "/c", "set /p ready= & ping -n 30 127.0.0.1"]);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run(
+            spawner,
+            b"go\r\n".to_vec(),
+            Duration::from_secs(20),
+            MAX_BYTES
+        )
+        .await,
+        Err(Error::Failed)
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let mut busy = Command::new("cmd");
+    busy.args(["/d", "/c", "set /p ready= & for /l %i in (0,0,1) do @rem"]);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run(busy, b"go\r\n".to_vec(), Duration::from_secs(30), MAX_BYTES).await,
+        Err(Error::Failed)
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(20),
+        "CPU limit should stop the loop after about 5 s: {elapsed:?}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn actual_pdf_renders_first_page_at_card_resolution_without_plaintext_files() {
     for (name, pdf) in [
@@ -101,7 +172,7 @@ async fn actual_pdf_renders_first_page_at_card_resolution_without_plaintext_file
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn verify_archive_and_presenter(png: &[u8]) {
     use crate::archive::{
         Batch,
@@ -205,7 +276,7 @@ async fn renderer_timeout_output_limits_and_cancellation_reap_the_process() {
     .expect("cancelled renderer must not linger or remain a zombie");
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[test]
 fn page_count_reads_only_a_positive_pages_line() {
     let mut info = b"Title:           Synthetic \xff\xfe metadata\n".to_vec();

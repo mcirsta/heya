@@ -3,6 +3,11 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+/// Unix restarts replace the process with exec. Windows starts the converter
+/// while the previous process is still exiting and releasing its session lock.
+const PREVIOUS_OWNER_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,7 +135,31 @@ fn configure_at(root: &Path, mode: Mode) -> Result<Status, Failure> {
 }
 
 pub fn change_mode(mode: Mode) -> Result<Status, Failure> {
-    change_at(&profile_directory()?, mode, &desktop_vault())
+    change_after_previous_owner(
+        &profile_directory()?,
+        mode,
+        &desktop_vault(),
+        PREVIOUS_OWNER_WAIT,
+    )
+}
+
+/// Conversion only runs in a freshly restarted process, so a held lock means
+/// the previous process is still exiting. A real second instance still fails.
+fn change_after_previous_owner(
+    root: &Path,
+    target: Mode,
+    vault: &impl SecretVault,
+    wait: Duration,
+) -> Result<Status, Failure> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match change_at(root, target, vault) {
+            Err(Failure::AlreadyRunning) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn remove_file(path: &Path) -> std::io::Result<()> {

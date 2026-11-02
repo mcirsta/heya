@@ -319,6 +319,99 @@ pub(crate) mod tests {
         }
     }
 
+    /// Reads the raw file outside SQLCipher: every platform's crypto provider
+    /// (OpenSSL, CommonCrypto, Windows CNG) must write the standard SQLCipher 4
+    /// layout: 4096-byte pages, 80 reserved bytes (IV, HMAC-SHA512), per-page
+    /// HMAC keyed by PBKDF2-HMAC-SHA512(key, salt ^ 0x3a, 2), AES-256-CBC.
+    #[test]
+    fn encrypted_databases_use_the_standard_sqlcipher_4_page_format() {
+        use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
+        use hmac::{Hmac, Mac};
+        const PAGE: usize = 4096;
+        const RESERVE: usize = 80;
+        let hmac = |key: &[u8], parts: &[&[u8]]| {
+            let mut mac = <Hmac<sha2::Sha512> as Mac>::new_from_slice(key).unwrap();
+            parts.iter().for_each(|part| mac.update(part));
+            mac
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("format.db");
+        let key_sql = derive_database_key(&[0x42; 32], b"archive-v1").unwrap();
+        let hex = key_sql
+            .split("x'")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        let key: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        let marker = "Synthetic SQLCipher format marker 你好";
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(&key_sql).unwrap();
+            db.execute_batch("CREATE TABLE t(x TEXT)").unwrap();
+            db.execute("INSERT INTO t VALUES (?1)", [marker]).unwrap();
+            let provider: String = db
+                .query_row("PRAGMA cipher_provider", [], |r| r.get(0))
+                .unwrap();
+            let expected = if cfg!(windows) {
+                "cng"
+            } else if cfg!(target_os = "macos") {
+                "commoncrypto"
+            } else {
+                "openssl"
+            };
+            assert_eq!(provider, expected);
+        }
+        let file = std::fs::read(&path).unwrap();
+        assert!(file.len() >= 2 * PAGE && file.len().is_multiple_of(PAGE));
+        let salt: Vec<u8> = file[..16].iter().map(|b| b ^ 0x3a).collect();
+        // PBKDF2 with a single output block: T1 = U1 ^ U2, truncated to 32 bytes.
+        let u1 = hmac(&key, &[salt.as_slice(), &1u32.to_be_bytes()[..]])
+            .finalize()
+            .into_bytes();
+        let u2 = hmac(&key, &[u1.as_slice()]).finalize().into_bytes();
+        let hmac_key: Vec<u8> = u1
+            .iter()
+            .zip(u2.iter())
+            .map(|(a, b)| a ^ b)
+            .take(32)
+            .collect();
+        let aes = aes::Aes256::new_from_slice(&key).unwrap();
+        let mut plain = Vec::new();
+        for (index, page) in file.as_chunks::<PAGE>().0.iter().enumerate() {
+            let skip = if index == 0 { 16 } else { 0 };
+            let end = PAGE - RESERVE;
+            let number = (index as u32 + 1).to_le_bytes();
+            hmac(&hmac_key, &[&page[skip..end + 16], &number[..]])
+                .verify_slice(&page[end + 16..end + 16 + 64])
+                .unwrap_or_else(|_| panic!("page {} HMAC", index + 1));
+            let mut data = page[skip..end].to_vec();
+            let mut previous: [u8; 16] = page[end..end + 16].try_into().unwrap();
+            for block in data.as_chunks_mut::<16>().0 {
+                let encrypted = *block;
+                aes.decrypt_block(GenericArray::from_mut_slice(block));
+                block.iter_mut().zip(previous).for_each(|(b, p)| *b ^= p);
+                previous = encrypted;
+            }
+            if index == 0 {
+                // SQLite header bytes 16..24: page size, versions, reserve, payload fractions.
+                assert_eq!(data[..2], [0x10, 0x00]);
+                assert_eq!(data[4..8], [RESERVE as u8, 64, 32, 32]);
+            }
+            plain.extend_from_slice(&data);
+        }
+        let found = |haystack: &[u8]| {
+            haystack
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes())
+        };
+        assert!(!found(&file), "row text must not be stored in plaintext");
+        assert!(found(&plain), "independent decryption must recover the row");
+    }
+
     #[cfg(unix)]
     #[test]
     fn dropping_the_owner_releases_a_lock_inherited_by_a_live_child() {

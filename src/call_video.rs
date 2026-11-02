@@ -366,7 +366,10 @@ fn error_code(error: Error) -> u8 {
     }
 }
 #[cfg_attr(
-    all(target_os = "linux", not(feature = "media-gstreamer")),
+    not(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "media-gstreamer")
+    )),
     allow(dead_code)
 )]
 pub enum Packet {

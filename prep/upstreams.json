@@ -283,6 +283,23 @@
         }
       ]
     },
+    "libsqlite3-sys": {
+      "repository": "https://github.com/rusqlite/rusqlite",
+      "package_version": "0.38.2",
+      "crate_sha256": "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8",
+      "role": "SQLite/SQLCipher 4.14.0 bindings for rusqlite and diesel; plain SQLite amalgamation omitted",
+      "license": "MIT; SQLCipher BSD-style; SQLite public domain",
+      "patches": [
+        {
+          "path": "patches/libsqlite3-sys-windows-cng.patch",
+          "sha256": "652f6c65b011b5c2fd3c7d1184d126b1f540dcf340afec9ba67f64133e7df602",
+          "crate": "libsqlite3-sys",
+          "vendored_path": "vendor/libsqlite3-sys",
+          "status": "local, not submitted",
+          "reason": "Windows SQLCipher crypto through CNG via SQLCIPHER_CRYPTO_CUSTOM instead of OpenSSL built with Perl"
+        }
+      ]
+    },
     "winit": {
       "repository": "https://github.com/rust-windowing/winit",
       "package_version": "0.31.0-beta.3",

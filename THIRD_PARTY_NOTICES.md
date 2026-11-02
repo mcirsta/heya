@@ -155,6 +155,15 @@ Apache-2.0 OR MIT. Its source and both license texts are retained in
 [docs/color-emoji.md](docs/color-emoji.md) and
 `patches/parley-color-emoji.patch`.
 
+## SQLite bindings and SQLCipher
+
+`vendor/libsqlite3-sys` is the crates.io libsqlite3-sys 0.38.2 crate (MIT,
+Copyright 2014 The rusqlite developers; `LICENSE`). Its bundled SQLCipher 4.14.0
+amalgamation is Copyright 2008-2020 Zetetic LLC under the BSD-style license in
+`sqlcipher/LICENSE`, and contains the public-domain SQLite 3.51.3. Heya's
+Windows CNG crypto provider is the only addition; see
+[patches/libsqlite3-sys-windows-cng.patch](patches/libsqlite3-sys-windows-cng.patch).
+
 ## Slint renderer source
 
 `vendor/i-slint-renderer-skia` preserves the upstream Slint 1.18.1 source headers

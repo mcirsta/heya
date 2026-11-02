@@ -143,13 +143,25 @@ fn open_log(path: &Path) -> io::Result<Sink> {
     Ok(Sink { file, bytes })
 }
 
-fn default_log_path() -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return None;
+/// macOS uses ~/Library/Logs/Heya; Windows uses `logs` beside Heya's local
+/// data, because release builds have no console. Linux logs on request only.
+fn log_directory() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(
+            directories::BaseDirs::new()?
+                .home_dir()
+                .join("Library/Logs/Heya"),
+        )
+    } else if cfg!(windows) {
+        let dirs = directories::ProjectDirs::from("org", "heya", "Heya")?;
+        Some(dirs.data_local_dir().with_file_name("logs"))
+    } else {
+        None
     }
-    let directory = directories::BaseDirs::new()?
-        .home_dir()
-        .join("Library/Logs/Heya");
+}
+
+fn default_log_path() -> Option<PathBuf> {
+    let directory = log_directory()?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

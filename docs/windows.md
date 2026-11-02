@@ -1,11 +1,11 @@
 # Windows port preparation
 
-Status on 2 November 2026: **no Windows build has been produced or tested.**
-This document records a code-reading analysis at commit `091e495`, the small
-preparatory changes made with it, and a proposed plan. Statements about how
-Windows code paths behave come from reading the source and pinned
-dependencies, not from running them. The first manual run of the Windows
-workflow is the first real evidence.
+Status on 2 November 2026: **the Windows build, strict lint and synthetic
+tests pass on the development machine** (see [Phase 0 results](#phase-0-results)).
+The demo has not been started yet, and no live account has been used. This
+document began as a code-reading analysis at commit `091e495`; the table of
+expected behavior below is still from that reading unless a result says
+otherwise.
 
 Windows follows the macOS approach: Rust and Slint everywhere, and native
 platform services behind the existing `cfg`-gated adapters. Linux and macOS
@@ -33,15 +33,15 @@ unverified.
 | --- | --- | --- |
 | Window, input, clipboard, drops | winit Win32 through Slint; arboard's Windows backend, including `CF_HDROP` file lists | Verify IME, Explorer drops, clipboard images with alpha |
 | Rendering | Skia over Direct3D 12 through wgpu, with Skia CPU fallback (changed below) | Verify on real GPUs and on the WARP/basic display adapter |
-| Encrypted storage | SQLCipher with vendored OpenSSL; Credential Manager through keyring | Opt-in keyring test; storage-change restart race (below) |
+| Encrypted storage | SQLCipher with a Windows CNG crypto provider ([below](#sqlcipher-without-openssl)); Credential Manager through keyring | Opt-in keyring test; storage-change restart race (below) |
 | Data paths | `%LOCALAPPDATA%\heya\Heya\data\default-v2`; settings in `%APPDATA%\heya\Heya\config` | None known |
 | File permissions | Unix `0600`/`0700` steps skipped; files inherit the profile ACL | Consider an explicit owner-only DACL, mainly for unencrypted storage |
 | Open/save/folder dialogs | `Error::Picker` | Native adapter required for attachments and downloads |
-| PDF first-page previews | Unavailable (changed below) | Isolated native renderer |
+| PDF first-page previews | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, video, calls | `Disabled` / `NotBuilt` | Native media adapters |
-| Emoji availability | Every emoji reported available | Coverage probe against Segoe UI Emoji |
+| Emoji availability | The Linux shaping probe, now `font_emoji.rs`, checks Segoe UI Emoji; flags (drawn as two letters) and newer emoji are hidden from the picker | Received flags still show as letter pairs |
 | Taskbar badge | No-op | `ITaskbarList3` overlay icon |
-| Startup diagnostics | Only with `--startup-trace` | Automatic log directory |
+| Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
 | Accessibility | Bridge disabled in the pinned Slint snapshot | Same as Linux and macOS |
 
 ## Build prerequisites
@@ -52,26 +52,28 @@ checks them on Windows. It does not install anything.
 | Tool | Why | Source |
 | --- | --- | --- |
 | Rust 1.99+ with the MSVC host | `rust-version`; CI uses 1.99.1 | [rustup-init.exe](https://win.rustup.rs/x86_64) |
-| Visual Studio 2022 Build Tools, *Desktop development with C++* (MSVC v143 and a Windows 10/11 SDK) | Rust's MSVC linker; `cc` builds of ring, SQLCipher and libopus; OpenSSL's `nmake` | [vs_BuildTools.exe](https://aka.ms/vs/17/release/vs_BuildTools.exe) |
-| CMake on `PATH` | The SDK's `voip` feature builds libopus through `opusic-sys` | [cmake.org](https://cmake.org/download/) (choose *Add CMake to the system PATH*) |
-| Strawberry Perl | OpenSSL `Configure` for SQLCipher. Git for Windows' MSYS perl does not work for MSVC builds | [strawberryperl.com](https://strawberryperl.com/) |
-| NASM (optional) | Without it OpenSSL builds with `no-asm`, so SQLCipher page encryption runs without assembly | [nasm.us](https://www.nasm.us/) (add its folder to `PATH`) |
+| Visual Studio Build Tools (2022 or newer), *Desktop development with C++* (MSVC and a Windows 10/11 SDK) | Rust's MSVC linker; `cc` builds of ring, SQLCipher and libopus | [vs_BuildTools.exe](https://aka.ms/vs/17/release/vs_BuildTools.exe) |
+| CMake, on `PATH` or through the `CMAKE` variable | The SDK's `voip` feature builds libopus through `opusic-sys` | Bundled with the Build Tools' recommended components |
 | Python 3.11+ (optional) | Project scripts only | [python.org](https://www.python.org/downloads/windows/) |
 
-This development machine runs Windows 10 IoT Enterprise LTSC 2021 without
-winget. Git is installed; none of the tools above are present yet. After
-downloading the installers:
+Perl, NASM and OpenSSL are not needed: SQLCipher uses Windows CNG on Windows
+([below](#sqlcipher-without-openssl)).
 
 ```powershell
 .\vs_BuildTools.exe --passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
 .\rustup-init.exe -y --default-host x86_64-pc-windows-msvc
 ```
 
-The Build Tools' bundled CMake is only on `PATH` inside a Developer
-PowerShell, so install CMake separately (or set the `CMAKE` environment
-variable to its path). If another `perl` appears earlier on `PATH`, set
-`OPENSSL_SRC_PERL` to Strawberry's `perl.exe`. openssl-src reads that variable
-first, then `PERL`.
+The Build Tools' CMake is only on `PATH` inside a Developer PowerShell. The
+`cmake` crate honors the `CMAKE` environment variable, so point it at the
+bundled copy once, for your user:
+
+```powershell
+[Environment]::SetEnvironmentVariable('CMAKE', "$(& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath)\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe", 'User')
+```
+
+This machine (Windows 10 IoT Enterprise LTSC 2021, no winget) has Rust 1.99.1
+and Visual Studio 18 Build Tools with the Windows SDK 10.0.26100.
 
 On the first build, `skia-bindings` downloads prebuilt Skia binaries from
 GitHub, so network access is required. If no prebuilt binary exists for the
@@ -85,6 +87,46 @@ python scripts/check_environment.py
 cargo build --locked
 cargo run --locked -- --demo
 ```
+
+## Phase 0 results
+
+On 2 November 2026 on this machine (Windows 10 LTSC 2021, Xeon E5-2697A v4,
+Radeon RX 550), with Rust 1.99.1, Visual Studio 18 Build Tools, Windows SDK
+10.0.26100 and the Build Tools' CMake set through `CMAKE`, and no Perl,
+NASM or OpenSSL:
+
+| Check | Result |
+| --- | --- |
+| `cargo build --all-targets` (debug) | Passed; 5 min 45 s from a clean target directory, including the prebuilt Skia download |
+| `cargo fmt --check` | Passed |
+| `cargo clippy --locked --all-targets -- -D warnings` | Passed after scoping four Windows-only dead-code cases (features whose producers are Linux/macOS adapters) |
+| `cargo test --locked` | 315 passed, 0 failed, 10 ignored (helper-process fixtures and opt-in checks); the protocol-store integration test passed |
+| SQLCipher provider | `PRAGMA cipher_provider` is `cng`; the independent page-format test passed; the passphrase (PBKDF2, 256,000 iterations) and wrong-key paths passed |
+| Opt-in Credential Manager test | Passed; the disposable entry was removed |
+| Storage-change restart | The new bounded wait for the exiting process's lock passed its synthetic test |
+
+The first build failed until the working tree used LF: `vendor/wacore` hashes
+`tables.proto`. The build reported nothing that needed Perl, NASM or
+OpenSSL. Not yet run here: the demo window and the Windows CI job.
+
+## Phase 1 progress
+
+Done on 2 November 2026, checked by the full suite on this machine (320
+passed, 0 failed, 12 ignored, plus the protocol-store integration test) and
+strict Clippy:
+
+- **Storage-change restart race:** the restarted converter waits up to 10 s
+  for the exiting process's lock (`storage_mode.rs`), with a synthetic test.
+- **Credential Manager:** the opt-in keyring test passed against the real
+  store.
+- **Startup logs:** written to `%LOCALAPPDATA%\heya\Heya\logs`.
+- **Emoji coverage:** Segoe UI Emoji is probed through the shared shaper. A
+  flag must now shape to a single glyph; Segoe UI Emoji has no flag glyphs.
+- **PDF previews:** a confined WARP helper ([PDF previews](#pdf-previews)).
+
+Still open in phase 1: open/save/folder dialogs with filename sanitization,
+Mark of the Web, the executable manifest, icon and GUI subsystem, and a
+deliberate live check by the owner.
 
 ## Changes made in this preparation
 
@@ -101,9 +143,10 @@ All of these leave Linux and macOS builds unchanged.
    `core.autocrlf=true`, so all 780 text files were checked out with CRLF.
    Git also classified `tests/fixtures/preview-*.pdf` as text, and the CRLF
    conversion corrupted those PDFs, which `include_bytes!` embeds. Every file
-   is now checked out with LF, and known binary types are marked binary. The
-   three fixtures were restored from the index. To convert the remaining
-   working-tree files after committing:
+   is now checked out with LF, and known binary types are marked binary. CRLF
+   also breaks the SDK build: `vendor/wacore`'s build script hashes
+   `tables.proto`. This checkout was converted on 2 November 2026. To convert
+   another existing Windows checkout:
 
    ```bash
    git rm -r --cached -q . && git reset --hard HEAD
@@ -114,17 +157,16 @@ All of these leave Linux and macOS builds unchanged.
    than Linux and macOS used to run `pdftoppm` found on `PATH`, with no
    sandbox, on PDFs any contact can send. It now returns `Unavailable`.
    `SUPPORTED` also stops the document-preview source from downloading a PDF
-   of up to 16 MiB only to discard it. Sender-supplied thumbnails still work.
-   A Windows-only test asserts that the renderer is unavailable. The rendering
-   test is limited to Linux and macOS.
+   of up to 16 MiB only to discard it. Windows has since gained its own
+   confined renderer (phase 1); the `Unavailable` path remains for other
+   platforms.
 4. **Default font** (`src/preferences.rs`). Inter is not bundled; Linux
    installs it as a package. Windows now defaults to **System** (Segoe UI),
    as macOS does, instead of a font missing on a stock install. Users can
    still choose Inter.
 5. **Environment check** (`scripts/check_environment.py`). Adds Windows checks
-   for the MSVC host, Build Tools, Windows SDK, native Perl, CMake and NASM.
-   This machine has no Python yet, so the script itself has not been run on
-   Windows.
+   for the MSVC host, Build Tools, Windows SDK and CMake. This machine has no
+   Python yet, so the script itself has not been run on Windows.
 6. **CI** (`.github/workflows/windows.yml`). A manual (`workflow_dispatch`)
    job on `windows-2025` that builds, lints and tests, then starts the
    synthetic demo with `--startup-check` on both the default and the CPU
@@ -152,72 +194,99 @@ Proposed Windows implementations, following the macOS table:
 | Executable | Icon, version resource and manifest (PerMonitorV2 DPI, UTF-8 code page, long paths); `windows_subsystem = "windows"` for release builds, with `AttachConsole` for `--help` |
 | Logs | Write startup diagnostics automatically under `%LOCALAPPDATA%\Heya\Logs`, as macOS does under `~/Library/Logs/Heya` |
 
+## SQLCipher without OpenSSL
+
+The owner does not want Perl as a build dependency. Perl was needed only
+because libsqlite3-sys builds OpenSSL from source for SQLCipher's crypto, and
+libsqlite3-sys is the only crate in the dependency tree that uses OpenSSL.
+
+On Windows, SQLCipher now uses the operating system's CNG (bcrypt.dll), just as
+macOS uses CommonCrypto. SQLCipher 4.14.0 has an official
+`SQLCIPHER_CRYPTO_CUSTOM` provider hook. `vendor/libsqlite3-sys` carries a
+193-line provider modeled on SQLCipher's own CommonCrypto provider. It covers
+AES-256-CBC without padding, HMAC-SHA1/256/512, PBKDF2 and the system RNG,
+using Windows 10 predefined algorithm handles. It is compiled in the
+amalgamation's translation unit, so the provider structure always matches the
+bundled SQLCipher.
+
+The build-script change applies only to Windows MSVC builds with
+`bundled-sqlcipher` and no configured OpenSSL. Linux keeps its vendored
+OpenSSL; macOS keeps CommonCrypto. Provenance, reproduction and status are in
+[the patch queue](../patches/README.md#windows-sqlcipher-crypto).
+
+Databases keep the standard SQLCipher 4 format. A cross-platform test reads a
+Heya-keyed database without SQLCipher: it verifies every page's HMAC-SHA512
+with an independently computed PBKDF2 key, decrypts with AES-256-CBC, and
+checks the SQLite header and a row marker.
+
 ## PDF previews
 
-Until a Windows renderer exists, Heya does not render first pages there.
-Document cards behave as an unrenderable PDF does on Linux:
+Implemented on 2 November 2026 (phase 1). Windows renders the same first-page
+strip as Linux and macOS: page one at the strip's full width, top-aligned on
+white, 768×320 px, as PNG of at most 1 MiB. Only PDFs without a usable
+supplied preview image are rendered.
 
-- A supplied preview image of sufficient resolution looks the same as on the
-  other platforms.
-- A low-resolution supplied thumbnail is shown as supplied.
-- A PDF without a preview image keeps its file icon.
+**Engine.** The PDF engine built into Windows 10 and 11 (`Windows.Data.Pdf`),
+with no Store package or bundled PDF library. The helper loads the document
+from an `InMemoryRandomAccessStream`, so no plaintext file is ever written. It
+renders through `IPdfRendererNative::RenderPageToDeviceContext` into a Direct2D
+context that the helper creates on **WARP**, Windows' software rasterizer.
 
-No PDF is downloaded just for a preview. Only PDFs without a usable supplied
-image are affected.
+**Why WARP, not `PdfPage.RenderToStreamAsync`.** The simpler stream API
+creates its own hardware GPU device. On this machine every process that
+rendered through it faulted at exit inside the AMD Radeon D3D11 driver
+(`atidxx64.dll` 31.0.12029.10015, offset `0x3be36`). Windows Error Reporting
+recorded the same fault in `powershell.exe` during the first API probe, before
+any Heya helper existed. It occurred deterministically, with Medium or Low
+integrity and with implicit or explicit COM initialization. WARP avoids it at
+the source. It also keeps GPU driver code out of the process that parses
+untrusted PDFs, and its 96 DPI context renders at exact pixel sizes; the
+stream API's output followed the 150% display scale. With WARP, every helper
+run exits normally and no faults are recorded.
 
-Proposed renderer: `Windows.Data.Pdf`, the PDF API built into Windows 10 and
-11. It needs neither a Store package nor a bundled PDF library.
+**Isolation.** Each helper run is confined as follows:
 
-Checked on this machine on 2 November 2026 (Windows 10 IoT Enterprise LTSC
-2021, build 19044.7807) through Windows PowerShell's WinRT projection, not Heya
-code:
+- Heya places the helper in a Job Object before sending any bytes. Closing
+  the job kills the helper, including after a Heya crash.
+- The job limits it to 512 MiB of memory and 5 s of CPU (the Linux sandbox
+  values) and one active process, and blocks the desktop, clipboard and
+  other windows.
+- The helper drops itself to Low integrity before reading input.
+- `pdf_preview::run`'s 8 s timeout, kill-on-drop and output bounds apply as
+  on the other platforms.
 
-- `Windows.Data.Pdf.dll` 10.0.19041 is installed.
-- The three synthetic fixtures loaded from an in-memory stream and rendered
-  page one to PNG: 243 ms for the first call, 44–64 ms afterwards.
-- The landscape page rendered as expected, and the rotated fixture's 90°
-  rotation was applied. The existing test exempts rotated pages from the
-  red-area check.
-- At exactly 768 px, the portrait page's one-point rules produced 576
-  transitions on row 230. The existing test requires more than 400.
-- The corrupt synthetic PDF was rejected with an error.
+| Test (Windows) | Establishes |
+| --- | --- |
+| `actual_pdf_renders_first_page_at_card_resolution_without_plaintext_files` | Portrait, landscape and rotated fixtures produce 768×320 strips with text, one-pixel rules and no lower-page content; the archive and presenter retain them; non-PDF, oversized and corrupt input fail |
+| `windows_helper_jobs_block_child_processes_and_runaway_cpu` | A confined helper cannot start another process; a busy loop stops at the CPU limit |
+| `the_windows_pdf_helper_cannot_write_user_files_after_dropping_integrity` | After lowering itself, the helper cannot write in the user's temp directory |
 
-This establishes that the API is available here and renders at the needed
-quality. It does not establish Heya's helper, its isolation or its timings.
+Debug-build render time on this machine is about 350 ms per strip, including
+process start. Real-world PDFs, password-protected files and Windows 11 have
+not been checked.
 
-- **Same contract as the macOS helper.** A `--heya-pdf-worker` child reads at
-  most `MAX_PDF_BYTES` from stdin and writes one PNG strip to stdout. The
-  bytes go through an `InMemoryRandomAccessStream`, never a plaintext
-  temporary file. `pdf_preview::run` keeps its 8-second timeout,
-  kill-on-drop and output bounds unchanged.
-- **Rendering.** Render page one with `PdfPage.RenderToStreamAsync` at the card
-  width, then produce the existing `document_previews::WIDTH`×`HEIGHT` strip.
-  The portrait, landscape and rotated fixtures define the expected cropping.
-- **Display scaling.** `DestinationWidth` is in device-independent pixels, and
-  the output follows the display scale. This machine runs at 150% (144 DPI):
-  requesting 768 returned 1152 px, while requesting 512 returned 768 px. The
-  calling process still reported 96 DPI from `GetDpiForSystem`, so the helper
-  cannot derive the factor that way. Measure the scale from an actual render
-  and request exactly `WIDTH` device pixels. Resampling afterwards would blur
-  the one-pixel detail the test checks.
-- **Isolation.** Run the helper in a Job Object that kills it when Heya's
-  handle closes. Limit it to 512 MiB of memory and 5 seconds of CPU, as on
-  Linux, allow one active process, and apply UI restrictions. Add a
-  low-integrity token; evaluate AppContainer afterwards. No account files,
-  network or window are needed.
-- **Tests.** Re-enable the fixture rendering test on Windows. Add rejection
-  of non-PDF and corrupt input, plus stalled-helper timeout and cancellation
-  checks, as the Linux test does.
-- **Dependency.** This needs the `windows` crate as a direct dependency (PDF,
-  stream, WinRT and job-object features), which changes `Cargo.lock`. It
-  therefore waits for a working Windows toolchain.
+### Isolation on each platform
 
-PDFium (a bundled `pdfium.dll` through `pdfium-render`) would also work, but it
-adds a native library to ship and update. That conflicts with the native
-direction used on macOS.
+Any contact can send a PDF, and a PDF without a usable preview image is parsed
+without a click. The platforms differ in what a compromised parser could do:
 
-The helper does not depend on the media work, so it is part of phase 1
-(decided 2 November 2026).
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Parser | Poppler `pdftoppm` | Quartz (CoreGraphics) | Windows PDF engine on WARP |
+| Separate process, timeout, output bound | Yes | Yes | Yes |
+| Memory and CPU limits | 512 MiB, 5 s (`prlimit`) | None | 512 MiB, 5 s (Job Object) |
+| Read user files and Heya's data | No (bubblewrap mounts only `/usr`, `/lib`, fonts) | **Yes** | **Yes** (Low integrity blocks writes, not reads) |
+| Network | No (`--unshare-all`) | **Yes** | **Yes** |
+| Write user files | No | **Yes** | No |
+| Start other processes | Yes, inside the sandbox | **Yes** | No |
+| Kernel attack surface | No seccomp filter | Not reduced | Not reduced |
+
+macOS is the gap. The helper runs with full user rights, as
+[docs/macos.md](macos.md) states ("not an App Sandbox or XPC service"), and
+CoreGraphics' PDF decoders have been exploited without a click (FORCEDENTRY).
+A restrictive Seatbelt profile or an XPC service, plus resource limits, should
+be added. On Windows, an AppContainer would add the missing read and network
+restrictions. On Linux, a seccomp filter would narrow the kernel surface.
 
 ## Known issues to address during bring-up
 
@@ -254,9 +323,11 @@ Found by code reading; none has been reproduced yet.
    `NUL`, `COM1`…) and trailing dots or spaces, and `:` names an alternate data
    stream. Sanitize in the Windows picker adapter.
 7. **Credential failures.** `keyring_failure` ([storage.rs:50](../src/storage.rs#L50))
-   classifies typed causes only on Linux and macOS. On Windows every failure is
-   retryable; confirm that no permanent Credential Manager error retries
-   forever.
+   classifies typed causes only on Linux and macOS. Only `KeyringUnavailable`
+   is retried automatically, and Windows never produces it, so a Credential
+   Manager failure is shown once and waits for **Connect**. That matches
+   Credential Manager, which has no locked or still-starting state. Real
+   Credential Manager behavior still needs the opt-in keyring test.
 8. **Console window.** No `windows_subsystem` attribute is set, so a release
    build started from Explorer also opens a console.
 

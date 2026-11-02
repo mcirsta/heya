@@ -56,10 +56,8 @@ zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
-
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
 # Preserve the existing Linux renderer selection.
 slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8", default-features = false, features = ["renderer-software", "renderer-skia-vulkan", "renderer-skia-opengl"] }
 
@@ -76,7 +74,11 @@ cc = "1.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+# SQLCipher uses Windows CNG through vendor/libsqlite3-sys: no OpenSSL or Perl.
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher"] }
 keyring = { version = "3.6", features = ["windows-native"] }
+# Windows PDF strips on WARP and helper confinement; the version Slint already locks.
+windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Pdf"] }
 # Skia's platform renderer uses Direct3D 12 on Windows, with Skia's CPU surface
 # as the fallback. The Linux Vulkan feature would take priority over D3D12 here.
 slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8", default-features = false, features = ["renderer-skia"] }
@@ -88,6 +90,9 @@ slint-build = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf809619
 flate2 = "1"
 # Independent reader for checking Heya's stored ZIP output in tests.
 zip = { version = "9.4", default-features = false }
+# Independent SQLCipher page-format check (storage tests); versions already locked.
+aes = "0.8"
+hmac = "0.12"
 i-slint-backend-testing = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8" }
 
 i-slint-renderer-skia = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8" }
@@ -126,6 +131,8 @@ whatsapp-rust = { path = "vendor/whatsapp-rust" }
 winit-x11 = { path = "vendor/winit-x11" }
 # Standard Linux file-list framing; see patches/arboard-uri-list.patch.
 arboard = { path = "vendor/arboard" }
+# Windows CNG SQLCipher provider; see patches/libsqlite3-sys-windows-cng.patch.
+libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 parley = { path = "vendor/parley" }
 # Pinned text-coverage and opacity-layer patches; see patches/README.md.
 [patch."https://github.com/slint-ui/slint"]

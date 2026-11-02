@@ -17,7 +17,8 @@ cleanup command and how to recreate them; application binaries belong in release
 **Status: first live text-messaging and encrypted-archive implementation.**
 Linux is the reference implementation, and the native macOS port is now active.
 Windows is the next planned target; [Windows port preparation](docs/windows.md)
-covers its analysis, prerequisites and plan (no Windows build is tested yet).
+covers its analysis, prerequisites and plan. The Windows build and synthetic
+tests pass; the app itself is not yet validated there.
 Heya implements QR
 pairing, encrypted session resume, incoming direct/group text, history import,
 saved drafts, paged conversations, outgoing file/photo attachments, voice recording/sending and a durable outbox. Automated tests
@@ -69,7 +70,8 @@ Edits stay out of ordinary chat bubbles; retained edits
 wait for their original message. History-sharing notices and phone-only codes
 have explicit display rules. See [message events](docs/message-events.md).
 
-macOS startup diagnostics are saved automatically under `~/Library/Logs/Heya`.
+macOS startup diagnostics are saved automatically under `~/Library/Logs/Heya`;
+Windows uses `%LOCALAPPDATA%\heya\Heya\logs`.
 If the process appears in the Dock without a window, retain the newest logs and
 try `--software-rendering --demo` after closing it. See
 [GUI startup diagnostics](docs/macos.md#gui-startup-diagnostics) for checkpoints,

@@ -2481,6 +2481,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 name = "heya"
 version = "0.1.0-alpha.3"
 dependencies = [
+ "aes 0.8.4",
  "anyhow",
  "arboard",
  "async-channel",
@@ -2498,6 +2499,7 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "hkdf 0.12.4",
+ "hmac 0.12.1",
  "i-slint-backend-testing",
  "i-slint-core",
  "i-slint-renderer-skia",
@@ -2521,6 +2523,7 @@ dependencies = [
  "url",
  "webbrowser",
  "whatsapp-rust",
+ "windows",
  "windows-sys 0.61.2",
  "zbus 5.19.0",
  "zeroize",
@@ -3364,8 +3367,6 @@ dependencies = [
 [[package]]
 name = "libsqlite3-sys"
 version = "0.38.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8"
 dependencies = [
  "cc",
  "openssl-sys",

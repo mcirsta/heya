@@ -26,6 +26,8 @@ mod downloads;
 mod downloads_file;
 mod downloads_picker;
 mod fixtures;
+#[cfg(any(target_os = "linux", windows))]
+mod font_emoji;
 #[cfg(all(target_os = "linux", feature = "media-gstreamer"))]
 mod gstreamer_call;
 #[cfg(all(target_os = "linux", feature = "media-gstreamer"))]
@@ -34,8 +36,6 @@ mod gstreamer_call_video;
 mod gstreamer_memory;
 #[cfg(all(target_os = "linux", feature = "media-gstreamer"))]
 mod gstreamer_video;
-#[cfg(target_os = "linux")]
-mod linux_emoji;
 mod live_presentation;
 mod local_worker;
 mod location_maps;
@@ -155,6 +155,8 @@ mod voice;
 mod voice_recorder;
 mod whatsapp_link;
 mod window_state;
+#[cfg(windows)]
+mod windows_native;
 mod zip_store;
 
 use slint::ComponentHandle;
@@ -243,7 +245,7 @@ fn options_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options
             }
             "--help" | "-h" => {
                 println!(
-                    "Heya\n\nUsage: heya [--demo | --offline] [--light | --dark] [--size WIDTHxHEIGHT] [--demo-chat ID] [--screenshot FILE.png] [--ui-benchmark] [--software-rendering] [--startup-trace FILE.log] [--startup-check]\n\nSaved sessions resume automatically unless disabled in Settings → Account. On first use, click Connect to link WhatsApp.\n--offline opens saved chats without connecting, regardless of that setting; encrypted storage still requires the OS key store. Connect remains available.\n--demo uses synthetic chats without opening account files or the network.\n--demo-chat selects a synthetic chat (1–16); 7 demonstrates message cards; 8 dates and spacing; 9 received photos; 10 received audio; 11 received documents; 12 pin/unpin notices; 13 color emoji; 14 received videos; 15 call history; 16 an empty conversation.\n--screenshot requires --demo and exits after capturing the synthetic UI.\n--ui-benchmark requires --demo, measures synthetic updates/resizing and exits; it cannot be combined with --screenshot.\n--software-rendering uses Skia's CPU renderer for GUI troubleshooting.\n--startup-trace writes bounded GUI checkpoints, without account content. macOS logs startup automatically under ~/Library/Logs/Heya.\n--startup-check requires --demo and exits after the first native redraw returns; do not combine it with screenshots or benchmarks."
+                    "Heya\n\nUsage: heya [--demo | --offline] [--light | --dark] [--size WIDTHxHEIGHT] [--demo-chat ID] [--screenshot FILE.png] [--ui-benchmark] [--software-rendering] [--startup-trace FILE.log] [--startup-check]\n\nSaved sessions resume automatically unless disabled in Settings → Account. On first use, click Connect to link WhatsApp.\n--offline opens saved chats without connecting, regardless of that setting; encrypted storage still requires the OS key store. Connect remains available.\n--demo uses synthetic chats without opening account files or the network.\n--demo-chat selects a synthetic chat (1–16); 7 demonstrates message cards; 8 dates and spacing; 9 received photos; 10 received audio; 11 received documents; 12 pin/unpin notices; 13 color emoji; 14 received videos; 15 call history; 16 an empty conversation.\n--screenshot requires --demo and exits after capturing the synthetic UI.\n--ui-benchmark requires --demo, measures synthetic updates/resizing and exits; it cannot be combined with --screenshot.\n--software-rendering uses Skia's CPU renderer for GUI troubleshooting.\n--startup-trace writes bounded GUI checkpoints, without account content. macOS logs startup automatically under ~/Library/Logs/Heya, Windows under %LOCALAPPDATA%\\heya\\Heya\\logs.\n--startup-check requires --demo and exits after the first native redraw returns; do not combine it with screenshots or benchmarks."
                 );
                 return Ok(None);
             }
@@ -285,10 +287,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--heya-video-worker") {
         std::process::exit(if video_process::child().is_ok() { 0 } else { 1 });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if std::env::args().nth(1).as_deref() == Some("--heya-pdf-worker") {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
-        macos::pdf_worker(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        #[cfg(target_os = "macos")]
+        macos::pdf_worker(&args);
+        #[cfg(windows)]
+        windows_native::pdf_worker(&args);
     }
     if std::env::args().nth(1).as_deref() == Some("--heya-call-audio-worker") {
         call_audio::child_main();
@@ -405,13 +411,13 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     let window_path = window_state.path();
     let (preferences, wallpaper, storage_status, window_saved) =
         runtime.block_on(runtime.spawn_blocking(move || {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 worker_trace.record("emoji_probe", "begin");
                 #[cfg(target_os = "macos")]
                 macos::prepare_emoji_support();
-                #[cfg(target_os = "linux")]
-                linux_emoji::prepare_emoji_support();
+                #[cfg(any(target_os = "linux", windows))]
+                font_emoji::prepare_emoji_support();
                 worker_trace.record("emoji_probe", "ok");
             }
             worker_trace.record("preferences_load", "begin");

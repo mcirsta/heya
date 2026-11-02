@@ -1,7 +1,8 @@
-//! Render PDF pages in a short-lived helper: Quartz on macOS, Poppler on Linux.
-//! PDF bytes and pixels travel over pipes, never through plaintext cache files.
+//! Render PDF pages in a short-lived helper: Quartz on macOS, Poppler on Linux,
+//! Windows.Data.Pdf on Windows. PDF bytes and pixels travel over pipes, never
+//! through plaintext cache files.
 use crate::document_previews::MAX_BYTES;
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 use crate::document_previews::{HEIGHT, WIDTH};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
@@ -11,6 +12,8 @@ use tokio::{
 
 pub const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 /// Longest edge of an outgoing document's thumbnail, as WhatsApp Web sends it.
+// The Windows worker does not render whole pages yet.
+#[cfg_attr(windows, allow(dead_code))]
 pub const PAGE_EDGE: u32 = 480;
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// Sending waits for this render, so it gets WhatsApp Web's shorter budget.
@@ -24,7 +27,7 @@ pub const MAX_VIEW_PNG: usize = 48 * 1024 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 /// Platforms with an isolated renderer. Elsewhere PDF cards keep the supplied
 /// thumbnail, and no parser found on PATH ever receives an untrusted PDF.
-pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -49,12 +52,12 @@ enum Job {
     /// The page count only.
     Info,
     /// One whole page for the viewer, longest edge `edge`, scaled up or down.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     View { page: u32, edge: u32 },
 }
 impl Job {
-    /// The macOS worker's mode arguments, after `--heya-pdf-worker`.
-    #[cfg(target_os = "macos")]
+    /// The macOS and Windows worker's mode arguments, after `--heya-pdf-worker`.
+    #[cfg(any(target_os = "macos", windows))]
     fn worker_args(self) -> Vec<String> {
         match self {
             Job::Strip => Vec::new(),
@@ -128,8 +131,13 @@ fn command(job: Job) -> Result<Command, Error> {
         ]);
         Ok(command)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
+        // The Windows worker renders only the received-card strip so far.
+        #[cfg(windows)]
+        if job != Job::Strip {
+            return Err(Error::Unavailable);
+        }
         // The helper exits before creating UI, preferences or account services.
         let mut command = Command::new(std::env::current_exe().unwrap_or_default());
         #[cfg(not(test))]
@@ -153,7 +161,7 @@ fn command(job: Job) -> Result<Command, Error> {
             );
         Ok(command)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = job;
         Err(Error::Unavailable)
@@ -167,9 +175,9 @@ pub async fn render(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
         return Err(Error::Invalid);
     }
     let command = command(Job::Strip)?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let mut command = command;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     command.args([
         "-f",
         "1",
@@ -204,7 +212,7 @@ pub async fn first_page(bytes: Vec<u8>) -> Result<Page, Error> {
     if bytes.len() > MAX_PDF_BYTES || !bytes.starts_with(b"%PDF-") {
         return Err(Error::Invalid);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         // The worker prefixes its PNG with the page count, big-endian.
         let output = run(command(Job::Page)?, bytes, PAGE_TIMEOUT, MAX_BYTES).await?;
@@ -214,7 +222,7 @@ pub async fn first_page(bytes: Vec<u8>) -> Result<Page, Error> {
             pages: Some(u32::from_be_bytes(*count)).filter(|n| *n > 0),
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let mut render = command(Job::Page)?;
         render.args([
@@ -254,19 +262,19 @@ fn viewable(bytes: &[u8]) -> Result<(), Error> {
 pub async fn pages(bytes: Arc<[u8]>) -> Result<u32, Error> {
     viewable(&bytes)?;
     let info = command(Job::Info)?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let mut info = info;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     info.arg("-");
     let output = run(info, bytes, VIEW_TIMEOUT, MAX_BYTES).await?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let count = output
         .as_slice()
         .try_into()
         .ok()
         .map(u32::from_be_bytes)
         .filter(|n| *n > 0);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let count = page_count(&output);
     count.ok_or(Error::Failed)
 }
@@ -279,9 +287,9 @@ pub async fn view(bytes: Arc<[u8]>, page: u32, edge: u32) -> Result<Vec<u8>, Err
         return Err(Error::Invalid);
     }
     let render = command(Job::View { page, edge })?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let mut render = render;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     render.args([
         "-f",
         &page.to_string(),
@@ -298,7 +306,7 @@ pub async fn view(bytes: Arc<[u8]>, page: u32, edge: u32) -> Result<Vec<u8>, Err
     run(render, bytes, VIEW_TIMEOUT, MAX_VIEW_PNG).await
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn page_count(info: &[u8]) -> Option<u32> {
     // Metadata lines may carry any encoding; only the count line matters.
     String::from_utf8_lossy(info)
@@ -317,21 +325,27 @@ async fn run(
     limit: usize,
 ) -> Result<Vec<u8>, Error> {
     command.stdin(Stdio::piped()).kill_on_drop(true);
-    #[cfg(all(target_os = "macos", test))]
+    #[cfg(all(any(target_os = "macos", windows), test))]
     command.stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(not(all(target_os = "macos", test)))]
+    #[cfg(not(all(any(target_os = "macos", windows), test)))]
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| Error::Unavailable)?;
+    // Confine the helper before writing any PDF bytes; it parses only after stdin.
+    #[cfg(windows)]
+    let Some(_job) = crate::windows_native::confine_pdf_worker(&child) else {
+        let _ = child.kill().await;
+        return Err(Error::Unavailable);
+    };
     let mut input = child.stdin.take().ok_or(Error::Failed)?;
     // The libtest child writes PNG to stderr so its stdout banners cannot
     // enter the image stream. Production helpers use stdout exclusively.
-    #[cfg(all(target_os = "macos", test))]
+    #[cfg(all(any(target_os = "macos", windows), test))]
     let mut output = child
         .stderr
         .take()
         .ok_or(Error::Failed)?
         .take((limit + 1) as u64);
-    #[cfg(not(all(target_os = "macos", test)))]
+    #[cfg(not(all(any(target_os = "macos", windows), test)))]
     let mut output = child
         .stdout
         .take()

@@ -56,8 +56,8 @@ def inspect_windows_sdk():
 def windows_checks(media):
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
                    "Microsoft Visual Studio", "Installer", "vswhere.exe")
-    # SQLCipher's vendored OpenSSL reads OPENSSL_SRC_PERL, then PERL, then PATH.
-    perl = os.environ.get("OPENSSL_SRC_PERL") or os.environ.get("PERL") or "perl"
+    # The cmake crate honors CMAKE, so Visual Studio's bundled CMake also works.
+    cmake = os.environ.get("CMAKE") or "cmake"
     checks = [
         inspect_command("Rust MSVC host", ["rustc", "-vV"], expect=r"^host: .*-pc-windows-msvc$"),
         # cc and openssl-src locate MSVC through Visual Studio, not PATH.
@@ -66,12 +66,8 @@ def windows_checks(media):
                          "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
                          "-property", "installationVersion"], minimum=(17, 0)),
         inspect_windows_sdk(),
-        # Git for Windows' MSYS perl reports "msys"; OpenSSL's MSVC build needs MSWin32.
-        inspect_command("Native Perl for SQLCipher's vendored OpenSSL",
-                        [perl, "-e", "print qq($^O $^V)"], expect=r"^MSWin32 .*"),
-        inspect_command("CMake for the SDK's Opus codec", ["cmake", "--version"]),
-        # Without NASM, OpenSSL builds with no-asm: slower SQLCipher page encryption.
-        inspect_command("NASM for OpenSSL assembly", ["nasm", "-v"], required=False),
+        # SQLCipher uses Windows CNG here, so neither Perl nor OpenSSL is needed.
+        inspect_command("CMake for the SDK's Opus codec (PATH or CMAKE)", [cmake, "--version"]),
     ]
     if media:
         checks.append({"check": "Windows audio/video", "status": "FAIL",
