@@ -108,8 +108,10 @@ Normal `cargo test --locked` already includes this metadata.
 Linux uses the installed Noto Color Emoji. macOS uses Apple's UI emoji face, with
 synthetic checks for mixed text, standalone emoji, sequences, ordinary text and
 horizontal spacing, plus wrapped-line baseline checks at 1×/2× display scales
-and an offscreen Skia font-loading comparison. Windows
-uses its generic platform emoji family and remains unverified.
+and an offscreen Skia font-loading comparison. Windows bundles Noto Color
+Emoji and puts it first in the generic emoji family; Skia CPU tests check its
+color, size and baseline, but not yet in a native window
+([docs/windows.md](windows.md#emoji)).
 
 To reproduce the synthetic display and emoji-heavy timing workload after an
 optimized build:

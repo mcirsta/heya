@@ -259,10 +259,9 @@ fn apply(ui: &AppWindow, preferences: &Preferences) {
     ui.set_appear_offline(preferences.appear_offline);
     let theme = ui.global::<Theme>();
     theme.set_macos(cfg!(target_os = "macos"));
+    // Windows bundles Noto Color Emoji; see font_emoji.rs.
     theme.set_emoji_font(
-        if cfg!(target_os = "windows") {
-            "Segoe UI Emoji"
-        } else if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos") {
             "Apple Color Emoji"
         } else {
             "Noto Color Emoji"

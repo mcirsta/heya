@@ -3,12 +3,47 @@
 use i_slint_core::textlayout::sharedparley::{fontique, parley};
 use std::{collections::HashSet, sync::OnceLock};
 
-/// The emoji face Heya's theme renders with on this platform.
-const FAMILY: &str = if cfg!(windows) {
-    "Segoe UI Emoji"
-} else {
-    "Noto Color Emoji"
-};
+/// The emoji face Heya's theme renders with: the system package on Linux, the
+/// bundled copy on Windows.
+pub const FAMILY: &str = "Noto Color Emoji";
+
+/// Windows 10's Segoe UI Emoji has no flags and lacks recent emoji, so the
+/// Windows build carries Noto Color Emoji (see docs/windows.md).
+#[cfg(windows)]
+fn bundled_font() -> fontique::Blob<u8> {
+    static FONT: OnceLock<fontique::Blob<u8>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let data: &'static [u8] = include_bytes!("../ui/assets/NotoColorEmoji.ttf");
+        fontique::Blob::new(std::sync::Arc::new(data))
+    })
+    .clone()
+}
+
+/// Adds the bundled font to `collection` and puts it ahead of the system's
+/// emoji family, which message text falls back to (docs/color-emoji.md).
+#[cfg(windows)]
+pub fn register_bundled_font(collection: &mut fontique::Collection) {
+    let bundled: Vec<_> = collection
+        .register_fonts(bundled_font(), None)
+        .into_iter()
+        .map(|(family, _)| family)
+        .collect();
+    let system: Vec<_> = collection
+        .generic_families(fontique::GenericFamily::Emoji)
+        .filter(|family| !bundled.contains(family))
+        .collect();
+    collection.set_generic_families(
+        fontique::GenericFamily::Emoji,
+        bundled.into_iter().chain(system),
+    );
+}
+
+/// Registers the bundled font in Slint's process-wide collection. Call on the
+/// UI thread once the platform is selected.
+#[cfg(windows)]
+pub fn register_with_slint() {
+    register_bundled_font(&mut slint::fontique_011::shared_collection());
+}
 
 static EMOJI_SUPPORT: OnceLock<Option<HashSet<&'static str>>> = OnceLock::new();
 
@@ -45,6 +80,8 @@ fn supported_emojis(
     family: &str,
 ) -> Option<HashSet<&'static str>> {
     let mut fonts = parley::FontContext::new();
+    #[cfg(windows)]
+    register_bundled_font(&mut fonts.collection);
     let mut query = fonts.collection.query(&mut fonts.source_cache);
     query.set_families([fontique::QueryFamily::Named(family)]);
     let mut emoji_font = None;
@@ -78,7 +115,8 @@ fn supported_emojis(
             }
         }
         // Without a flag ligature, regional indicators are separate letters that
-        // still fit one cell (Segoe UI Emoji has no flags). A flag is one glyph.
+        // still fit one cell (Windows 10's Segoe UI Emoji has no flags). A flag
+        // is one glyph.
         let flag = text
             .chars()
             .any(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c));
@@ -99,10 +137,6 @@ fn supported_emojis(
 mod tests {
     #[test]
     fn retains_complete_sequences_and_rejects_missing_or_split_glyphs() {
-        // Windows 10's Segoe UI Emoji has neither flags nor Emoji 14 sequences.
-        #[cfg(windows)]
-        let supported = ["😀", "👩🏽‍💻", "1️⃣", "👨‍👩‍👧‍👦"];
-        #[cfg(not(windows))]
         let supported = ["😀", "👩🏽‍💻", "🫱🏻‍🫲🏼", "🇷🇴", "1️⃣", "👨‍👩‍👧‍👦"];
         let rejected = ["", "\u{10ffff}", "😀😀", "😀\n😀", "Latin"];
         let choices =
@@ -126,13 +160,36 @@ mod tests {
         assert!(unsupported.is_empty());
     }
 
-    /// Segoe UI Emoji draws regional indicators as separate letters. A flag
-    /// would appear as two boxed letters, so the picker must not offer it.
+    /// The bundled font must lead the generic emoji family once, even when
+    /// registered again, so message text reaches it before Segoe UI Emoji.
     #[cfg(windows)]
     #[test]
-    fn windows_flags_split_into_letters_are_not_offered() {
-        let choices = super::supported_emojis(["🇷🇴", "🏁"], super::FAMILY).unwrap();
-        assert!(!choices.contains("🇷🇴"));
-        assert!(choices.contains("🏁"));
+    fn bundled_font_leads_the_windows_emoji_family() {
+        use super::{fontique, parley};
+        let mut fonts = parley::FontContext::new();
+        let system: Vec<_> = fonts
+            .collection
+            .generic_families(fontique::GenericFamily::Emoji)
+            .collect();
+        super::register_bundled_font(&mut fonts.collection);
+        super::register_bundled_font(&mut fonts.collection);
+        let families: Vec<_> = fonts
+            .collection
+            .generic_families(fontique::GenericFamily::Emoji)
+            .collect();
+        let noto = fonts.collection.family_id(super::FAMILY).unwrap();
+        assert_eq!(families[0], noto);
+        assert_eq!(families.iter().filter(|&&f| f == noto).count(), 1);
+        assert!(system.iter().all(|family| families.contains(family)));
+        let mut query = fonts.collection.query(&mut fonts.source_cache);
+        query.set_families([fontique::QueryFamily::Generic(
+            fontique::GenericFamily::Emoji,
+        )]);
+        let mut first = None;
+        query.matches_with(|font| {
+            first = Some(font.blob.id());
+            fontique::QueryStatus::Stop
+        });
+        assert_eq!(first, Some(super::bundled_font().id()));
     }
 }

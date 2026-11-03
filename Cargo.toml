@@ -88,7 +88,8 @@ keyring = { version = "3.6", features = ["windows-native"] }
 windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Pdf"] }
 # Skia's platform renderer uses Direct3D 12 on Windows, with Skia's CPU surface
 # as the fallback. The Linux Vulkan feature would take priority over D3D12 here.
-slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8", default-features = false, features = ["renderer-skia"] }
+# The fontique API registers the bundled emoji font (font_emoji.rs).
+slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8", default-features = false, features = ["renderer-skia", "unstable-fontique-011"] }
 
 [dev-dependencies]
 flate2 = "1"

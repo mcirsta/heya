@@ -249,6 +249,20 @@
       "role": "Eight shared palette files and Lucide icons resolved by the pinned ZapFast lockfile; no runtime dependency",
       "license": "MIT; Lucide assets ISC"
     },
+    "noto-color-emoji": {
+      "repository": "https://github.com/googlefonts/noto-emoji",
+      "revision": "8998f5dd683424a73e2314a8c1f1e359c19e8742",
+      "tag": "v2.051",
+      "role": "Color emoji font embedded in Windows builds only; Linux uses the system package",
+      "license": "OFL-1.1",
+      "files": {
+        "ui/assets/NotoColorEmoji.ttf": {
+          "source": "fonts/NotoColorEmoji.ttf",
+          "sha256": "72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b",
+          "modified": false
+        }
+      }
+    },
     "parley": {
       "repository": "https://github.com/linebender/parley",
       "package_version": "0.11.1",

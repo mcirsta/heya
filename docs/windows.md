@@ -40,7 +40,7 @@ unverified.
 | Open/save/folder dialogs | `Error::Picker` | Native adapter required for attachments and downloads |
 | PDF first-page previews | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, video, calls | `Disabled` / `NotBuilt` | Native media adapters |
-| Emoji availability | The Linux shaping probe, now `font_emoji.rs`, checks Segoe UI Emoji; flags (drawn as two letters) and newer emoji are hidden from the picker | Received flags still show as letter pairs |
+| Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | No-op | `ITaskbarList3` overlay icon |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
 | Accessibility | Bridge disabled in the pinned Slint snapshot | Same as Linux and macOS |
@@ -165,6 +165,7 @@ strict Clippy:
 - **Startup logs:** written to `%LOCALAPPDATA%\heya\Heya\logs`.
 - **Emoji coverage:** Segoe UI Emoji is probed through the shared shaper. A
   flag must now shape to a single glyph; Segoe UI Emoji has no flag glyphs.
+  Replaced on 3 November 2026 by the bundled font ([Emoji](#emoji)).
 - **PDF previews:** a confined WARP helper ([PDF previews](#pdf-previews)).
 
 Still open in phase 1: open/save/folder dialogs with filename sanitization,
@@ -222,8 +223,8 @@ Proposed Windows implementations, following the macOS table:
 | Service | Proposal |
 | --- | --- |
 | Rendering | Skia D3D12 through wgpu; Skia CPU fallback |
-| Fonts | Segoe UI (**System**), Segoe UI Emoji. The emoji family is already configured in `presentation_preferences.rs` |
-| Emoji coverage | Read the `cmap` of `seguiemj.ttf` with `read-fonts`, which is already in the dependency tree, so `presentation_emoji` hides emoji the installed font lacks. Windows 10's font predates recent emoji |
+| Fonts | Segoe UI (**System**); bundled Noto Color Emoji ([Emoji](#emoji)) |
+| Emoji coverage | The shared shaping probe in `font_emoji.rs`, run against the bundled font |
 | Archive key | Credential Manager generic credential through keyring `windows-native`; the existing byte API avoids its UTF-16 password transcoding. Any process of the same user can read it, and there is no unlock prompt |
 | Dialogs | `IFileOpenDialog`/`IFileSaveDialog` through the `windows` crate (0.62 is already in `Cargo.lock` through Slint), on a dedicated STA thread, parented to the Slint HWND, with `IFileDialog::Close` for cancellation. This matches the macOS adapter's asynchronous, cancellable contract. `rfd` is an alternative but lacks cancellation |
 | Downloads | Add Mark of the Web (a `Zone.Identifier` stream with `ZoneId=3`, or `IAttachmentExecute`) after publication. The audited Windows reference applies it ([media audit](desktop-media-audit.md)) |
@@ -331,6 +332,44 @@ A restrictive Seatbelt profile or an XPC service, plus resource limits, should
 be added. On Windows, an AppContainer would add the missing read and network
 restrictions. On Linux, a seccomp filter would narrow the kernel surface.
 
+## Emoji
+
+Windows 10's Segoe UI Emoji has no flags, lacks recent emoji such as the
+Emoji 14 sequences, and looks unlike WhatsApp's own emoji. WhatsApp Desktop
+does not use it: it ships its own proprietary "WhatsApp Color Emoji" font, which
+Heya cannot redistribute. The Windows build therefore embeds the unmodified
+Noto Color Emoji 2.051 from Google Fonts (SIL OFL 1.1;
+[notices](../THIRD_PARTY_NOTICES.md#noto-color-emoji-on-windows)), which Linux
+already uses as a system package. The font adds 10.7 MB to the Windows
+executable and nothing to the Linux and macOS builds.
+
+`font_emoji.rs` registers it in Slint's shared font collection when the main
+window is created, and makes it the first family of the generic emoji family,
+ahead of Segoe UI Emoji. Message text reaches it through the existing emoji
+fallback ([docs/color-emoji.md](color-emoji.md)); the picker and the message
+menu's reaction row name it through the theme's `emoji-font`. The picker's coverage
+probe shapes against the same font, so flags and recent emoji are now offered.
+Skia draws its PNG bitmap glyphs through DirectWrite's `IDWriteFontFace4`,
+which needs Windows 10 version 1607 ([minimum version](#decisions-for-the-owner)).
+
+Measured on 3 November 2026 on this machine (Windows 10 21H2, build 19044):
+registration takes about 0.15 ms on the UI thread. The first emoji drawn costs
+a further 14 ms once per run, while Skia copies the font and DirectWrite loads
+it; later glyphs take well under a millisecond.
+
+| Test (Windows) | Establishes |
+| --- | --- |
+| `bundled_font_leads_the_windows_emoji_family` | The bundled font comes first in the emoji family, once, with Segoe UI Emoji kept behind it |
+| `retains_complete_sequences_and_rejects_missing_or_split_glyphs` | The picker offers flags, skin tones, ZWJ and Emoji 14 sequences, and rejects split or missing glyphs |
+| `emoji_fallback_does_not_replace_numbers_or_text_presentation` | With Segoe UI text, emoji, flags and keycaps use the bundled font; digits, `#`, `*` and text-style symbols do not |
+| `bundled_color_emoji_draws_in_color_inside_its_text_box` | On Skia's CPU surface at 1× and 2×, a picker emoji draws in color, about one em high and centred in its box; a flag in message text draws in color and sits on the text baseline |
+
+The UI tests also lay out with the bundled font. Not yet checked: a native
+window on Direct3D 12, other display scales, and Windows releases other than
+21H2. Known gap, unchanged by the bundled font: a symbol with a text-style
+selector, such as ❤ followed by U+FE0E, stays in the text font, and Segoe UI
+has no ❤, so it draws as a missing glyph.
+
 ## Known issues to address during bring-up
 
 Found by code reading; none has been reproduced yet.
@@ -401,7 +440,10 @@ Windows 10 on Arm cannot: it emulates only 32-bit x86.
    Nothing used so far needs a later release: CNG's predefined algorithm
    handles shipped with the first Windows 10 release, and Windows.Data.Pdf,
    Direct2D on WARP and Job Objects are older. Raise the minimum only when a
-   needed API requires it, and record which. ARM64 is phase 5.
+   needed API requires it, and record which. ARM64 is phase 5. Exception, on
+   3 November 2026: color emoji need version 1607, because Skia draws the
+   bundled font's PNG glyphs through `IDWriteFontFace4`. Earlier releases
+   would draw them blank; the rest of Heya does not depend on 1607.
 3. **Packaging.** MSIX gives package identity for notifications and clean
    uninstall. MSI or Inno Setup avoids sideloading policy but needs an
    AppUserModelID shortcut. Code signing affects SmartScreen either way.

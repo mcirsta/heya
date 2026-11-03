@@ -1490,6 +1490,9 @@ mod tests {
     #[test]
     fn real_ui_callbacks_drive_the_background_service() {
         i_slint_backend_testing::init_integration_test_with_system_time();
+        // Lay out emoji with the font the Windows app uses.
+        #[cfg(windows)]
+        crate::font_emoji::register_with_slint();
         let runtime = Runtime::new().unwrap();
         let live_ui = check_live_message_handoff();
         crate::whatsapp_link::check_ui();

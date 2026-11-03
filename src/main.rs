@@ -142,7 +142,7 @@ mod protocol_video;
 mod protocol_video_previews;
 mod service;
 mod shared_contacts;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
 mod skia_cpu_tests;
 mod startup;
 mod storage;
@@ -477,6 +477,9 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     // Match the desktop entry so Wayland/X11 taskbars resolve Heya's icon.
     #[cfg(target_os = "linux")]
     slint::set_xdg_app_id("org.heya.Heya")?;
+    // Before any text is laid out; the platform exists once the window does.
+    #[cfg(windows)]
+    font_emoji::register_with_slint();
     presentation_scroll::bind(&ui);
     let _wheel_trace = (options.demo && std::env::var_os("HEYA_TEST_WHEEL_TRACE").is_some())
         .then(|| presentation_scroll::trace(&ui));

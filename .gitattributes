@@ -12,6 +12,7 @@
 *.bin binary
 *.desc binary
 *.zst binary
+*.ttf binary
 
 # Native Windows command scripts, if any are added, need CRLF.
 *.bat text eol=crlf
