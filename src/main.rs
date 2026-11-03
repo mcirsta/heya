@@ -162,12 +162,9 @@ mod zip_store;
 use slint::ComponentHandle;
 use std::{path::PathBuf, time::Duration};
 
-// The toolkit generates an unused component-embedding stub containing todo!.
-// Keep this exception limited to generated code.
-#[allow(clippy::todo)]
-mod ui {
-    slint::include_modules!();
-}
+// Generated from ui/app.slint in its own crate, so Rust-only changes do not
+// recompile the bindings.
+use heya_ui as ui;
 use ui::{AppWindow, ChatRow, MessageActionRow, MessageRow, Theme, TimelineRow};
 
 #[derive(Default)]

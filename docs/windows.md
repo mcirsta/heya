@@ -109,6 +109,49 @@ The first build failed until the working tree used LF: `vendor/wacore` hashes
 `tables.proto`. The build reported nothing that needed Perl, NASM or
 OpenSSL. Not yet run here: the demo window and the Windows CI job.
 
+## Build times
+
+Measured on 3 November 2026 on the same machine (16 cores, 32 threads), with
+`cargo build --locked --timings` in a separate target directory and nothing
+else compiling. Rebuilds touch one file's timestamp: `src/message_time.rs` for
+a Rust change, `ui/theme.slint` for a UI change. Each figure is a single run;
+the same crate varied by up to 30 s between clean runs.
+
+Cargo already runs as many jobs as there are hardware threads. The slow parts
+are serial. After the first 90 s of a clean build, `waproto`, `wacore` and
+`whatsapp-rust` compile one after another. Then Heya's own crate compiles
+alone: rustc's front end uses one thread, and release builds add thin LTO
+across the whole program. Defender scanning and linking took little time.
+
+The generated Slint bindings (12.9 MB of Rust) used to be part of that crate.
+They are now the `heya-ui` crate ([development notes](development.md#dependency-and-build-policy)):
+
+| Build | Before the split | After |
+| --- | --- | --- |
+| Clean release build | 11 min 54 s | 9 min 45 s |
+| Heya's crate in that build | 388 s | 302 s, with `heya-ui` (95 s) alongside the protocol crates |
+| Release rebuild after a Rust change | 388 s | 294 s |
+| Release rebuild after a `.slint` change | about 395 s | 398 s (`heya-ui` 93 s, then Heya 298 s) |
+| Clean dev build | 6 min 23 s | 5 min 15 s |
+| Dev rebuild after a Rust change | 141 s | 77 s |
+| Dev rebuild after a `.slint` change | 147 s | 155 s |
+
+The release "before" rebuild figures are Heya's unit time from the clean build,
+where it already compiled alone. The other "before" figures come from building
+the previous commit the same way.
+
+The first build after a clean one reruns `waproto`'s build script and rebuilds
+the protocol crates and Heya once more. The script writes
+`whatsapp.local.desc` into its output directory and also asks Cargo to watch
+it, so on its first run the file is newer than the run. This is an upstream
+behavior, unchanged by the split.
+
+Not adopted yet: enabling incremental compilation for Heya's crate while
+keeping it off for `heya-ui`. With `--config profile.dev.incremental=true
+--config profile.dev.package.heya-ui.incremental=false`, a dev rebuild after
+a real edit to `src/message_time.rs` took 14 s (twice), and after a `.slint`
+change 92 s. Heya's incremental cache was 1.75 GB.
+
 ## Phase 1 progress
 
 Done on 2 November 2026, checked by the full suite on this machine (320

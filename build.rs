@@ -1,4 +1,6 @@
 fn main() {
+    // Without this, Cargo reruns the script after any change in the package.
+    println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/platform/macos.m");
         println!("cargo:rerun-if-changed=src/platform/macos_audio.m");
@@ -7,13 +9,6 @@ fn main() {
         println!("cargo:rerun-if-changed=src/platform/macos_video.m");
         cc_macos();
     }
-    slint_build::compile_with_config(
-        "ui/app.slint",
-        slint_build::CompilerConfiguration::new()
-            .with_style("fluent".into())
-            .with_debug_info(cfg!(debug_assertions)),
-    )
-    .expect("Slint UI must compile");
 }
 
 #[cfg(target_os = "macos")]

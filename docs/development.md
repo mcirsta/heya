@@ -1862,7 +1862,8 @@ MSRV has not been established. Received audio now uses the default-enabled
 `media-gstreamer` feature and the system GStreamer runtime. Video remains an M0
 spike.
 
-Keep `slint` and `slint-build` at 1.18.1 together and pin whatsapp-rust by revision.
+Keep `slint` and `slint-build` on the same pinned Slint revision in both
+`Cargo.toml` and `ui/Cargo.toml`, and pin whatsapp-rust by revision.
 Select protocol features explicitly; Heya owns window lifecycle and shutdown,
 so it does not need the library's CLI signal handler. Do not enable VoIP,
 plugins, debug snapshots or PII tracing by default.
@@ -1883,6 +1884,16 @@ video performance.
 Cargo is the application entry point. If a dependency uses Ninja, let Ninja
 choose its default parallelism; do not pass fixed job counts or set
 `CMAKE_BUILD_PARALLEL_LEVEL` to cap it.
+
+The workspace has two members. The root package `heya` is the application.
+`heya-ui` in `ui/` owns the `.slint` sources and the build script that compiles
+`app.slint` into Rust bindings (about 13 MB of generated code), and `src/main.rs`
+uses it as `crate::ui`. A change to Rust code under `src/` therefore rebuilds only
+`heya`. A change to a `.slint` file rebuilds `heya-ui` and then `heya`. Vendored
+crates under `vendor/` are excluded from the workspace and remain standalone
+packages patched in through `[patch]`. `cargo build`, `cargo test` and
+`cargo clippy` in the root act on `heya`; add `--workspace` to include
+`heya-ui`.
 
 ## Reference checkouts
 

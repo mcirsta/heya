@@ -2496,6 +2496,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gstreamer",
  "gstreamer-app",
+ "heya-ui",
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "i-slint-backend-testing",
@@ -2513,7 +2514,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "slint",
- "slint-build",
  "tempfile",
  "tokio",
  "unicode-segmentation",
@@ -2526,6 +2526,14 @@ dependencies = [
  "zbus 5.19.0",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "heya-ui"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "slint",
+ "slint-build",
 ]
 
 [[package]]

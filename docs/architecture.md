@@ -25,8 +25,10 @@ No new OS thread or idle polling timer is used. See [status controls](own-status
 
 ## Module boundaries
 
-The current single crate keeps the offline demo in `domain.rs`, `service.rs`
-and `presentation.rs`. Live connection state is application-owned in
+The application crate keeps the offline demo in `domain.rs`, `service.rs`
+and `presentation.rs`. A second workspace crate, `heya-ui` in `ui/`, only
+compiles the `.slint` files into Rust bindings, which the application uses as
+`crate::ui`. Live connection state is application-owned in
 `connection.rs`. `protocol.rs` owns the SDK lifecycle and keyed protocol pool;
 `protocol_messages.rs` owns SDK ingestion, history decoding and receipt mapping;
 `protocol_business.rs` extracts readable business-template content using the same
@@ -296,7 +298,9 @@ delivery and recovery validation remain open.
 
 Begin with one application crate and these modules. Split crates only where a
 real reuse or build boundary justifies it; the diagram describes ownership,
-not a requirement for a large workspace.
+not a requirement for a large workspace. The generated Slint bindings are such a
+build boundary: they are megabytes of Rust that rarely change with application
+code, so `heya-ui` keeps them out of the application crate's rebuilds.
 
 ```mermaid
 flowchart LR
