@@ -27,7 +27,10 @@ cargo test --locked --no-default-features
 - Run the long steps in the background; the full default suite takes a few
   minutes, the UI suite alone over a minute.
 - macOS-only code (`#[cfg(target_os = "macos")]`, `src/platform/*.m`) is not
-  compiled on Linux. Say so; the macOS workflow is its first build.
+  compiled or linted on Linux; the macOS workflow (clippy `-D warnings` for
+  `aarch64-apple-darwin`) is its first build. Read such code for common clippy
+  lints before pushing (for example `if let Some(x) = r.ok()` →
+  `if let Ok(x) = r`), say it is unbuilt, and always start the macOS workflow.
 
 ## 2. Commit unrelated work separately
 
