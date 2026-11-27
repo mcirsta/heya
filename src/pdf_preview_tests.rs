@@ -4,7 +4,7 @@ use super::*;
 #[test]
 #[ignore = "subprocess fixture, invoked only by synthetic PDF tests"]
 fn native_pdf_child() {
-    if let Some(job) = std::env::var("HEYA_TEST_PDF_WORKER").ok() {
+    if let Ok(job) = std::env::var("HEYA_TEST_PDF_WORKER") {
         let args = job.split(' ').filter(|a| *a != "1").collect::<Vec<_>>();
         crate::macos::pdf_worker(&args);
     }
