@@ -14,6 +14,8 @@ use tokio::sync::watch;
 mod contacts;
 #[path = "archive_polls.rs"]
 mod polls;
+#[path = "archive_report.rs"]
+mod report;
 pub use contacts::Contact;
 #[path = "archive_avatars.rs"]
 mod avatars;
@@ -171,6 +173,27 @@ struct Inner {
 #[derive(Clone)]
 pub struct Archive(Arc<Inner>);
 
+/// SQLite's default automatic checkpoint threshold, in WAL pages.
+const CHECKPOINT_PAGES: i32 = 1000;
+thread_local! {
+    // Checkpoint time and WAL pages during the current archive job; the hook
+    // runs on the committing thread, which is the thread holding the lock.
+    static CHECKPOINT: std::cell::Cell<(Duration, i32)> =
+        const { std::cell::Cell::new((Duration::ZERO, 0)) };
+}
+
+/// Same behaviour as SQLite's automatic checkpoint: a passive checkpoint once
+/// the WAL reaches the threshold, never failing the commit that triggered it.
+fn timed_checkpoint(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Result<()> {
+    if pages >= CHECKPOINT_PAGES {
+        let started = std::time::Instant::now();
+        let _ = wal.checkpoint_v2(rusqlite::hooks::CheckpointMode::PASSIVE);
+        let (time, total) = CHECKPOINT.get();
+        CHECKPOINT.set((time + started.elapsed(), total + pages));
+    }
+    Ok(())
+}
+
 impl Archive {
     pub fn open(files: Arc<SessionFiles>, key: &str) -> Result<Self> {
         let path = files.path.with_file_name("archive.db");
@@ -186,6 +209,9 @@ impl Archive {
         })?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
+        // Replaces SQLite's identical automatic checkpoint so slow reports can
+        // separate checkpoint time from the job's own statements.
+        db.wal_hook(Some(timed_checkpoint));
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > 23 {
             return Err(Error::Database);
@@ -339,6 +365,11 @@ impl Archive {
             [],
         )?;
         timeline::install(&db)?;
+        // On by default while archive growth is investigated; `=0` disables it.
+        // Tests open many archives and skip it.
+        if !cfg!(test) && std::env::var_os("HEYA_STORAGE_REPORT").is_none_or(|v| v != "0") {
+            report::spawn(files.path.with_file_name("archive.db"), key.to_owned());
+        }
         let (changed, _) = watch::channel(0);
         Ok(Self(Arc::new(Inner {
             connection: Mutex::new(db),
@@ -394,14 +425,21 @@ impl Archive {
         let requested = std::time::Instant::now();
         let mut db = self.0.connection.lock().map_err(|_| Error::Database)?;
         let acquired = std::time::Instant::now();
+        let usage = crate::diagnostics::ThreadUsage::now();
+        CHECKPOINT.set((Duration::ZERO, 0));
         let result = operation(&mut db);
+        let (checkpoint, pages) = CHECKPOINT.get();
         drop(db);
         let (waited, held) = (acquired - requested, acquired.elapsed());
         if waited.max(held) >= crate::diagnostics::SLOW {
+            // Holding time split into the checkpoint that a commit triggered
+            // and this thread's resource use; fixed numbers only.
             crate::diagnostics::report(format_args!(
-                "archive job at {site} waited {} ms, held {} ms",
+                "archive job at {site} waited {} ms, held {} ms (checkpoint {} ms for {pages} pages, {})",
                 waited.as_millis(),
-                held.as_millis()
+                held.as_millis(),
+                checkpoint.as_millis(),
+                usage.since()
             ));
         }
         result
@@ -559,6 +597,26 @@ impl Archive {
     /// under backpressure. Clear that draft atomically with durable insertion.
     /// Returns the local chat that stores the message; a PN/LID merge may have
     /// redirected the caller's chat ID.
+    /// Returns unsent text to a chat's saved draft, ahead of any newer draft.
+    pub async fn restore_draft(&self, chat: i32, text: String) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.call(move |db| {
+            let chat = local_chat(db, chat)?;
+            let changed = db.execute(
+                "UPDATE chats SET draft=CASE WHEN draft='' THEN ?2 ELSE ?2||char(10)||draft END WHERE id=?1",
+                params![chat, text],
+            )?;
+            if changed == 0 {
+                return Err(Error::Invalid);
+            }
+            Ok(())
+        })
+        .await?;
+        self.changed();
+        Ok(())
+    }
     pub async fn queue(&self, chat: i32, id: String, text: String) -> Result<i32> {
         if text.trim().is_empty() || text.len() > 64 * 1024 {
             return Err(Error::Invalid);
@@ -566,6 +624,18 @@ impl Archive {
         let chat = self.call(move |db| {
             let tx = db.transaction()?;
             let chat = local_chat(&tx,chat)?;
+            // The UI chooses the ID once per accepted submission, so a second
+            // command with the same ID is a repeat of that message, never a new one.
+            // A PN/LID merge moves the earlier row into `local_chat`, which this
+            // lookup uses together with the unique (chat, sender, ID) index.
+            let repeated: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=?1 AND sender='#self' AND wire_id=?2)",
+                params![chat, id], |r| r.get(0))?;
+            if repeated {
+                // Fixed text only: never the ID, chat or message.
+                eprintln!("Heya send: ignored a repeated send of an already saved message");
+                return Ok(chat);
+            }
             chat_settings::unlocked(&tx,chat)?;
             if Self::queue_reply(&tx,chat,id.clone(),text.clone())? {tx.commit()?;return Ok(chat);}
             let (read_only, ephemeral): (bool, u32) = tx.query_row(

@@ -31,7 +31,8 @@ export component IconButton inherits Rectangle {
     focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
-            if event.text == " " || event.text == "\n" || event.text == Key.Return { root.activated(); return accept; }
+            // A held key repeats; act once per press, like the composer's Enter.
+            if event.text == " " || event.text == "\n" || event.text == Key.Return { if !event.repeat { root.activated(); } return accept; }
             return reject;
         }
     }

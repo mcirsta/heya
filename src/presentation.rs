@@ -721,7 +721,7 @@ pub fn attach(
     ui.on_send_message({
         let weak = ui.as_weak();
         let tx = tx.clone();
-        move |id, text| {
+        move |id, text, _| {
             if text.trim().is_empty() {
                 return;
             }
@@ -1337,14 +1337,16 @@ mod tests {
             commands.try_recv().unwrap(),
             messaging::Command::Draft(1, _, 1)
         ));
-        ui.invoke_send_message(1, ui.get_draft());
+        ui.invoke_send_message(1, ui.get_draft(), 0);
         let request = match commands.try_recv().unwrap() {
             messaging::Command::Send {
                 chat,
                 text,
+                id,
                 request,
                 draft_version,
             } => {
+                assert!(id.starts_with("3EB0") && id.len() == 36);
                 assert_eq!(chat, 1);
                 assert_eq!(text, "Submitted text");
                 assert_eq!(draft_version, 1);
@@ -1353,8 +1355,11 @@ mod tests {
             _ => panic!("expected captured send"),
         };
         assert!(ui.get_send_pending());
-        assert_eq!(ui.get_draft(), "Submitted text");
-        ui.invoke_send_message(1, ui.get_draft());
+        assert!(
+            ui.get_draft().is_empty(),
+            "the submitted text leaves the composer with the send"
+        );
+        ui.invoke_send_message(1, "Submitted text".into(), 0);
         assert!(
             commands.try_recv().is_err(),
             "a double click must not queue twice"
@@ -1398,7 +1403,7 @@ mod tests {
                 ..
             }
         ));
-        ui.invoke_send_message(1, "should not send during selection".into());
+        ui.invoke_send_message(1, "should not send during selection".into(), 0);
         assert!(commands.try_recv().is_err());
         live_presentation::publish_messages(
             &ui,
@@ -1484,6 +1489,8 @@ mod tests {
         crate::whatsapp_link::check_ui();
         send_tests::check_ui();
         send_tests::check_merged_chat_ui();
+        send_tests::check_failed_send_after_leaving_chat();
+        send_tests::check_send_sources_and_double_click();
         media_tests::check_ui();
         super::chat_management_tests::check_ui();
         crate::presentation_avatars::check_ui();
@@ -1601,7 +1608,7 @@ mod tests {
                             ui.get_chats().row_data(0).unwrap().preview,
                             original_preview
                         );
-                        ui.invoke_send_message(1, ui.get_draft());
+                        ui.invoke_send_message(1, ui.get_draft(), 0);
                         ui.set_draft("Keep this newer draft".into());
                         tick.set(2);
                     }

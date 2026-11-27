@@ -7,7 +7,16 @@ export component Composer inherits Rectangle {
     in property <bool> enter-sends: true;
     callback hint-dismissed();
     in-out property <bool> show-hint: true;
-    callback send();
+    // Where the send came from, for diagnostics: 1 Enter, 2 Ctrl+Enter, 3 Send button.
+    callback send(int);
+    // The Send button turns into the microphone once a send empties the draft.
+    // A fast second click of a double-click must not start a recording.
+    property <bool> just-sent;
+    just-sent-timer := Timer {
+        interval: 600ms;
+        running: root.just-sent;
+        triggered => { root.just-sent = false; }
+    }
     callback paste(int,int);
     in property <bool> custom-paste;
     out property <bool> focused: editor.has-focus && editor.preedit-text == "";
@@ -182,7 +191,7 @@ export component Composer inherits Rectangle {
                                 return accept;
                             }
                             if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.alt && (event.modifiers.control || (root.enter-sends && !event.modifiers.meta)) {
-                                if root.enabled && root.can-send && !event.repeat { root.send(); }
+                                if root.enabled && root.can-send && !event.repeat { root.just-sent = true; root.send(event.modifiers.control ? 2 : 1); }
                                 return accept;
                             }
                             return reject;
@@ -202,7 +211,15 @@ export component Composer inherits Rectangle {
                 muted-background: root.draft.is-empty;
                 filled: true;
                 enabled: root.enabled && root.voice-phase==0 && root.can-send && (!root.draft.is-empty || (root.voice-supported && root.attachment-enabled));
-                activated => { if root.draft.is-empty { root.voice-control(0); } else { root.send(); editor.focus(); } }
+                activated => {
+                    if root.draft.is-empty {
+                        if !root.just-sent { root.voice-control(0); }
+                    } else {
+                        root.just-sent = true;
+                        root.send(3);
+                        editor.focus();
+                    }
+                }
             }
             }
             if root.voice-phase>0 && root.voice-phase!=6:VoiceRecorder {phase:root.voice-phase;time:root.voice-time;waveform:root.voice-waveform;status:root.voice-status;playing:root.voice-playing;can-send:root.voice-send-enabled && root.enabled && root.can-send;control(action)=>{root.voice-control(action);}}

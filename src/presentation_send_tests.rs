@@ -73,6 +73,10 @@ pub fn check_ui() {
         assert_eq!(sent, text);
         assert!(ui.get_send_pending());
         assert!(
+            ui.get_draft().is_empty(),
+            "the submitted text leaves the composer with the send"
+        );
+        assert!(
             ElementHandle::find_by_accessible_label(&ui, "Saving message…")
                 .next()
                 .is_some()
@@ -81,26 +85,26 @@ pub fn check_ui() {
             ui.get_error_message().is_empty(),
             "saving must not open a banner"
         );
-        assert_eq!(
+        assert!(
             ElementHandle::find_by_element_type_name(&ui, "Composer")
                 .next()
                 .unwrap()
                 .size()
-                .height,
-            height
+                .height
+                <= height
         );
-        key(&ui, Key::Return);
-        assert!(
-            rx.try_recv().is_err(),
-            "pending Enter must not duplicate the send"
-        );
-        assert_eq!(ui.get_draft(), text);
         // Other input is responsive while the fake archive reply is delayed.
         key(&ui, "x");
-        assert!(ui.get_draft().contains('x'));
+        assert_eq!(ui.get_draft(), "x");
         let messaging::Command::Draft(_, newer, _) = rx.try_recv().unwrap() else {
             panic!("typing must remain responsive");
         };
+        key(&ui, Key::Return);
+        assert!(
+            rx.try_recv().is_err(),
+            "pending Enter must not start another send"
+        );
+        assert_eq!(ui.get_draft(), "x");
         let layout_revision = ui.get_view_revision();
         let reply = messaging::SendReply {
             request,
@@ -161,7 +165,7 @@ pub fn check_ui() {
             },
         );
         assert!(ui.get_send_pending());
-        assert_eq!(ui.get_draft(), text);
+        assert!(ui.get_draft().is_empty());
         live_presentation::publish_messages(
             &ui,
             &messaging::Snapshot {
@@ -190,6 +194,7 @@ pub fn check_ui() {
     else {
         panic!();
     };
+    assert!(ui.get_draft().is_empty());
     live_presentation::publish_messages(
         &ui,
         &messaging::Snapshot {
@@ -205,7 +210,35 @@ pub fn check_ui() {
     );
     assert!(!ui.get_send_pending());
     assert_eq!(ui.get_draft(), "Preserve the failed draft");
-    assert!(ui.get_error_message().contains("could not be saved"));
+    assert!(ui.get_error_message().contains("back in the composer"));
+    assert!(
+        matches!(rx.try_recv().unwrap(), messaging::Command::Draft(c, t, _) if c == chat && t == "Preserve the failed draft"),
+        "the returned text is saved as a draft"
+    );
+    // Text typed during a failed save stays after the returned text.
+    ui.invoke_close_error();
+    key(&ui, Key::Return);
+    let messaging::Command::Send { request, .. } = rx.try_recv().unwrap() else {
+        panic!();
+    };
+    key(&ui, "n");
+    rx.try_recv().unwrap();
+    live_presentation::publish_messages(
+        &ui,
+        &messaging::Snapshot {
+            reply: Some(messaging::SendReply {
+                request,
+                chat,
+                target: chat,
+                text: "Preserve the failed draft".into(),
+                saved: false,
+            }),
+            ..messaging::Snapshot::empty()
+        },
+    );
+    assert_eq!(ui.get_draft(), "Preserve the failed draft\nn");
+    rx.try_recv().unwrap();
+    ui.set_draft("Preserve the failed draft".into());
     ui.set_connection_state(6);
     ui.invoke_close_error();
     key(&ui, Key::Return);
@@ -237,6 +270,7 @@ pub fn check_ui() {
         panic!()
     };
     assert!(ui.get_send_pending(), "retry works once the queue drains");
+    assert!(ui.get_draft().is_empty());
     ui.invoke_select_chat(2);
     let revision = ui.get_live_shown_revision();
     assert_ne!(revision, ui.get_live_revision());
@@ -260,6 +294,76 @@ pub fn check_ui() {
         revision,
         "a save reply must not unlock unfinished navigation"
     );
+    ui.hide().unwrap();
+}
+
+/// A failed send whose chat is no longer shown keeps its text as that chat's
+/// draft instead of placing it in another conversation's composer.
+pub fn check_failed_send_after_leaving_chat() {
+    let ui = AppWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(900., 700.));
+    let (commands, mut rx) = tokio::sync::mpsc::channel(256);
+    live_presentation::bind_messages(&ui, commands);
+    let mut state = fixtures::demo();
+    let chats: std::sync::Arc<[_]> = state.sidebar().into();
+    let view = |conversation: crate::domain::Conversation, revision| messaging::Snapshot {
+        revision,
+        view: Some(std::sync::Arc::new(crate::archive::View {
+            unread_chats: 0,
+            archived_count: 0,
+            archived_view: false,
+            chats: chats.clone(),
+            conversation: Some(conversation),
+            can_send: true,
+            history_failed: false,
+            phone_more: false,
+        })),
+        ..messaging::Snapshot::empty()
+    };
+    ui.set_demo_mode(false);
+    ui.set_show_conversation(true);
+    live_presentation::publish(
+        &ui,
+        &connection::Snapshot::new(connection::Phase::Connected),
+    );
+    live_presentation::publish_messages(&ui, &view(state.conversation(), 0));
+    ui.show().unwrap();
+    ui.invoke_focus_composer();
+    let text = "Synthetic unsent 👩🏽‍💻\năâîșț";
+    ui.set_draft(text.into());
+    key(&ui, Key::Return);
+    let messaging::Command::Send { chat, request, .. } = rx.try_recv().unwrap() else {
+        panic!("Enter must submit");
+    };
+    ui.invoke_select_chat(2);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        messaging::Command::Select { previous, ref draft, .. } if previous == chat && draft.is_empty()
+    ));
+    state.select(2);
+    let mut other = state.conversation();
+    other.draft = "Other chat draft".into();
+    live_presentation::publish_messages(&ui, &view(other, ui.get_live_revision()));
+    live_presentation::publish_messages(
+        &ui,
+        &messaging::Snapshot {
+            reply: Some(messaging::SendReply {
+                request,
+                chat,
+                target: chat,
+                text: text.into(),
+                saved: false,
+            }),
+            ..messaging::Snapshot::empty()
+        },
+    );
+    assert!(!ui.get_send_pending());
+    assert_eq!(ui.get_draft(), "Other chat draft");
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        messaging::Command::RestoreDraft(c, ref t) if c == chat && t == text
+    ));
+    assert!(ui.get_error_message().contains("that chat's draft"));
     ui.hide().unwrap();
 }
 
@@ -351,5 +455,60 @@ pub fn check_merged_chat_ui() {
     );
     assert!(!ui.get_send_pending());
     assert_eq!(ui.get_draft(), "Other chat draft");
+    ui.hide().unwrap();
+}
+
+/// The composer reports which input sent, and the Send button that turns into
+/// the microphone after a send ignores the second click of a double-click.
+pub fn check_send_sources_and_double_click() {
+    let ui = AppWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(900., 700.));
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let voice = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    ui.on_send_message({
+        let sent = sent.clone();
+        let weak = ui.as_weak();
+        move |_, text, source| {
+            sent.borrow_mut().push((text.to_string(), source));
+            // Take the text like the live and demo paths do.
+            weak.unwrap().set_draft("".into());
+        }
+    });
+    ui.on_voice_control({
+        let voice = voice.clone();
+        move |action| voice.borrow_mut().push(action)
+    });
+    ui.set_demo_mode(true);
+    ui.set_voice_supported(true);
+    ui.set_show_conversation(true);
+    ui.show().unwrap();
+    ui.invoke_focus_composer();
+    let button = |label: &str| {
+        ElementHandle::find_by_accessible_label(&ui, label)
+            .next()
+            .unwrap_or_else(|| panic!("{label}"))
+    };
+
+    ui.set_draft("Synthetic Enter 👩🏽‍💻".into());
+    key(&ui, Key::Return);
+    ui.set_draft("Synthetic button ăâîșț".into());
+    button("Send message").invoke_accessible_default_action();
+    assert_eq!(
+        *sent.borrow(),
+        [
+            ("Synthetic Enter 👩🏽‍💻".to_owned(), 1),
+            ("Synthetic button ăâîșț".to_owned(), 3)
+        ]
+    );
+    // The second click lands on the microphone the send just revealed.
+    button("Record a voice message").invoke_accessible_default_action();
+    assert!(voice.borrow().is_empty(), "a double-click must not record");
+
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    slint::platform::update_timers_and_animations();
+    // After the pause the microphone works again.
+    ui.set_draft("".into());
+    button("Record a voice message").invoke_accessible_default_action();
+    assert_eq!(*voice.borrow(), [0]);
     ui.hide().unwrap();
 }

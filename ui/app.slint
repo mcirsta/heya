@@ -577,7 +577,10 @@ export component AppWindow inherits Window {
     }
 
     callback filter-unread(bool);
-    callback send-message(int, string);
+    // Chat, text and the input that sent it (see Composer.send; 0 elsewhere).
+    callback send-message(int, string, int);
+    // Rust-only: keeps a failed send's text as the draft of a chat no longer shown.
+    callback restore-unsent-draft(int, string);
     callback load-older(int,int) -> bool;
     in property <int> download-phase;
     in property <string> download-name;
@@ -1337,7 +1340,7 @@ export component AppWindow inherits Window {
                                 enabled: !root.storage-dialog && !AudioCall.shown && !root.selection-active && !root.microphone-dialog && !root.settings-open && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog == 0 && (root.demo-mode || (root.selected-id > 0 && root.live-revision == root.live-shown-revision));
                                 can-send: !root.action-pending && (root.demo-mode || (root.connection-state == 5 && root.live-can-send && !root.send-pending));
                                 saving: root.send-pending;
-                                send => { root.send-message(root.selected-id,root.draft); }
+                                send(source) => { root.send-message(root.selected-id,root.draft,source); }
                                 edited(text) => { root.draft-edited(text); }
                             }
                             if root.selection-active:SelectionBar {count:root.selection-count;busy:root.action-pending;control(action)=>{root.selection-control(action);}}

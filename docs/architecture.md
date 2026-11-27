@@ -181,9 +181,14 @@ retryable results wait at least 30 seconds, and fatal results wait for reconnect
 The SDK has no atomic application-contact durability hook, so this recovery
 mark bridges the independently committed SDK cursor and archive writes.
 
-Outgoing text and its stable protocol ID commit before network I/O; the composer
-clears only after that commit. The serialized messaging actor submits the full
-composer text and atomically clears its stored draft with the outbox insert,
+Outgoing text and its stable protocol ID commit before network I/O. The UI
+chooses that ID when it accepts a send and empties the composer in the same
+callback, so the submitted text cannot be sent again from the editor. The
+archive treats a repeated ID as the message it already saved. One send is
+pending at a time; typing continues meanwhile. A failed save returns the text:
+ahead of newer typing in the composer when its chat is still shown, otherwise
+ahead of that chat's saved draft. The serialized messaging actor
+atomically clears the chat's stored draft with the outbox insert,
 including when an earlier edit notification could not be queued. Consecutive
 queued edits for the same chat collapse to the latest draft; sends, navigation
 and edits for other chats remain ordering barriers. Subsequent
@@ -210,9 +215,15 @@ HEYA_BENCHMARK_ARCHIVE=1 HEYA_BENCHMARK_LONG_DRAFT=1 HEYA_BENCHMARK_TYPING=1 scr
 ```
 
 A send reply also names the archive chat that stored the message. A PN/LID merge
-can publish the target conversation before that reply; the composer clears for
-either ID, and the worker does not save the submitted text back as the target's
-draft. A saved reply that keeps composer text logs only which check kept it.
+can publish the target conversation, with the not-yet-cleared stored draft,
+before that reply; a saved reply then clears that stale copy unless it was
+edited, and the worker does not save the submitted text back as the target's
+draft. Unexpected send states are always reported on stderr with lines starting
+`Heya send:` and fixed flags or timings only: a send callback reached while Send
+should be disabled, text that differs from the composer, the same text sent
+again in the same chat within 30 seconds (naming the input of both sends:
+Enter, Ctrl+Enter or the Send button), a repeated message ID, a stale copy
+cleared or kept, and failed saves or restores.
 
 `diagnostics.rs` reports unusually slow work on stderr, always on and silent
 otherwise. Lines start with `Heya slow:` and carry fixed labels, source

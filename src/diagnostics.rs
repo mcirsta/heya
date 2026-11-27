@@ -170,3 +170,58 @@ mod tests {
         watchdog.abort();
     }
 }
+
+/// Resource use of the calling thread between two points, to tell why a slow
+/// job was slow: its own CPU work, page faults (such as swap-in), or waiting.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ThreadUsage {
+    cpu: Duration,
+    major_faults: i64,
+    waits: i64,
+    read_blocks: i64,
+    written_blocks: i64,
+}
+
+impl ThreadUsage {
+    // The only FFI here: reading the calling thread's own counters.
+    #[allow(unsafe_code)]
+    pub(crate) fn now() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: getrusage only writes the provided, zero-initialized struct.
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) } == 0 {
+                let time = |t: libc::timeval| {
+                    Duration::from_secs(t.tv_sec.max(0) as u64)
+                        + Duration::from_micros(t.tv_usec.max(0) as u64)
+                };
+                return Self {
+                    cpu: time(usage.ru_utime) + time(usage.ru_stime),
+                    major_faults: usage.ru_majflt,
+                    waits: usage.ru_nvcsw,
+                    read_blocks: usage.ru_inblock,
+                    written_blocks: usage.ru_oublock,
+                };
+            }
+        }
+        Self::default()
+    }
+
+    /// Fixed-format usage since `self` on the same thread. Empty where the
+    /// platform has no per-thread accounting.
+    pub(crate) fn since(&self) -> String {
+        if !cfg!(target_os = "linux") {
+            return String::new();
+        }
+        let now = Self::now();
+        // Blocks are 512-byte units.
+        format!(
+            "cpu {} ms, major faults {}, blocking waits {}, read {} KiB, written {} KiB",
+            now.cpu.saturating_sub(self.cpu).as_millis(),
+            now.major_faults - self.major_faults,
+            now.waits - self.waits,
+            (now.read_blocks - self.read_blocks) / 2,
+            (now.written_blocks - self.written_blocks) / 2
+        )
+    }
+}

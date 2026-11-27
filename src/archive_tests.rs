@@ -826,14 +826,94 @@ async fn slow_archive_jobs_report_the_holding_and_waiting_call_sites() {
             let (waited, rest) = rest.split_once(" ms, held ")?;
             Some((
                 waited.parse().ok()?,
-                rest.strip_suffix(" ms")?.parse().ok()?,
+                rest.split_once(" ms (")?.0.parse().ok()?,
             ))
         })
         .collect();
     let slow = crate::diagnostics::SLOW.as_millis();
     assert!(timings.iter().any(|&(_, held)| held >= slow), "{timings:?}");
+    if cfg!(target_os = "linux") {
+        // A sleeping holder waits; it is not busy, faulting or checkpointing.
+        let line = crate::diagnostics::reports()
+            .into_iter()
+            .find(|line| {
+                line.contains(&format!("archive job at {}:", file!()))
+                    && line.contains(" waited 0 ms,")
+                    && line.contains("checkpoint 0 ms for 0 pages")
+            })
+            .expect("the holder's report");
+        let cpu: u64 = line
+            .split_once("cpu ")
+            .and_then(|(_, rest)| rest.split_once(" ms"))
+            .and_then(|(ms, _)| ms.parse().ok())
+            .unwrap();
+        assert!(cpu < 200, "{line}");
+        assert!(!line.contains("blocking waits 0,"), "{line}");
+    }
     assert!(
         timings.iter().any(|&(waited, _)| waited >= slow),
         "{timings:?}"
     );
+}
+
+#[tokio::test]
+async fn the_timed_wal_hook_still_checkpoints_like_sqlite_auto_checkpoint() {
+    let (_temp, db) = fixture();
+    let (checkpointed, pages) = db
+        .blocking(|c| {
+            c.execute_batch("CREATE TABLE synthetic_bulk(b BLOB)")?;
+            // About 6 MiB in separate commits passes the 1000-page threshold.
+            for _ in 0..60 {
+                c.execute(
+                    "INSERT INTO synthetic_bulk(b) VALUES(randomblob(100000))",
+                    [],
+                )?;
+            }
+            let (_, pages) = CHECKPOINT.get();
+            let (_, wal, done): (i64, i64, i64) =
+                c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            Ok((wal == done && wal < i64::from(CHECKPOINT_PAGES), pages))
+        })
+        .unwrap();
+    assert!(pages >= CHECKPOINT_PAGES, "the hook ran a checkpoint");
+    assert!(checkpointed, "the WAL was restarted instead of growing");
+}
+
+#[tokio::test]
+async fn the_storage_report_sizes_tables_without_message_content() {
+    let (_temp, db) = fixture();
+    db.ingest(Batch {
+        messages: vec![record("synthetic-size")],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let path = db.0._files.path.with_file_name("archive.db");
+    let text = db
+        .blocking(|c| Ok(c.query_row("SELECT body FROM messages", [], |r| r.get::<_, String>(0))?))
+        .unwrap();
+    // Read while the archive's own connection stays open, as in the app.
+    let lines = report::report(&path, KEY).unwrap();
+    assert!(lines[0].starts_with("file "), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("object ") && l.ends_with(" pages")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("messages: 1 rows, raw ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("message_photos: 0 rows")),
+        "{lines:?}"
+    );
+    assert!(!text.is_empty() && lines.iter().all(|l| !l.contains(&text)));
 }

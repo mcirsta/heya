@@ -17,6 +17,9 @@ use std::{
 };
 
 thread_local! {
+    // The pending send's request, its input and when the UI accepted it; used
+    // only to report a slow save reply.
+    static SEND_STARTED: Cell<Option<(i32, i32, Instant)>> = const { Cell::new(None) };
     // The newest unanswered navigation revision, when its first click arrived
     // and how many clicks it absorbed. Only the UI thread uses it.
     static NAVIGATION: Cell<Option<(i32, Instant, u32)>> = const { Cell::new(None) };
@@ -662,34 +665,109 @@ pub(crate) fn bind_messages(ui: &AppWindow, commands: mpsc::Sender<Command>) {
     });
     ui.on_send_message({
         let weak = ui.as_weak();
+        let tx = commands.clone();
+        // The chat, a hash of the text, its input and when the previous accepted
+        // send left the composer; used only to report an unexpected repeat.
+        let previous: Cell<Option<(i32, u64, i32, Instant)>> = Cell::new(None);
+        move |chat, text, source| {
+            let via = send_source(source);
+            let Some(ui) = weak.upgrade() else { return };
+            messaging::trace_send("attempt", ui.get_send_request_id().wrapping_add(1));
+            if text.trim().is_empty() {
+                return;
+            }
+            let pending = ui.get_send_pending();
+            let disconnected = ui.get_connection_state() != 5;
+            let busy = ui.get_action_pending();
+            let read_only = !ui.get_live_can_send();
+            let navigating = ui.get_live_revision() != ui.get_live_shown_revision();
+            if pending || disconnected || busy || read_only || navigating {
+                // The composer disables Send in all but the navigating state, so
+                // other flags mean a control or key path bypassed it. The text
+                // stays in the composer. Fixed flags only.
+                eprintln!(
+                    "Heya send: rejected a send via={via} (saving={pending} disconnected={disconnected} busy={busy} read_only={read_only} navigating={navigating})"
+                );
+                return;
+            }
+            // The text leaves the composer together with the submission below,
+            // so the shown composer must hold exactly what is being sent.
+            if ui.get_draft() != text {
+                eprintln!("Heya send: rejected a send via={via} whose text differs from the composer");
+                return;
+            }
+            // The WhatsApp ID is fixed here, once per accepted submission. If the
+            // same command were ever processed twice, the archive keeps one message.
+            let Ok(id) = messaging::fresh_id() else {
+                eprintln!("Heya send: could not create a message ID");
+                ui.invoke_show_error(
+                    "Heya could not prepare the message. Your text is still here.".into(),
+                );
+                return;
+            };
+            let fingerprint = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                text.as_str().hash(&mut hasher);
+                hasher.finish()
+            };
+            if let Some((last_chat, last_text, last_source, at)) = previous.get()
+                && last_chat == chat
+                && last_text == fingerprint
+                && at.elapsed() < std::time::Duration::from_secs(30)
+            {
+                // Legitimate when typed twice, but it is how a duplicate submission
+                // would show up. Fixed labels and timing only.
+                eprintln!(
+                    "Heya send: the same text was sent again in the same chat {} ms after the previous send (via={via}, previous via={})",
+                    at.elapsed().as_millis(),
+                    send_source(last_source)
+                );
+            }
+            let request = ui.get_send_request_id() + 1;
+            if enqueue(
+                &ui,
+                &tx,
+                Command::Send {
+                    chat,
+                    text: text.to_string(),
+                    id,
+                    request,
+                    draft_version: ui.get_draft_revision(),
+                },
+            ) {
+                ui.set_send_request_id(request);
+                ui.set_send_draft_version(ui.get_draft_revision());
+                ui.set_send_pending(true);
+                // The backend now owns the text: it saves the message and clears
+                // the saved draft in one transaction, or returns the text on failure.
+                ui.set_draft("".into());
+                previous.set(Some((chat, fingerprint, source, Instant::now())));
+                SEND_STARTED.set(Some((request, source, Instant::now())));
+                messaging::trace_send("queued", request);
+            }
+        }
+    });
+    ui.on_restore_unsent_draft({
+        let weak = ui.as_weak();
         move |chat, text| {
-            if let Some(ui) = weak.upgrade() {
-                messaging::trace_send("attempt", ui.get_send_request_id().wrapping_add(1));
-                if ui.get_connection_state() != 5
-                    || ui.get_action_pending()
-                    || !ui.get_live_can_send()
-                    || ui.get_send_pending()
-                    || ui.get_live_revision() != ui.get_live_shown_revision()
-                    || text.trim().is_empty()
-                {
-                    return;
-                }
-                let request = ui.get_send_request_id() + 1;
-                if enqueue(
-                    &ui,
-                    &commands,
-                    Command::Send {
-                        chat,
-                        text: text.into(),
-                        request,
-                        draft_version: ui.get_draft_revision(),
-                    },
-                ) {
-                    ui.set_send_request_id(request);
-                    ui.set_send_draft_version(ui.get_draft_revision());
-                    ui.set_send_pending(true);
-                    messaging::trace_send("queued", request);
-                }
+            let Some(ui) = weak.upgrade() else { return };
+            // Ordered after any draft saved when leaving that chat, so the
+            // restored text is not overwritten by the emptied composer.
+            if commands
+                .try_send(Command::RestoreDraft(chat, text.into()))
+                .is_ok()
+            {
+                ui.invoke_show_error(
+                    "The message could not be saved. Its text was kept as that chat's draft."
+                        .into(),
+                );
+            } else {
+                eprintln!("Heya send: could not queue restoring unsent text: command queue full");
+                ui.invoke_show_error(
+                    "The message could not be saved, and Heya was too busy to keep its text."
+                        .into(),
+                );
             }
         }
     });
@@ -725,36 +803,91 @@ fn submit_new_chat(
     true
 }
 
+/// Fixed label for the input that started a send (see Composer.send).
+fn send_source(source: i32) -> &'static str {
+    match source {
+        1 => "enter",
+        2 => "ctrl-enter",
+        3 => "send-button",
+        _ => "other",
+    }
+}
+
+/// Applies the backend's answer to the pending send. The composer was emptied
+/// when the send was accepted, so success needs no composer change and failure
+/// puts the text back. Later snapshots repeat the same reply; only the first
+/// application while pending counts.
+fn apply_send_reply(ui: &AppWindow, reply: &messaging::SendReply) {
+    let current = ui.get_send_request_id();
+    if reply.request > current {
+        eprintln!("Heya send: ignored a reply for a send this window never submitted");
+        return;
+    }
+    if reply.request != current || !ui.get_send_pending() {
+        return;
+    }
+    messaging::trace_send("ui_reply", reply.request);
+    ui.set_send_pending(false);
+    if let Some((request, source, started)) = SEND_STARTED.take()
+        && request == reply.request
+        && started.elapsed() >= diagnostics::SLOW
+    {
+        // Send stays disabled until this reply; a slow one is what made the
+        // composer appear stuck. Archive slow lines name the work it waited for.
+        eprintln!(
+            "Heya send: save reply took {} ms (via={}, saved={})",
+            started.elapsed().as_millis(),
+            send_source(source),
+            reply.saved
+        );
+    }
+    // A PN/LID merge published before this reply already shows the target.
+    let shown = [reply.chat, reply.target].contains(&ui.get_selected_id());
+    let draft = ui.get_draft();
+    if reply.saved {
+        // Only a view that restored the archived draft before the save
+        // committed (such as a merge) can bring the sent text back.
+        if shown && draft == reply.text.as_str() {
+            if ui.get_draft_revision() == ui.get_send_draft_version() {
+                eprintln!("Heya send: cleared a stale copy of a saved message from the composer");
+                ui.set_draft("".into());
+            } else {
+                eprintln!(
+                    "Heya send: the composer holds a saved message's text again after edits; kept it"
+                );
+            }
+        }
+        return;
+    }
+    if !shown {
+        ui.invoke_restore_unsent_draft(reply.target, reply.text.as_str().into());
+        return;
+    }
+    if draft != reply.text.as_str() {
+        let restored = if draft.is_empty() {
+            reply.text.clone()
+        } else {
+            format!("{}\n{}", reply.text, draft)
+        };
+        ui.set_draft(restored.as_str().into());
+        // Save it like a user edit, so it stays this chat's draft even when
+        // a chat switch is already on its way.
+        ui.invoke_draft_edited(restored.into());
+    }
+    ui.invoke_show_error(if ui.get_live_revision() == ui.get_live_shown_revision() {
+        "The message could not be saved. Its text is back in the composer.".into()
+    } else {
+        "The message could not be saved. Its text was kept as that chat's draft.".into()
+    });
+}
+
 pub(crate) fn publish_messages(ui: &AppWindow, snapshot: &messaging::Snapshot) {
     if ui.get_contact_info_open() && ui.get_chat_management_busy() && !snapshot.chat_busy {
         ui.set_contact_info_management_status(snapshot.error.as_str().into());
     }
     ui.set_chat_management_busy(snapshot.chat_busy);
-    if let Some(reply) = &snapshot.reply
-        && reply.request == ui.get_send_request_id()
-        && ui.get_send_pending()
-    {
-        messaging::trace_send("ui_reply", reply.request);
-        ui.set_send_pending(false);
-        if reply.saved {
-            // A PN/LID merge published before this reply already shows the target.
-            let moved = ![reply.chat, reply.target].contains(&ui.get_selected_id());
-            let changed = ui.get_draft() != reply.text;
-            let edited = ui.get_draft_revision() != ui.get_send_draft_version();
-            if !moved && !changed && !edited {
-                ui.set_draft("".into());
-            } else {
-                // Only fixed flags: never chat IDs or text.
-                eprintln!(
-                    "Heya send: kept composer text after a saved send (other_chat={moved} text_changed={changed} edited={edited})"
-                );
-            }
-        }
-        if !reply.saved {
-            ui.invoke_show_error(
-                "The message could not be saved. Your draft has been kept.".into(),
-            );
-        }
+    if let Some(reply) = &snapshot.reply {
+        apply_send_reply(ui, reply);
     }
     // A save reply must not refresh models, reset navigation or trigger layout.
     crate::presentation_navigation::publish_search(ui, &snapshot.search);

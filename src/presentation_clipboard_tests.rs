@@ -114,7 +114,7 @@ pub fn check_ui() {
     bind(&ui, tx);
     let sends = Rc::new(std::cell::Cell::new(0));
     let sent = sends.clone();
-    ui.on_send_message(move |_, _| sent.set(sent.get() + 1));
+    ui.on_send_message(move |_, _, _| sent.set(sent.get() + 1));
     ui.show().unwrap();
     // Reproduce a newly opened chat: focus is still in the sidebar and the
     // first interaction with the composer is right-click Paste.
@@ -328,7 +328,7 @@ fn native_wayland_drop() {
     bind(&ui, tx);
     let sends = Rc::new(Cell::new(0));
     let sent = sends.clone();
-    ui.on_send_message(move |_, _| sent.set(sent.get() + 1));
+    ui.on_send_message(move |_, _, _| sent.set(sent.get() + 1));
     let received = Rc::new(Cell::new(false));
     let result = received.clone();
     let hovered = Rc::new(Cell::new(false));

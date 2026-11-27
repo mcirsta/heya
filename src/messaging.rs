@@ -64,12 +64,18 @@ pub enum Command {
         request: i32,
         revision: i32,
     },
+    /// `id` is the WhatsApp message ID, chosen once when the UI accepts the
+    /// submission. The archive treats a repeated ID as the same message.
     Send {
         chat: i32,
         text: String,
+        id: String,
         request: i32,
         draft_version: i32,
     },
+    /// Puts unsaved text from a failed send back into a chat's saved draft,
+    /// ahead of anything typed there since.
+    RestoreDraft(i32, String),
     NewChat {
         phone: String,
         prefill: String,
@@ -101,6 +107,7 @@ impl Command {
             Self::Unread(_) => "unread filter",
             Self::Older { .. } => "older history",
             Self::Send { .. } => "send",
+            Self::RestoreDraft(..) => "restore draft",
             Self::NewChat { .. } => "new chat",
         }
     }
@@ -335,8 +342,13 @@ pub async fn run_with_chat_sources(
                     if let Command::Send {chat,text,request,..}=command {
                         // A disconnect can release storage after UI submission.
                         // Retain the rejection just like a durable-save reply.
+                        eprintln!("Heya send: save failed request={request} reason=archive-unavailable");
                         reply=Some(SendReply{chat,target:chat,text,request,saved:false});
                         updates.send_modify(|snapshot|snapshot.reply=reply.clone());
+                    } else if let Command::RestoreDraft(..)=command {
+                        // Without storage nothing can keep it; a snapshot error
+                        // would persist into later snapshots, so only report it.
+                        eprintln!("Heya send: could not restore unsent text as a draft: archive unavailable");
                     } else if let Command::Navigation(crate::message_navigation::Command::Search {chat,query,request,..})=command {
                         search=crate::message_navigation::Search {chat,query,request,error:"Unlock your saved chats to search messages.".into(),..Default::default()};
                         updates.send_modify(|snapshot|snapshot.search=search.clone());
@@ -515,6 +527,13 @@ pub async fn run_with_chat_sources(
                         selected=id;revision=next;limit=100;window=None;
                         search=Default::default();jump=Default::default();saved
                     }
+                    Command::RestoreDraft(chat,text) => {
+                        if db.restore_draft(chat,text).await.is_err() {
+                            eprintln!("Heya send: could not restore unsent text as a draft");
+                            error_message="The unsent message could not be restored as a draft.".into();
+                        }
+                        Ok(())
+                    }
                     Command::Draft(chat,text,version) => {
                         if save_draft(db,chat,text,version,&sent_draft).await.is_err() { error_message="The draft could not be saved. Keep this window open and copy your text.".into(); }
                         if error_message.is_empty() { continue; } else { Ok(()) }
@@ -554,12 +573,13 @@ pub async fn run_with_chat_sources(
                         } else {continue;}
                         Ok(())
                     }
-                    Command::Send {chat,text,request,draft_version} => {
+                    Command::Send {chat,text,id,request,draft_version} => {
                         trace_send("archive_begin",request);
-                        let result = match fresh_id() { Ok(id)=>db.queue(chat,id,text.clone()).await,Err(error)=>Err(error) };
+                        let result = db.queue(chat,id,text.clone()).await;
                         let target = *result.as_ref().unwrap_or(&chat);
                         if result.is_ok() { sent_draft=Some(([chat,target],text.clone(),draft_version)); }
                         trace_send(if result.is_ok() {"archive_saved"} else {"archive_failed"},request);
+                        if let Err(error)=&result { eprintln!("Heya send: save failed request={request} reason={error}"); }
                         reply=Some(SendReply {request,chat,target,text,saved:result.is_ok()});
                         // Confirm the durable save before building the next view.
                         // Keep the reply in later snapshots too, so UI coalescing
@@ -1303,6 +1323,7 @@ mod tests {
         // its complete text and must not resurrect the older saved draft.
         commands
             .send(Command::Send {
+                id: crate::messaging::fresh_id().unwrap(),
                 chat,
                 text: "Complete latest text 👩🏽‍💻\nSecond line".into(),
                 request: 1,
@@ -1358,6 +1379,7 @@ mod tests {
             .unwrap();
         commands
             .send(Command::Send {
+                id: crate::messaging::fresh_id().unwrap(),
                 chat: first,
                 text: "send me".into(),
                 request: 1,

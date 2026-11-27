@@ -329,6 +329,63 @@ This smoke check uses software rendering and a private X server, not the owner's
 desktop or account; it establishes neither compositor performance nor taskbar
 badge rendering.
 
+## Duplicate send investigation — 23 November 2026
+
+One press of Send produced two identical delivered messages. The live log showed
+a 3.8-second draft write ahead of the save, followed by `kept composer text after
+a saved send (other_chat=false text_changed=false edited=true)`. The composer
+kept the text until the save reply. Something changed the draft revision during
+that wait without changing the text. The reply then kept the already saved text and
+re-enabled Send, and a second submission created a second message with a new ID.
+The log does not show what started the second submission.
+
+The send callback now chooses the protocol ID and empties the composer when
+the command is accepted. The archive ignores a repeated ID. A failed save
+returns the text to the composer or, after the user has left that chat, to that
+chat's saved draft. Worker tests use real SQLCipher saves and cover repeated
+IDs and restoration after leaving the chat. The UI checks use the real composer
+key path with delayed and failing synthetic replies. They do not establish
+which event changed the draft revision live, and they do not explain the slow
+draft write; the new `Heya send:` lines are intended to identify a recurrence.
+
+Follow-up the same day. Slint's `TextInput` reports `edited` only when its text
+actually changes: inserts, deletions of a non-empty selection, undo/redo, paste
+and IME commits. Empty preedit updates and deletes with nothing to delete do not
+fire it, and no input method was running. The revision change therefore came
+from at least two real edits that ended in the same text. Neither that nor the
+second submission can be identified from the logs of the installed 19 November
+build. Sends now record their input (`via=enter`, `ctrl-enter`, `send-button`)
+in the repeat and rejection lines.
+
+The Send button's own keyboard handler activated on held-key repeats, unlike the
+composer's Enter path; `IconButton` now acts once per press. Because the button
+becomes the microphone once a send empties the draft, the second click of a fast
+double-click could have started a voice recording; the composer ignores the
+microphone for 600 ms after a send. A UI check covers the send inputs and the
+double-click.
+
+The slow holds of 2–4 seconds affected unrelated writes (draft, receipts, reads,
+controls) in bursts, and none of them waited for the lock. A synthetic 1 GB
+SQLCipher database on the same f2fs filesystem, with the archive's pragmas and
+random background page writes, committed the same draft update in 0.02 ms
+median and 45 ms at worst, including automatic checkpoints. Plain fsync took
+0.5 ms. The archive's TEMP timeline triggers only touch a one-row table.
+Neither the file size, the filesystem nor these triggers reproduce the stall.
+To find the cause on the next occurrence, the archive now runs SQLite's
+automatic checkpoint itself (same 1000-page passive policy, through
+`sqlite3_wal_hook`) and times it, and on Linux each slow report adds the
+holding thread's CPU time, major page faults (such as zram swap-in),
+blocking waits and block I/O. A test checks that the hook still checkpoints and
+that a sleeping holder reports waiting rather than CPU work.
+
+Each start now logs a breakdown of the archive (`Heya storage:` lines) from a
+background thread on a separate read-only connection: file, free-page and WAL
+size, the 25 largest tables and indexes (`dbstat`), and per-table totals of the
+large columns. It contains schema names, byte totals and row counts only, and
+`HEYA_STORAGE_REPORT=0` disables it. A send whose save reply takes a second or
+more logs its duration and input. The owner's archive was 984 MB; its
+composition has not been measured yet.
+
 ## Long-message send investigation — 20 October 2026
 
 The worker now publishes its save reply as soon as the encrypted outbox commit

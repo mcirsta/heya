@@ -29,6 +29,18 @@ between attempts. Cancel connection/window close stops that wait. A dismissed
 unlock prompt, denied access, missing key, malformed key or database error is
 terminal and requires an explicit retry; plaintext mode bypasses this entirely.
 
+## What the archive keeps
+
+Besides messages and their protocol envelopes, the archive caches media inside
+the encrypted database: photo originals (up to 20 MiB) and 640 px previews when
+photos are shown, audio and voice notes (up to 20 MiB) when played, video
+originals (up to 100 MiB) when played, document previews, video posters,
+avatars and map tiles. Map tiles older than 30 days are deleted. Other media
+caches are removed only with their message (deletion, edit, expiry); there is
+no size budget yet, and freed pages are reused but the file does not shrink.
+Each start logs a content-free size breakdown (`Heya storage:` lines on
+stderr/the journal); set `HEYA_STORAGE_REPORT=0` to skip it.
+
 ## Changing modes
 
 Confirm **Restart Heya**. Finish or cancel an active call, voice recording

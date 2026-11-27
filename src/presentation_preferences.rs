@@ -1191,7 +1191,7 @@ pub(crate) fn check_ui(runtime: &tokio::runtime::Runtime) {
     assert!(!ui.get_new_chat_open());
     let sent = Rc::new(std::cell::Cell::new(0));
     let count = sent.clone();
-    ui.on_send_message(move |_, _| count.set(count.get() + 1));
+    ui.on_send_message(move |_, _, _| count.set(count.get() + 1));
     let editor = ElementHandle::find_by_accessible_label(&ui, "Message draft")
         .next()
         .unwrap();

@@ -223,7 +223,7 @@ pub(crate) fn check_ui() {
     let ui = AppWindow::new().unwrap();
     let sent = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = sent.clone();
-    ui.on_send_message(move |_, _| count.set(count.get() + 1));
+    ui.on_send_message(move |_, _, _| count.set(count.get() + 1));
     ui.set_show_conversation(true);
     ui.show().unwrap();
     ui.set_draft("Synthetic draft must stay here".into());

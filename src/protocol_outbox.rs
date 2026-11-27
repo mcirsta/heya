@@ -662,6 +662,7 @@ mod tests {
         for request in 1..=2 {
             commands
                 .send(Command::Send {
+                    id: crate::messaging::fresh_id().unwrap(),
                     chat,
                     text: format!("Synthetic message {request} 👩🏽‍💻\nSecond line"),
                     request,
