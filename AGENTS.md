@@ -68,6 +68,9 @@ proposed components or acceptance targets as implemented or measured behavior.
 
 ## Build preferences
 
+- When committing, pushing, running or fixing CI, or deploying/restarting the
+  owner's local Heya, follow [the ship skill](skills/heya-ship/SKILL.md):
+  mirror every CI step locally (including `cargo fmt --check`) before pushing.
 - When building with Ninja, let Ninja choose its default parallelism. Do not
   pass a fixed job count such as `-j2`, `-j 2`, or `--parallel N`, and do not set
   `CMAKE_BUILD_PARALLEL_LEVEL` to cap Ninja, unless the user explicitly requests
