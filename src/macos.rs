@@ -247,7 +247,11 @@ pub fn pdf_worker(args: &[&str]) -> ! {
         if pages == 0 {
             std::process::exit(1);
         }
-        std::process::exit(if write(&pages.to_be_bytes()).is_ok() { 0 } else { 1 });
+        std::process::exit(if write(&pages.to_be_bytes()).is_ok() {
+            0
+        } else {
+            1
+        });
     }
     let mut png = std::ptr::null_mut();
     let mut size = 0;

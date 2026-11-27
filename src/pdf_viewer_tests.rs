@@ -66,7 +66,12 @@ impl Renderer for Fake {
     async fn pages(&self, _: Arc<[u8]>) -> Result<u32, pdf_preview::Error> {
         Ok(self.pages)
     }
-    async fn page(&self, _: Arc<[u8]>, page: u32, edge: u32) -> Result<Vec<u8>, pdf_preview::Error> {
+    async fn page(
+        &self,
+        _: Arc<[u8]>,
+        page: u32,
+        edge: u32,
+    ) -> Result<Vec<u8>, pdf_preview::Error> {
         self.calls.lock().unwrap().push((page, edge));
         let mut guard = Unfinished(&self.dropped, false);
         let delay = *self.delay.lock().unwrap();
@@ -309,7 +314,11 @@ async fn archived_document_downloads_once_into_memory_and_rechecks_access() {
     v._sources
         .send_replace(Some(original.clone() as Arc<dyn downloads::Source>));
     tokio::time::sleep(SETTLE).await;
-    assert_eq!(original.calls.load(Ordering::SeqCst), 0, "no automatic retry");
+    assert_eq!(
+        original.calls.load(Ordering::SeqCst),
+        0,
+        "no automatic retry"
+    );
     v.wants.send_replace(want(target, 1, 800, 1));
     until(&mut v.status, |s| shown(s, 1)).await;
     v.wants.send_replace(want(target, 2, 800, 1));

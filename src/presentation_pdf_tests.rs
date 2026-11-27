@@ -120,14 +120,23 @@ pub(crate) fn check_ui() {
     // A known portrait page needs less than the whole stage.
     assert!(wants.borrow().unwrap().edge <= first_edge);
 
-    for (width, height) in [(1200., 800.), (520., 360.), (800., 1100.), (1920., 1080.), (360., 640.)] {
+    for (width, height) in [
+        (1200., 800.),
+        (520., 360.),
+        (800., 1100.),
+        (1920., 1080.),
+        (360., 640.),
+    ] {
         ui.window().set_size(slint::LogicalSize::new(width, height));
         settle(&ui);
         let viewer = element(&ui, "AppWindow::pdf-viewer");
         let page_sheet = element(&ui, "PdfViewer::sheet");
         let viewport = element(&ui, "PdfViewer::viewport");
         assert!(inside(&viewer, &element(&ui, "AppWindow::pdf-viewer")));
-        assert!(inside(&page_sheet, &viewport), "page fits at {width}x{height}");
+        assert!(
+            inside(&page_sheet, &viewport),
+            "page fits at {width}x{height}"
+        );
         let (s, v) = (page_sheet.size(), viewport.size());
         assert!((s.width / s.height - 0.75).abs() < 0.01, "aspect kept");
         assert!(
@@ -203,7 +212,11 @@ pub(crate) fn check_ui() {
     assert_eq!(ui.get_pdf_viewer_id(), 0);
     assert!(wants.borrow().is_none(), "closing releases the document");
     assert!(!ui.get_pdf_viewer_ready());
-    assert!(ElementHandle::find_by_element_type_name(&ui, "PdfViewer").next().is_none());
+    assert!(
+        ElementHandle::find_by_element_type_name(&ui, "PdfViewer")
+            .next()
+            .is_none()
+    );
 
     // Reopening is a fresh attempt; changing chats closes the viewer.
     press(&ui, &format!("Open {}", pdf.document_name));

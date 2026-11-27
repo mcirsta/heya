@@ -107,8 +107,12 @@ pub struct Status {
 #[async_trait::async_trait]
 pub trait Renderer: Send + Sync {
     async fn pages(&self, pdf: Arc<[u8]>) -> Result<u32, pdf_preview::Error>;
-    async fn page(&self, pdf: Arc<[u8]>, page: u32, edge: u32)
-    -> Result<Vec<u8>, pdf_preview::Error>;
+    async fn page(
+        &self,
+        pdf: Arc<[u8]>,
+        page: u32,
+        edge: u32,
+    ) -> Result<Vec<u8>, pdf_preview::Error>;
 }
 pub struct Helper;
 #[async_trait::async_trait]
@@ -308,13 +312,7 @@ pub async fn run(
                     failed_page = None;
                     rendering = Some((
                         wanted,
-                        render(
-                            archives.borrow().clone(),
-                            renderer.clone(),
-                            doc,
-                            page,
-                            edge,
-                        ),
+                        render(archives.borrow().clone(), renderer.clone(), doc, page, edge),
                     ));
                 } else {
                     settle = Some(due);

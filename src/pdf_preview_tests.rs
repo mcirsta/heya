@@ -161,7 +161,10 @@ async fn renderer_timeout_output_limits_and_cancellation_reap_the_process() {
 
     let mut flood = Command::new("/usr/bin/head");
     flood.args(["-c", "2097152", "/dev/zero"]);
-    assert_eq!(run(flood, Vec::new(), TIMEOUT, MAX_BYTES).await, Err(Error::Failed));
+    assert_eq!(
+        run(flood, Vec::new(), TIMEOUT, MAX_BYTES).await,
+        Err(Error::Failed)
+    );
 
     let temp = tempfile::tempdir().unwrap();
     let pidfile = temp.path().join("pid");

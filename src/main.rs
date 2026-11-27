@@ -80,7 +80,6 @@ mod presentation_contact_info;
 mod presentation_contact_sending;
 mod presentation_content;
 mod presentation_downloads;
-mod presentation_pdf;
 mod presentation_emoji;
 #[cfg(test)]
 mod presentation_emoji_tests;
@@ -91,6 +90,7 @@ mod presentation_menu_tests;
 mod presentation_message_controls;
 mod presentation_navigation;
 mod presentation_own_account;
+mod presentation_pdf;
 mod presentation_photos;
 mod presentation_polls;
 mod presentation_preferences;

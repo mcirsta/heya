@@ -254,8 +254,7 @@ pub fn attach(
         preferences.clone(),
     );
     let (download_sources, download_rx) = watch::channel(None);
-    let pdf_viewer =
-        crate::presentation_pdf::attach(ui, archive_rx.clone(), download_rx.clone());
+    let pdf_viewer = crate::presentation_pdf::attach(ui, archive_rx.clone(), download_rx.clone());
     let downloads = crate::presentation_downloads::attach(
         ui,
         archive_rx.clone(),
