@@ -156,6 +156,11 @@ pub enum Command {
 pub trait Source: Send + Sync {
     /// Return success only after MAC and both declared hashes are verified.
     async fn fetch(&self, raw: &[u8], sink: Sink) -> Result<Sink, Error>;
+    /// A verified document original of at most `limit` bytes, kept in RAM for
+    /// the in-app viewer. Nothing is written to disk.
+    async fn document(&self, _raw: &[u8], _limit: usize) -> Result<Vec<u8>, Error> {
+        Err(Error::Unavailable)
+    }
 }
 pub type Sources = Option<Arc<dyn Source>>;
 #[async_trait::async_trait]

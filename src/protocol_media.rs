@@ -21,6 +21,8 @@ use whatsapp_rust::{
 // Held by the writer even if the async caller is cancelled while the SDK's
 // blocking HTTP read is still unwinding. Reconnect cannot multiply downloads.
 static DOWNLOAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+// An explicitly opened document must not wait behind automatic previews.
+static VIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 struct Cancel(Arc<AtomicBool>);
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -67,9 +69,26 @@ pub async fn download(
     media: &dyn Downloadable,
     limit: usize,
 ) -> Result<Vec<u8>, Error> {
-    let (_cancel, writer) = writer(limit).await?;
+    fetch(client, media, writer(limit, &DOWNLOAD).await?, 45).await
+}
+
+/// The authenticated original of a document the user opened, held only in RAM.
+pub async fn view(
+    client: &Client,
+    media: &dyn Downloadable,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    fetch(client, media, writer(limit, &VIEW).await?, 300).await
+}
+
+async fn fetch(
+    client: &Client,
+    media: &dyn Downloadable,
+    (_cancel, writer): (Cancel, Bounded),
+    seconds: u64,
+) -> Result<Vec<u8>, Error> {
     let result = tokio::time::timeout(
-        Duration::from_secs(45),
+        Duration::from_secs(seconds),
         client.download_to_writer(media, writer),
     )
     .await;
@@ -91,7 +110,7 @@ pub async fn video_prefix(
     seconds: f64,
 ) -> Result<Vec<u8>, Error> {
     const LIMIT: usize = 4 * 1024 * 1024;
-    let (_cancel, writer) = writer(LIMIT).await?;
+    let (_cancel, writer) = writer(LIMIT, &DOWNLOAD).await?;
     match tokio::time::timeout(
         Duration::from_secs(12),
         client.download_video_preview_to_writer(video, seconds, LIMIT, writer),
@@ -103,8 +122,11 @@ pub async fn video_prefix(
     }
 }
 
-async fn writer(limit: usize) -> Result<(Cancel, Bounded), Error> {
-    let permit = DOWNLOAD.acquire().await.map_err(|_| Error::Failed)?;
+async fn writer(
+    limit: usize,
+    permits: &'static tokio::sync::Semaphore,
+) -> Result<(Cancel, Bounded), Error> {
+    let permit = permits.acquire().await.map_err(|_| Error::Failed)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel = Cancel(cancelled.clone());
     let writer = Bounded {

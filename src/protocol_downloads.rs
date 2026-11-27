@@ -250,4 +250,25 @@ impl Source for Downloads {
             .map(|w| w.sink)
             .map_err(error)
     }
+    async fn document(&self, raw: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+        let (media, info) = payload(raw)?;
+        if info.kind != Kind::Document {
+            return Err(Error::Unavailable);
+        }
+        if info.size.is_some_and(|n| n > limit as u64) {
+            return Err(Error::TooLarge);
+        }
+        let bytes = crate::protocol_media::view(&self.0, &media, limit)
+            .await
+            .map_err(|e| match e {
+                crate::protocol_media::Error::TooLarge => Error::TooLarge,
+                crate::protocol_media::Error::Unavailable => Error::Unavailable,
+                crate::protocol_media::Error::Failed => Error::Network,
+            })?;
+        // The SDK checks the MAC and declared hashes; also hold it to the length.
+        if info.size.is_some_and(|n| n != bytes.len() as u64) {
+            return Err(Error::Integrity);
+        }
+        Ok(bytes)
+    }
 }

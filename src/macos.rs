@@ -39,13 +39,16 @@ unsafe extern "C" {
     fn heya_pdf_render(
         bytes: *const u8,
         length: usize,
+        index: usize,
         width: u32,
         height: u32,
+        upscale: i32,
         limit: usize,
         output: *mut *mut u8,
         size: *mut usize,
         pages: *mut usize,
     ) -> i32;
+    fn heya_pdf_pages(bytes: *const u8, length: usize) -> usize;
     fn heya_native_free(bytes: *mut c_void);
 }
 
@@ -195,39 +198,87 @@ pub async fn choose(kind: u32, name: &str, folder: Option<&Path>, control: &Cont
 }
 
 /// Called before UI/account initialization, in a bounded, kill-on-drop child.
-/// `page` renders the whole page for sending and prefixes the PNG with the
-/// page count; otherwise it renders the received-card strip.
-pub fn pdf_worker(page: bool) -> ! {
+/// `args` follow `--heya-pdf-worker`: none renders the received-card strip;
+/// `page` renders page one for sending, prefixed with the page count; `count`
+/// writes only the page count; `view <page> <edge>` renders one viewer page.
+pub fn pdf_worker(args: &[&str]) -> ! {
     use std::io::{Read, Write};
+    enum Mode {
+        Strip,
+        Page,
+        Count,
+        View(usize, u32),
+    }
+    let mode = match args {
+        [] => Mode::Strip,
+        ["page"] => Mode::Page,
+        ["count"] => Mode::Count,
+        ["view", page, edge] => match (page.parse(), edge.parse()) {
+            (Ok(page), Ok(edge))
+                if page > 0 && (1..=crate::pdf_preview::MAX_VIEW_EDGE).contains(&edge) =>
+            {
+                Mode::View(page, edge)
+            }
+            _ => std::process::exit(1),
+        },
+        _ => std::process::exit(1),
+    };
+    let input_limit = match mode {
+        Mode::Strip | Mode::Page => crate::pdf_preview::MAX_PDF_BYTES,
+        Mode::Count | Mode::View(..) => crate::pdf_preview::MAX_VIEW_BYTES,
+    };
     let mut bytes = Vec::new();
     let read = std::io::stdin()
-        .take((crate::pdf_preview::MAX_PDF_BYTES + 1) as u64)
+        .take((input_limit + 1) as u64)
         .read_to_end(&mut bytes);
-    if read.is_err()
-        || bytes.len() > crate::pdf_preview::MAX_PDF_BYTES
-        || !bytes.starts_with(b"%PDF-")
-    {
+    if read.is_err() || bytes.len() > input_limit || !bytes.starts_with(b"%PDF-") {
         std::process::exit(1);
+    }
+    let write = |output: &[u8]| {
+        if cfg!(test) {
+            std::io::stderr().write_all(output)
+        } else {
+            std::io::stdout().write_all(output)
+        }
+    };
+    if let Mode::Count = mode {
+        let pages = unsafe { heya_pdf_pages(bytes.as_ptr(), bytes.len()) };
+        let pages = u32::try_from(pages).unwrap_or(0);
+        if pages == 0 {
+            std::process::exit(1);
+        }
+        std::process::exit(if write(&pages.to_be_bytes()).is_ok() { 0 } else { 1 });
     }
     let mut png = std::ptr::null_mut();
     let mut size = 0;
     let mut pages = 0;
     // Height 0 asks the bridge for the whole page, longest edge = width.
-    let (width, height) = if page {
-        (crate::pdf_preview::PAGE_EDGE, 0)
-    } else {
-        (
+    let (index, width, height, upscale, limit) = match mode {
+        Mode::Page => (
+            1,
+            crate::pdf_preview::PAGE_EDGE,
+            0,
+            0,
+            crate::document_previews::MAX_BYTES,
+        ),
+        Mode::View(page, edge) => (page, edge, 0, 1, crate::pdf_preview::MAX_VIEW_PNG),
+        _ => (
+            1,
             crate::document_previews::WIDTH,
             crate::document_previews::HEIGHT,
-        )
+            0,
+            crate::document_previews::MAX_BYTES,
+        ),
     };
     let ok = unsafe {
         heya_pdf_render(
             bytes.as_ptr(),
             bytes.len(),
+            index,
             width,
             height,
-            crate::document_previews::MAX_BYTES,
+            upscale,
+            limit,
             &mut png,
             &mut size,
             &mut pages,
@@ -238,15 +289,11 @@ pub fn pdf_worker(page: bool) -> ! {
     }
     let pixels = unsafe { std::slice::from_raw_parts(png, size) };
     let mut output = Vec::with_capacity(size + 4);
-    if page {
+    if let Mode::Page = mode {
         output.extend_from_slice(&u32::try_from(pages).unwrap_or(0).to_be_bytes());
     }
     output.extend_from_slice(pixels);
-    let written = if cfg!(test) {
-        std::io::stderr().write_all(&output)
-    } else {
-        std::io::stdout().write_all(&output)
-    };
+    let written = write(&output);
     unsafe {
         heya_native_free(png.cast());
     }

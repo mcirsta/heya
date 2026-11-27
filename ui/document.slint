@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { ContentTarget } from "message-content.slint";
 
 // Static primitives only. Reserved geometry is identical before/after decoding.
 export component DocumentCard inherits Rectangle {
@@ -8,6 +9,9 @@ export component DocumentCard inherits Rectangle {
     in property <bool> has-thumbnail;
     in property <image> thumbnail;
     in property <length> preview-height;
+    // PDFs open in the in-app viewer.
+    in property <bool> viewable;
+    callback activated();
     height: root.preview-height + 84px;
     border-radius: 6px;
     clip: true;
@@ -50,5 +54,10 @@ export component DocumentCard inherits Rectangle {
             text: root.details; color: Theme.secondary; font-size: 12px;
             max-lines: 1; overflow: elide;
         }
+    }
+    if root.viewable: open := ContentTarget {
+        width: parent.width; height: parent.height; border-radius: 6px;
+        label: @tr("Open {}", root.file-name);
+        activated => { root.activated(); }
     }
 }

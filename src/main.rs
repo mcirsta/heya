@@ -59,6 +59,7 @@ mod message_time;
 mod messaging;
 mod own_account;
 mod pdf_preview;
+mod pdf_viewer;
 mod performance;
 mod phone_history;
 mod photo_albums;
@@ -79,6 +80,7 @@ mod presentation_contact_info;
 mod presentation_contact_sending;
 mod presentation_content;
 mod presentation_downloads;
+mod presentation_pdf;
 mod presentation_emoji;
 #[cfg(test)]
 mod presentation_emoji_tests;
@@ -280,7 +282,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(target_os = "macos")]
     if std::env::args().nth(1).as_deref() == Some("--heya-pdf-worker") {
-        macos::pdf_worker(std::env::args().nth(2).as_deref() == Some("page"));
+        let args = std::env::args().skip(2).collect::<Vec<_>>();
+        macos::pdf_worker(&args.iter().map(String::as_str).collect::<Vec<_>>());
     }
     if std::env::args().nth(1).as_deref() == Some("--heya-call-audio-worker") {
         call_audio::child_main();

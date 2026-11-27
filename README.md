@@ -442,6 +442,11 @@ you choose and are not opened automatically. Linux requires a working
 `xdg-desktop-portal` file chooser backend. See [downloads](docs/downloads.md) for
 limits and validation.
 
+Clicking a PDF card opens it in Heya, one page at a time, with page navigation,
+zoom and Download. The document (up to 64 MiB) is downloaded and verified into
+memory only, never cached on disk, and its pages are rendered by the same
+sandboxed helper as the document previews. See [PDF viewer](docs/pdf-viewer.md).
+
 The composer **+ → Photos / Documents** opens the native file chooser. Choose up
 to 10 files, review the recipient and each caption, then press **Send**. The
 selection is limited to 2 GiB in total. Photos support JPEG/PNG up to 20 MiB and

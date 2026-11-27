@@ -766,6 +766,11 @@ pub fn attach(
         tokio::sync::watch::channel(None).1,
         preferences.clone(),
     );
+    let pdf_viewer = crate::presentation_pdf::attach(
+        ui,
+        tokio::sync::watch::channel(None).1,
+        tokio::sync::watch::channel(None).1,
+    );
     let (upload_commands, uploads) = crate::presentation_attachments::attach(
         ui,
         tokio::sync::watch::channel(None).1,
@@ -792,6 +797,7 @@ pub fn attach(
             audio_task,
             video_task,
             downloads,
+            pdf_viewer,
             uploads,
             voice,
             contact_info,
@@ -1517,6 +1523,7 @@ mod tests {
         crate::presentation_emoji_tests::check_ui();
         crate::presentation_text::check_ui();
         crate::presentation_downloads::check_ui();
+        crate::presentation_pdf::tests::check_ui();
         crate::presentation_attachments::check_ui();
         crate::presentation_clipboard::tests::check_ui();
         crate::presentation_voice::check_ui();

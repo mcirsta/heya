@@ -351,7 +351,8 @@ attachment review and explicit sending. Copy image uses cached original pixels.
 Native Wayland drops use the pinned Slint development/winit 0.31 backend. Native
 macOS clipboard/drop acceptance remains unverified. The development backend
 disables the native accessibility bridge; restore it when Slint supports it. See [sending attachments](attachments.md).
-Opening files inside Heya and video playback remain separate work. See [voice messages](voice-messages.md)
+PDF documents open in an in-app [viewer](pdf-viewer.md); opening other file
+types inside Heya and video playback remain separate work. See [voice messages](voice-messages.md)
 for recording behavior and validation.
 See [downloads](downloads.md) for behavior and validation; desktop transfer RE
 and SDK API notes are recorded in `docs/desktop-media-audit.md`.

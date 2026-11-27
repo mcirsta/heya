@@ -323,6 +323,8 @@ export component MessageBubble inherits Rectangle {
             file-name: root.message.document-name; file-type: root.message.document-type; details: root.message.document-details;
             has-thumbnail: root.message.has-thumbnail; thumbnail: root.message.thumbnail;
             preview-height: root.document-preview-height;
+            viewable: root.message.document-type == "PDF" && root.actions-enabled;
+            activated => { root.activate(-9); }
         }
         if root.message.has-location: location := LocationCard {
             live:root.message.location-live;picture:root.location-avatar;

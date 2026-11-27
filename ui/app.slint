@@ -14,6 +14,7 @@ import {
     PanelShadow,
 } from "components.slint";
 import { PhotoViewer, PhotoThumbnail, PhotoMetrics } from "photo.slint";
+import { PdfViewer } from "pdf-viewer.slint";
 export { PhotoThumbnail }
 import { Composer } from "composer.slint";
 import { LiveLocationDialog } from "location.slint";
@@ -172,7 +173,7 @@ export component AppWindow inherits Window {
     out property <int> composer-anchor: composer.anchor;
     out property <int> composer-cursor: composer.cursor;
     public pure function can-import() -> bool {
-        return !AudioCall.shown && !root.contact-info-open && root.selected-id>0 && (root.demo-mode || root.live-can-send) && !root.storage-dialog && !root.settings-open && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog==0 && root.error-message=="" && !root.own-editor-open && root.photo-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && root.attachment-phase==0 && root.voice-phase==0 && !root.microphone-dialog && !root.selection-active && (!root.narrow || root.show-conversation);
+        return !AudioCall.shown && !root.contact-info-open && root.selected-id>0 && (root.demo-mode || root.live-can-send) && !root.storage-dialog && !root.settings-open && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog==0 && root.error-message=="" && !root.own-editor-open && root.photo-viewer-id==0 && root.pdf-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && root.attachment-phase==0 && root.voice-phase==0 && !root.microphone-dialog && !root.selection-active && (!root.narrow || root.show-conversation);
     }
     callback attachment-control(int,int,string);
 
@@ -187,7 +188,7 @@ export component AppWindow inherits Window {
         && (root.demo-mode || (root.archive-ready && root.connection-state==5 && root.live-chat-view))
         && !root.new-chat-open && !root.storage-dialog && !AudioCall.shown
         && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog==0
-        && root.error-message=="" && !root.own-editor-open && root.photo-viewer-id==0 && !root.video-expanded
+        && root.error-message=="" && !root.own-editor-open && root.photo-viewer-id==0 && root.pdf-viewer-id==0 && !root.video-expanded
         && root.message-dialog==0 && root.attachment-phase==0 && root.voice-phase==0 && !root.microphone-dialog;
     public function close-linked-chat() {
         root.linked-chat-phone = "";
@@ -332,7 +333,7 @@ export component AppWindow inherits Window {
     callback forward-message(int);
     public function focus-composer() {
         if !root.storage-dialog && !root.settings-open && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog==0 && root.error-message=="" && !root.own-editor-open
-            && root.photo-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal
+            && root.photo-viewer-id==0 && root.pdf-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal
             && root.voice-phase==0 && !root.microphone-dialog && !root.selection-active && root.show-conversation && !AudioCall.shown {
             composer.focus-editor();
         }
@@ -374,6 +375,29 @@ export component AppWindow inherits Window {
             && y<(root.photo-filmstrip-top + root.photo-filmstrip-height)/1px;
     }
     changed photo-viewer-id => { if root.photo-viewer-id==0 {root.reset-photo-gallery();} root.request-photos(); }
+    // The PDF viewer: one document, one rendered page at a time.
+    in-out property <int> pdf-viewer-id;
+    in-out property <int> pdf-viewer-chat;
+    in-out property <string> pdf-viewer-name;
+    in-out property <string> pdf-viewer-details;
+    in-out property <int> pdf-viewer-page: 1;
+    in property <int> pdf-viewer-pages;
+    in property <int> pdf-viewer-shown-page;
+    in property <image> pdf-viewer-image;
+    in property <bool> pdf-viewer-ready;
+    in property <bool> pdf-viewer-busy;
+    in property <bool> pdf-viewer-failed;
+    in property <string> pdf-viewer-status;
+    callback activate-document(int);
+    callback pdf-view(int, length);
+    callback pdf-retry();
+    // Rust releases the document and stops rendering.
+    callback pdf-closed();
+    changed pdf-viewer-id => { if root.pdf-viewer-id==0 {root.pdf-closed();} }
+    public function close-pdf() {
+        root.pdf-viewer-id = 0;
+        app-focus.focus();
+    }
     in-out property <bool> show-shortcut-hint: true;
     in-out property <bool> storage-encrypted: true;
     in-out property <bool> storage-first-run;
@@ -422,7 +446,7 @@ export component AppWindow inherits Window {
         && root.read-window-active && !root.read-window-occluded && !root.minimized
         && !root.storage-dialog && !root.settings-open && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog==0 && root.error-message=="" && !root.own-editor-open
         && !root.contact-info-open
-        && root.photo-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal && !root.microphone-dialog
+        && root.photo-viewer-id==0 && root.pdf-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal && !root.microphone-dialog
         && (!root.narrow || root.show-conversation)
         && root.live-revision==root.live-shown-revision ? root.read-tail : 0;
     callback read-visible();
@@ -453,7 +477,7 @@ export component AppWindow inherits Window {
     pure callback cached-avatar(int,int) -> image;
     changed avatar-first => { root.request-avatars(); }
     changed avatar-count => { root.request-avatars(); }
-    changed selected-id => { root.send-contact-phase=0; root.shared-contacts-open=false;root.shared-contact-rows=[]; if root.contact-info-open && root.contact-info-chat!=root.selected-id {root.contact-info-open=false;root.close-contact-info();} if !root.message-search-all {root.message-search-open=false;root.message-search-query="";root.browsing-history=false;root.highlighted-message=0;} if root.message-dialog==8 || root.message-dialog==11 {root.close-message-info();} root.selection-control(0); if root.voice-phase>0 && root.voice-phase!=5 {root.voice-control(1);} root.attachment-menu=false; root.message-dialog=0; root.audio-control(0,3,0);root.video-control(0,3,0); root.photo-viewer-id = 0; root.request-avatars(); }
+    changed selected-id => { root.send-contact-phase=0; root.shared-contacts-open=false;root.shared-contact-rows=[]; if root.contact-info-open && root.contact-info-chat!=root.selected-id {root.contact-info-open=false;root.close-contact-info();} if !root.message-search-all {root.message-search-open=false;root.message-search-query="";root.browsing-history=false;root.highlighted-message=0;} if root.message-dialog==8 || root.message-dialog==11 {root.close-message-info();} root.selection-control(0); if root.voice-phase>0 && root.voice-phase!=5 {root.voice-control(1);} root.attachment-menu=false; root.message-dialog=0; root.audio-control(0,3,0);root.video-control(0,3,0); root.photo-viewer-id = 0; root.pdf-viewer-id = 0; root.request-avatars(); }
     in property <string> chat-presence;
     in property <bool> chat-online;
     out property <int> presence-chat: !root.demo-mode && root.live-chat-view
@@ -476,7 +500,7 @@ export component AppWindow inherits Window {
         && !root.settings-open && !root.minimized
         && (!root.narrow || root.show-conversation)
         && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog==0 && root.error-message=="" && !root.own-editor-open
-        && root.photo-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal && !root.microphone-dialog
+        && root.photo-viewer-id==0 && root.pdf-viewer-id==0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal && !root.microphone-dialog
         && (root.demo-mode || root.live-revision==root.live-shown-revision);
     changed history-active => {root.layout-timeline();}
     in-out property <string> draft;
@@ -643,6 +667,7 @@ export component AppWindow inherits Window {
             if root.selection-active && event.text==Key.Return {return accept;}
             if root.video-expanded {if event.text==Key.Escape {root.video-expanded=false;return accept;}return reject;}
             if root.photo-viewer-id != 0 && root.message-dialog==0 { if event.text == Key.Escape { root.close-photo(); return accept; } return reject; }
+            if root.pdf-viewer-id != 0 { if event.text == Key.Escape { root.close-pdf(); return accept; } return reject; }
             if root.contact-info-open && event.text==Key.Escape {
                 if root.contact-info-media-view {root.request-contact-media(-1);}else{root.close-contact-info();}
                 return accept;
@@ -658,7 +683,7 @@ export component AppWindow inherits Window {
             return reject;
         }
         main-controls := FocusScope {
-            enabled: !AudioCall.shown && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog == 0 && root.photo-viewer-id == 0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal && !root.microphone-dialog;
+            enabled: !AudioCall.shown && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog == 0 && root.photo-viewer-id == 0 && root.pdf-viewer-id == 0 && !root.video-expanded && root.message-dialog==0 && !root.attachment-modal && !root.microphone-dialog;
             measure-row := TimelineItem {
                 visible: false;
                 measurement-only: true;
@@ -1300,7 +1325,7 @@ export component AppWindow inherits Window {
                                     tint: root.chat-tint;
                                     selection-mode:root.selection-active;
                                     selected:root.selection-active && root.message-selected(row.message.id,root.selection-revision);
-                                    actions-enabled: !root.selection-active && root.voice-phase==0 && !root.microphone-dialog && !root.settings-open && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog == 0 && root.photo-viewer-id == 0 && !root.video-expanded && root.message-dialog==0;
+                                    actions-enabled: !root.selection-active && root.voice-phase==0 && !root.microphone-dialog && !root.settings-open && !root.new-chat-open && !root.linked-chat-visible && !root.shared-contacts-open && root.send-contact-phase==0 && root.account-dialog == 0 && root.photo-viewer-id == 0 && root.pdf-viewer-id == 0 && !root.video-expanded && root.message-dialog==0;
                                     auto-download-photos:root.auto-download-photos;
                                     menu-open:root.menu-for(row.message);
                                     can-reply: (root.demo-mode || root.live-can-send) && root.voice-phase==0;
@@ -1316,7 +1341,7 @@ export component AppWindow inherits Window {
                                     open-link(id,offset) => {root.open-message-link(id,offset);}
                                     audio-control(id,action,value) => {root.audio-control(id,action,value);}
                                     video-control(id,action,value) => {root.video-control(id,action,value);}
-                                    activate(id,index) => { if index == -7 {root.navigate-message(id,true);} else if index == -5 { root.activate-photo(id); } else { root.activate-message(id,index); } }
+                                    activate(id,index) => { if index == -7 {root.navigate-message(id,true);} else if index == -5 { root.activate-photo(id); } else if index == -9 { root.activate-document(id); } else { root.activate-message(id,index); } }
                                 }
                             }
 
@@ -1592,6 +1617,19 @@ export component AppWindow inherits Window {
             copy => { root.copy-photo(root.photo-viewer-id); }
             closed => { root.close-photo(); }
             retry => { root.activate-photo(root.photo-viewer-id); }
+        }
+        if root.pdf-viewer-id > 0 && !AudioCall.shown: pdf-viewer := PdfViewer {
+            file-name: root.pdf-viewer-name; details: root.pdf-viewer-details;
+            page <=> root.pdf-viewer-page;
+            pages: root.pdf-viewer-pages; shown-page: root.pdf-viewer-shown-page;
+            picture: root.pdf-viewer-image; ready: root.pdf-viewer-ready;
+            busy: root.pdf-viewer-busy; failed: root.pdf-viewer-failed; status: root.pdf-viewer-status;
+            actions-enabled: root.pdf-viewer-chat==root.selected-id && !root.action-pending && (root.demo-mode || root.live-revision==root.live-shown-revision);
+            obscured: root.message-dialog!=0;
+            view(page, edge) => { root.pdf-view(page, edge); }
+            retry => { root.pdf-retry(); }
+            download => { root.download-message(root.pdf-viewer-chat, root.pdf-viewer-id); }
+            closed => { root.close-pdf(); }
         }
         message-menu := MessageMenu {
             context:root.action-context-menu;

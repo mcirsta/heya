@@ -185,13 +185,28 @@ void heya_panel_cancel(uint64_t identifier) {
     [panels[@(identifier)] cancel:nil];
 }
 
-// Return a bounded, white-backed PNG of page one: a width x height strip from
-// the top or, with height 0, the whole page with its longest edge at most width
-// (never scaled up). CoreGraphics handles crop boxes and rotations; ImageIO
+// The page count, or 0 when the document cannot be opened.
+size_t heya_pdf_pages(const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, bytes, length, NULL);
+        if (!provider) return 0;
+        CGPDFDocumentRef document = CGPDFDocumentCreateWithProvider(provider);
+        CGDataProviderRelease(provider);
+        if (!document) return 0;
+        size_t pages = CGPDFDocumentGetNumberOfPages(document);
+        CGPDFDocumentRelease(document);
+        return pages;
+    }
+}
+
+// Return a bounded, white-backed PNG of page `index` (1-based): a width x height
+// strip from the top or, with height 0, the whole page with its longest edge at
+// most width. Only `upscale` lets a small page grow to that edge (the viewer on
+// HiDPI displays). CoreGraphics handles crop boxes and rotations; ImageIO
 // encodes the result entirely in RAM. *pages receives the page count.
-int heya_pdf_render(const uint8_t *bytes, size_t length, uint32_t width,
-                    uint32_t height, size_t limit, uint8_t **output, size_t *size,
-                    size_t *pages) {
+int heya_pdf_render(const uint8_t *bytes, size_t length, size_t index, uint32_t width,
+                    uint32_t height, int upscale, size_t limit, uint8_t **output,
+                    size_t *size, size_t *pages) {
     @autoreleasepool {
         CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, bytes, length, NULL);
         if (!provider) return 0;
@@ -199,7 +214,8 @@ int heya_pdf_render(const uint8_t *bytes, size_t length, uint32_t width,
         CGDataProviderRelease(provider);
         if (!document) return 0;
         *pages = CGPDFDocumentGetNumberOfPages(document);
-        CGPDFPageRef page = CGPDFDocumentGetPage(document, 1);
+        if (index < 1 || index > *pages) { CGPDFDocumentRelease(document); return 0; }
+        CGPDFPageRef page = CGPDFDocumentGetPage(document, index);
         if (!page) { CGPDFDocumentRelease(document); return 0; }
         CGRect crop = CGPDFPageGetBoxRect(page, kCGPDFCropBox);
         int rotation = CGPDFPageGetRotationAngle(page) % 180;
@@ -211,9 +227,10 @@ int heya_pdf_render(const uint8_t *bytes, size_t length, uint32_t width,
         CGFloat scaledWidth = width;
         CGFloat scaledHeight = ceil(pageHeight * width / pageWidth);
         if (height == 0) {
-            // The drawing transform only scales down, so the target never
-            // exceeds the page box.
-            CGFloat scale = fmin(1, width / fmax(pageWidth, pageHeight));
+            // Without upscale the target never exceeds the page box, which
+            // the drawing transform can map directly (it only scales down).
+            CGFloat scale = width / fmax(pageWidth, pageHeight);
+            if (!upscale) scale = fmin(1, scale);
             scaledWidth = fmax(1, round(pageWidth * scale));
             scaledHeight = fmax(1, round(pageHeight * scale));
             width = (uint32_t)scaledWidth;
@@ -229,9 +246,17 @@ int heya_pdf_render(const uint8_t *bytes, size_t length, uint32_t width,
         if (!context) { CGPDFDocumentRelease(document); return 0; }
         CGContextSetRGBFillColor(context, 1, 1, 1, 1);
         CGContextFillRect(context, CGRectMake(0, 0, width, height));
-        CGContextTranslateCTM(context, 0, height - scaledHeight);
-        CGContextConcatCTM(context, CGPDFPageGetDrawingTransform(page, kCGPDFCropBox,
-            CGRectMake(0, 0, scaledWidth, scaledHeight), 0, true));
+        if (upscale) {
+            // GetDrawingTransform never scales up. Map the box at its own size
+            // (rotation and origin only), then scale the context to the target.
+            CGContextScaleCTM(context, scaledWidth / pageWidth, scaledHeight / pageHeight);
+            CGContextConcatCTM(context, CGPDFPageGetDrawingTransform(page, kCGPDFCropBox,
+                CGRectMake(0, 0, pageWidth, pageHeight), 0, true));
+        } else {
+            CGContextTranslateCTM(context, 0, height - scaledHeight);
+            CGContextConcatCTM(context, CGPDFPageGetDrawingTransform(page, kCGPDFCropBox,
+                CGRectMake(0, 0, scaledWidth, scaledHeight), 0, true));
+        }
         CGContextDrawPDFPage(context, page);
         CGPDFDocumentRelease(document);
         CGImageRef image = CGBitmapContextCreateImage(context);

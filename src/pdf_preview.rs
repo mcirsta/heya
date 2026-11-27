@@ -1,9 +1,9 @@
-//! Render page one in a short-lived helper: Quartz on macOS, Poppler on Linux.
+//! Render PDF pages in a short-lived helper: Quartz on macOS, Poppler on Linux.
 //! PDF bytes and pixels travel over pipes, never through plaintext cache files.
 use crate::document_previews::MAX_BYTES;
 #[cfg(any(not(target_os = "macos"), test))]
 use crate::document_previews::{HEIGHT, WIDTH};
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -15,6 +15,13 @@ pub const PAGE_EDGE: u32 = 480;
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// Sending waits for this render, so it gets WhatsApp Web's shorter budget.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(3);
+/// The in-app viewer holds the verified document in RAM while it is open.
+pub const MAX_VIEW_BYTES: usize = 64 * 1024 * 1024;
+/// Longest edge of a viewer page, in pixels.
+pub const MAX_VIEW_EDGE: u32 = 3200;
+/// A MAX_VIEW_EDGE page of photographs still fits; text pages are far smaller.
+pub const MAX_VIEW_PNG: usize = 48 * 1024 * 1024;
+const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -36,8 +43,23 @@ enum Job {
     Strip,
     /// The whole page, longest edge PAGE_EDGE.
     Page,
-    #[cfg(not(target_os = "macos"))]
+    /// The page count only.
     Info,
+    /// One whole page for the viewer, longest edge `edge`, scaled up or down.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    View { page: u32, edge: u32 },
+}
+impl Job {
+    /// The macOS worker's mode arguments, after `--heya-pdf-worker`.
+    #[cfg(target_os = "macos")]
+    fn worker_args(self) -> Vec<String> {
+        match self {
+            Job::Strip => Vec::new(),
+            Job::Page => vec!["page".into()],
+            Job::Info => vec!["count".into()],
+            Job::View { page, edge } => vec!["view".into(), page.to_string(), edge.to_string()],
+        }
+    }
 }
 
 fn command(job: Job) -> Command {
@@ -108,12 +130,7 @@ fn command(job: Job) -> Command {
         // The helper exits before creating UI, preferences or account services.
         let mut command = Command::new(std::env::current_exe().unwrap_or_default());
         #[cfg(not(test))]
-        {
-            command.arg("--heya-pdf-worker");
-            if job == Job::Page {
-                command.arg("page");
-            }
-        }
+        command.arg("--heya-pdf-worker").args(job.worker_args());
         #[cfg(test)]
         command
             .args([
@@ -122,10 +139,14 @@ fn command(job: Job) -> Command {
                 "--ignored",
                 "--nocapture",
             ])
-            .env(
-                "HEYA_TEST_PDF_WORKER",
-                if job == Job::Page { "page" } else { "1" },
-            );
+            .env("HEYA_TEST_PDF_WORKER", {
+                let args = job.worker_args();
+                if args.is_empty() {
+                    "1".to_string()
+                } else {
+                    args.join(" ")
+                }
+            });
         command
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -172,7 +193,7 @@ pub async fn render(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
         "-q",
         "-",
     ]);
-    run(command, bytes, TIMEOUT).await
+    run(command, bytes, TIMEOUT, MAX_BYTES).await
 }
 
 /// The whole first page, scaled so its longest edge is PAGE_EDGE. The page
@@ -185,7 +206,7 @@ pub async fn first_page(bytes: Vec<u8>) -> Result<Page, Error> {
     #[cfg(target_os = "macos")]
     {
         // The worker prefixes its PNG with the page count, big-endian.
-        let output = run(command(Job::Page), bytes, PAGE_TIMEOUT).await?;
+        let output = run(command(Job::Page), bytes, PAGE_TIMEOUT, MAX_BYTES).await?;
         let (count, png) = output.split_first_chunk::<4>().ok_or(Error::Failed)?;
         Ok(Page {
             png: png.to_vec(),
@@ -211,14 +232,69 @@ pub async fn first_page(bytes: Vec<u8>) -> Result<Page, Error> {
         let mut info = command(Job::Info);
         info.arg("-");
         let (png, info) = tokio::join!(
-            run(render, bytes.clone(), PAGE_TIMEOUT),
-            run(info, bytes, PAGE_TIMEOUT)
+            run(render, bytes.clone(), PAGE_TIMEOUT, MAX_BYTES),
+            run(info, bytes, PAGE_TIMEOUT, MAX_BYTES)
         );
         Ok(Page {
             png: png?,
             pages: info.ok().as_deref().and_then(page_count),
         })
     }
+}
+
+fn viewable(bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > MAX_VIEW_BYTES || !bytes.starts_with(b"%PDF-") {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+/// The document's page count, for the viewer.
+pub async fn pages(bytes: Arc<[u8]>) -> Result<u32, Error> {
+    viewable(&bytes)?;
+    let info = command(Job::Info);
+    #[cfg(not(target_os = "macos"))]
+    let mut info = info;
+    #[cfg(not(target_os = "macos"))]
+    info.arg("-");
+    let output = run(info, bytes, VIEW_TIMEOUT, MAX_BYTES).await?;
+    #[cfg(target_os = "macos")]
+    let count = output
+        .as_slice()
+        .try_into()
+        .ok()
+        .map(u32::from_be_bytes)
+        .filter(|n| *n > 0);
+    #[cfg(not(target_os = "macos"))]
+    let count = page_count(&output);
+    count.ok_or(Error::Failed)
+}
+
+/// One whole page (1-based), its longest edge `edge` pixels, as PNG. Unlike
+/// the thumbnails, small pages are scaled up to stay sharp on HiDPI displays.
+pub async fn view(bytes: Arc<[u8]>, page: u32, edge: u32) -> Result<Vec<u8>, Error> {
+    viewable(&bytes)?;
+    if page == 0 || !(1..=MAX_VIEW_EDGE).contains(&edge) {
+        return Err(Error::Invalid);
+    }
+    let render = command(Job::View { page, edge });
+    #[cfg(not(target_os = "macos"))]
+    let mut render = render;
+    #[cfg(not(target_os = "macos"))]
+    render.args([
+        "-f",
+        &page.to_string(),
+        "-l",
+        &page.to_string(),
+        "-singlefile",
+        "-scale-to",
+        &edge.to_string(),
+        "-cropbox",
+        "-png",
+        "-q",
+        "-",
+    ]);
+    run(render, bytes, VIEW_TIMEOUT, MAX_VIEW_PNG).await
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -233,7 +309,12 @@ fn page_count(info: &[u8]) -> Option<u32> {
         .filter(|n| *n > 0)
 }
 
-async fn run(mut command: Command, bytes: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, Error> {
+async fn run(
+    mut command: Command,
+    bytes: impl AsRef<[u8]> + Send + 'static,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
     command.stdin(Stdio::piped()).kill_on_drop(true);
     #[cfg(all(target_os = "macos", test))]
     command.stdout(Stdio::null()).stderr(Stdio::piped());
@@ -248,16 +329,16 @@ async fn run(mut command: Command, bytes: Vec<u8>, timeout: Duration) -> Result<
         .stderr
         .take()
         .ok_or(Error::Failed)?
-        .take((MAX_BYTES + 1) as u64);
+        .take((limit + 1) as u64);
     #[cfg(not(all(target_os = "macos", test)))]
     let mut output = child
         .stdout
         .take()
         .ok_or(Error::Failed)?
-        .take((MAX_BYTES + 1) as u64);
+        .take((limit + 1) as u64);
     let result = tokio::time::timeout(timeout, async {
         let write = async move {
-            input.write_all(&bytes).await?;
+            input.write_all(bytes.as_ref()).await?;
             input.shutdown().await?;
             drop(input); // Poppler's stdin reader needs EOF, not just a flush.
             Ok::<_, std::io::Error>(())
@@ -268,7 +349,7 @@ async fn run(mut command: Command, bytes: Vec<u8>, timeout: Duration) -> Result<
             Ok::<_, std::io::Error>(image)
         };
         let (_, image) = tokio::try_join!(write, read).map_err(|_| Error::Failed)?;
-        if image.is_empty() || image.len() > MAX_BYTES {
+        if image.is_empty() || image.len() > limit {
             return Err(Error::Failed);
         }
         if !child.wait().await.map_err(|_| Error::Failed)?.success() {
