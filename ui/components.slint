@@ -142,6 +142,47 @@ export component RaisedSurface inherits Rectangle {
     @children
 }
 
+// Keyboard focus for a chat-list row. List rows are reused by position: when
+// the list reorders, a row shows another chat. Focus belongs to the chat, so
+// the row now showing it takes focus, and a row left showing another chat
+// neither draws the ring nor acts on keys. The ring is for keyboard users only;
+// a click shows the selection instead.
+export component ChatFocus inherits FocusScope {
+    in property <int> chat-id;
+    // Shared by every row: the chat whose row holds focus (0: none).
+    in-out property <int> focused-chat;
+    // Shared by every row: focus arrived by keyboard.
+    in-out property <bool> focus-visible;
+    out property <bool> owns: self.has-focus && root.chat-id != 0 && root.chat-id == root.focused-chat;
+    out property <bool> ring: self.owns && root.focus-visible;
+    callback activated();
+    callback options();
+    // Rows call this on click; `.focus()` itself reports a programmatic reason.
+    public function click() {
+        root.focus-visible = false;
+        self.focus();
+    }
+    changed chat-id => {
+        if root.chat-id != 0 && root.chat-id == root.focused-chat && !self.has-focus { self.focus(); }
+    }
+    focus-gained(reason) => {
+        if reason == FocusReason.tab-navigation { root.focus-visible = true; }
+        if reason == FocusReason.pointer-click { root.focus-visible = false; }
+        // Returning to the window refocuses this row even if it now shows
+        // another chat; the chat that had focus keeps it.
+        if reason != FocusReason.window-activation || root.focused-chat == 0 { root.focused-chat = root.chat-id; }
+    }
+    focus-lost(reason) => {
+        if reason != FocusReason.window-activation && root.focused-chat == root.chat-id { root.focused-chat = 0; }
+    }
+    key-pressed(event) => {
+        if !root.owns { return reject; }
+        if event.text == Key.F10 && event.modifiers.shift { root.options(); return accept; }
+        if event.text == Key.Return || event.text == " " { root.activated(); return accept; }
+        return reject;
+    }
+}
+
 // These are painted over the conversation after its contents, like ZapFast's
 // paint_shadow_below / paint_shadow_beside. They do not reserve layout space
 // or intercept pointer events.

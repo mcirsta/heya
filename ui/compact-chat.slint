@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Avatar } from "components.slint";
+import { Avatar, ChatFocus } from "components.slint";
 
 // ZapFast chats.rs compact_row geometry; Heya supplies the existing chat model.
 export component CompactChat inherits Rectangle {
@@ -11,6 +11,10 @@ export component CompactChat inherits Rectangle {
     in property <bool> marked-unread;
     in property <bool> muted;
     in property <bool> selected;
+    // Keyboard focus follows the chat across reorders (see ChatFocus).
+    in property <int> chat-id;
+    in-out property <int> focused-chat;
+    in-out property <bool> focus-visible;
     callback activated();
     callback options(length,length);
     height: 52px;
@@ -25,7 +29,7 @@ export component CompactChat inherits Rectangle {
         border-radius: 10px;
         background: hit.has-hover ? Theme.hover : transparent;
         border-color: Theme.accent;
-        border-width: focus.has-focus ? 1px : 0px;
+        border-width: focus.ring ? 1px : 0px;
     }
 
     avatar := Avatar {
@@ -77,18 +81,18 @@ export component CompactChat inherits Rectangle {
         }
     }
 
-    focus := FocusScope {
-        key-pressed(event) => {
-            if event.text==Key.F10 && event.modifiers.shift {root.options(root.absolute-position.x + root.width,root.absolute-position.y);return accept;}
-            if event.text == Key.Return || event.text == " " { root.activated(); return accept; }
-            return reject;
-        }
+    focus := ChatFocus {
+        chat-id: root.chat-id;
+        focused-chat <=> root.focused-chat;
+        focus-visible <=> root.focus-visible;
+        options => {root.options(root.absolute-position.x + root.width,root.absolute-position.y);}
+        activated => { root.activated(); }
     }
 
     hit := TouchArea {
         mouse-cursor: pointer;
         pointer-event(event)=>{if event.kind==PointerEventKind.down && event.button==PointerEventButton.right {root.options(self.absolute-position.x+self.mouse-x,self.absolute-position.y+self.mouse-y);}}
-        clicked => { focus.focus(); root.activated(); }
+        clicked => { focus.click(); root.activated(); }
     }
 
     Tooltip {

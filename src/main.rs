@@ -75,6 +75,8 @@ mod presentation_attachments;
 mod presentation_audio;
 mod presentation_avatars;
 mod presentation_calling;
+#[cfg(test)]
+mod presentation_chat_focus_tests;
 mod presentation_clipboard;
 mod presentation_contact_info;
 mod presentation_contact_sending;

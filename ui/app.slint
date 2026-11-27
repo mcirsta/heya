@@ -12,6 +12,7 @@ import {
     Wallpaper,
     RaisedSurface,
     PanelShadow,
+    ChatFocus,
 } from "components.slint";
 import { PhotoViewer, PhotoThumbnail, PhotoMetrics } from "photo.slint";
 import { PdfViewer } from "pdf-viewer.slint";
@@ -376,6 +377,9 @@ export component AppWindow inherits Window {
     }
     changed photo-viewer-id => { if root.photo-viewer-id==0 {root.reset-photo-gallery();} root.request-photos(); }
     // The PDF viewer: one document, one rendered page at a time.
+    // The chat-list row with keyboard focus, by chat (see ChatFocus).
+    in-out property <int> focused-chat;
+    in-out property <bool> chat-focus-visible;
     in-out property <int> pdf-viewer-id;
     in-out property <int> pdf-viewer-chat;
     in-out property <string> pdf-viewer-name;
@@ -999,12 +1003,12 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: chat.title + (chat.muted ? ", muted" : "") + ": " + chat.preview;
                                 accessible-action-default => { root.select-chat(chat.id); }
-                                row-focus := FocusScope {
-                                    key-pressed(event) => {
-                                        if event.text==Key.F10 && event.modifiers.shift {root.open-chat-menu(chat,chat-row.absolute-position.x + 80px,chat-row.absolute-position.y + 32px);return accept;}
-                                        if event.text == Key.Return || event.text == " " { root.select-chat(chat.id); return accept; }
-                                        return reject;
-                                    }
+                                row-focus := ChatFocus {
+                                    chat-id: chat.id;
+                                    focused-chat <=> root.focused-chat;
+                                    focus-visible <=> root.chat-focus-visible;
+                                    options => {root.open-chat-menu(chat,chat-row.absolute-position.x + 80px,chat-row.absolute-position.y + 32px);}
+                                    activated => { root.select-chat(chat.id); }
                                 }
 
                                 Rectangle {
@@ -1013,17 +1017,17 @@ export component AppWindow inherits Window {
                                     width: parent.width - 16px;
                                     height: parent.height - 4px;
                                     border-radius: 10px;
-                                    border-width: row-focus.has-focus ? 1px : 0px;
+                                    border-width: row-focus.ring ? 1px : 0px;
                                     border-color: Theme.accent;
                                 }
 
                                 hit := TouchArea {
                                     mouse-cursor: pointer;
                                     pointer-event(event)=>{if event.kind==PointerEventKind.down && event.button==PointerEventButton.right {root.open-chat-menu(chat,self.absolute-position.x+self.mouse-x,self.absolute-position.y+self.mouse-y);}}
-                                    clicked => { row-focus.focus(); root.select-chat(chat.id); }
+                                    clicked => { row-focus.click(); root.select-chat(chat.id); }
                                 }
                                 chat-options:=IconButton {
-                                    visible:hit.has-hover || row-focus.has-focus || self.hovered;
+                                    visible:hit.has-hover || row-focus.ring || self.hovered;
                                     x:parent.width - 40px - ((chat.unread>0 || chat.marked-unread) ? badge.width + 6px : 0px);
                                     y:34px;width:24px;height:24px;icon-size:16px;icon:@image-url("icons/chevron-down.svg");label:@tr("Chat options");
                                     activated=>{root.open-chat-menu(chat,self.absolute-position.x,self.absolute-position.y+self.height);}
@@ -1080,6 +1084,9 @@ export component AppWindow inherits Window {
                             marked-unread: chat.marked-unread;
                             muted:chat.muted;
                             selected: chat.id == root.selected-id;
+                            chat-id: chat.id;
+                            focused-chat <=> root.focused-chat;
+                            focus-visible <=> root.chat-focus-visible;
                             activated => { root.select-chat(chat.id); }
                             options(x,y)=>{root.open-chat-menu(chat,x,y);}
                         }

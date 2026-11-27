@@ -1524,6 +1524,7 @@ mod tests {
         crate::presentation_text::check_ui();
         crate::presentation_downloads::check_ui();
         crate::presentation_pdf::tests::check_ui();
+        crate::presentation_chat_focus_tests::check_ui();
         crate::presentation_attachments::check_ui();
         crate::presentation_clipboard::tests::check_ui();
         crate::presentation_voice::check_ui();
