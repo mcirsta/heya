@@ -139,14 +139,15 @@ fn command(job: Job) -> Command {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("HEYA_TEST_PDF_WORKER", {
-                let args = job.worker_args();
-                if args.is_empty() {
-                    "1".to_string()
-                } else {
-                    args.join(" ")
-                }
-            });
+            // "worker" plus the mode arguments; the strip mode has none.
+            .env(
+                "HEYA_TEST_PDF_WORKER",
+                ["worker".to_string()]
+                    .into_iter()
+                    .chain(job.worker_args())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
         command
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
