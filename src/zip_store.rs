@@ -39,10 +39,10 @@ fn dos(when: Option<chrono::NaiveDateTime>) -> (u16, u16) {
     use chrono::{Datelike, Timelike};
     match when.filter(|w| (1980..=2107).contains(&w.year())) {
         Some(w) => (
-            (w.hour() << 11 | w.minute() << 5 | w.second() / 2) as u16,
-            ((w.year() as u32 - 1980) << 9 | w.month() << 5 | w.day()) as u16,
+            ((w.hour() << 11) | (w.minute() << 5) | (w.second() / 2)) as u16,
+            (((w.year() as u32 - 1980) << 9) | (w.month() << 5) | w.day()) as u16,
         ),
-        None => (0, 1 << 5 | 1),
+        None => (0, (1 << 5) | 1),
     }
 }
 
