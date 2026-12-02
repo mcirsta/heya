@@ -166,6 +166,10 @@ pub(crate) fn check_ui() {
                     }
                     let entries = ui.get_message_menu_entries();
                     assert_eq!(entries.iter().any(|e| e.action == 5), chat != 1);
+                    assert!(
+                        !entries.iter().any(|e| e.action == 21),
+                        "a standalone photo has no group download"
+                    );
                     assert_eq!(entries.iter().any(|e| e.action == 8), !outgoing);
                     for e in entries.iter().filter(|e| matches!(e.action, 6 | 7)) {
                         assert!(e.enabled, "confirmed messages can be starred and pinned");

@@ -615,6 +615,8 @@ export component AppWindow inherits Window {
     in property <string> download-status;
     in property <float> download-fraction;
     callback download-message(int,int);
+    // Every photo of the album card containing the message, as one .zip.
+    callback download-album(int,int);
     callback download-control(int);
     callback activate-message(int,int);
     callback open-message-link(int,int);

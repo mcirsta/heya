@@ -9,6 +9,8 @@ Each tile retains its timestamp and message identity. Clicking the counter opens
 that photo in the existing full-album viewer, with navigation to the other members.
 Reply, Forward, Download, Copy image and More from the hover bar or a right-click
 target the individual photo under the pointer.
+**Download all photos** in the same menu saves the whole group as one `.zip`;
+see [downloads](downloads.md#photo-group-archives--2-december-2026).
 
 Reactions depend on the kind of album:
 - **Protocol albums** (an `albumMessage` followed by its photos) react as one

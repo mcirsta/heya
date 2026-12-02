@@ -99,6 +99,25 @@ pub(crate) fn check_ui() {
             "Download on a later album tile starts that photo's transfer"
         );
         assert!(ui.get_error_message().is_empty());
+        // The card menu also saves the whole group, from any of its photos.
+        let has_group_entry = |ui: &AppWindow| {
+            ui.get_message_menu_entries()
+                .iter()
+                .any(|e| e.action == 21 && e.label == "Download all photos" && e.enabled)
+        };
+        ui.invoke_message_action(hovered, 3, 600., 400.);
+        assert!(
+            has_group_entry(&ui),
+            "the album card offers Download all photos"
+        );
+        ui.invoke_choose_message_menu(21);
+        assert!(
+            matches!(started.try_recv(), Ok(crate::downloads::Command::Start(t))
+                if t.album && t.chat == 9 && t.message == hovered
+                    && t.demo == Some(crate::downloads::Kind::Photo)),
+            "Download all photos starts one group save for the card"
+        );
+        assert_eq!(ui.get_message_dialog(), 0);
         // A message that is neither shown nor in a card is refused visibly.
         ui.invoke_download_message(9, 99_999);
         assert!(started.try_recv().is_err());
@@ -137,6 +156,10 @@ pub(crate) fn check_ui() {
                 rows.iter()
                     .any(|r| r.message.id == hovered && r.message.reactions == "👍")
             );
+            // The reacted photo heads a new card with the rest of the run.
+            ui.invoke_message_action(hovered, 3, 600., 400.);
+            assert!(has_group_entry(&ui));
+            ui.invoke_close_message_actions();
             continue;
         }
         assert_eq!(rows.len(), 1, "the explicit album stays one card");

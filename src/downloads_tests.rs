@@ -126,6 +126,7 @@ async fn received_contact_saves_as_a_vcard_without_a_connection_or_network_worke
             message: request.id,
             parent: String::new(),
             demo: None,
+            album: false,
         },
         control: Control::default(),
         updates,
@@ -162,6 +163,7 @@ fn start(request: &Request) -> Command {
         message: request.id,
         parent: String::new(),
         demo: None,
+        album: false,
     })
 }
 
@@ -261,6 +263,7 @@ async fn explicit_save_coalesces_requests_retries_authentication_failure_and_nev
         message: 999,
         parent: String::new(),
         demo: None,
+        album: false,
     }))
     .await
     .unwrap();
@@ -432,6 +435,7 @@ async fn offline_missing_original_fails_before_asking_for_a_destination_and_shut
         message: 1,
         parent: String::new(),
         demo: Some(Kind::Document),
+        album: false,
     }))
     .await
     .unwrap();
@@ -522,7 +526,8 @@ async fn rewound_downloads_with_the_wrong_length_still_preserve_the_destination(
                     chat: request.chat,
                     message: request.id,
                     parent: String::new(),
-                    demo: None
+                    demo: None,
+                    album: false,
                 },
                 control: Control::default(),
                 updates
@@ -537,4 +542,316 @@ async fn rewound_downloads_with_the_wrong_length_still_preserve_the_destination(
         );
         clean(dir.path());
     }
+}
+
+/// Distinct synthetic originals per envelope; one envelope may fail or hold.
+struct Originals {
+    by_raw: std::collections::HashMap<Vec<u8>, Vec<u8>>,
+    calls: AtomicUsize,
+    fail: std::sync::Mutex<Option<Vec<u8>>>,
+    hold: std::sync::Mutex<Option<Vec<u8>>>,
+    started: Notify,
+}
+#[async_trait::async_trait]
+impl Source for Originals {
+    async fn fetch(&self, raw: &[u8], mut sink: Sink) -> Result<Sink, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let bytes = self.by_raw.get(raw).ok_or(Error::Unavailable)?;
+        sink.write_all(&bytes[..1]).map_err(|_| Error::Storage)?;
+        if self.hold.lock().unwrap().as_deref() == Some(raw) {
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        sink.write_all(&bytes[1..]).map_err(|_| Error::Storage)?;
+        if self.fail.lock().unwrap().as_deref() == Some(raw) {
+            return Err(Error::Integrity);
+        }
+        sink.rewind().map_err(|_| Error::Storage)?;
+        Ok(sink)
+    }
+}
+
+struct AlbumFixture {
+    _dir: tempfile::TempDir,
+    archive: Archive,
+    chat: i32,
+    /// Message IDs and original bytes, in album order.
+    photos: Vec<(i32, Vec<u8>)>,
+    raws: Vec<Vec<u8>>,
+}
+
+/// Three photos one second apart: an explicit protocol album, or (without the
+/// association) a run the archive infers as a local display album.
+async fn seed_album(explicit: bool) -> AlbumFixture {
+    let (dir, archive) = fixture();
+    let mut rows = Vec::new();
+    let mut originals = Vec::new();
+    for i in 0..3u32 {
+        let bytes: Vec<u8> = (0..(1000 + i * 337))
+            .map(|n| (n * (i + 3) % 251) as u8)
+            .collect();
+        let (raw, content) = attachment(Kind::Photo, &bytes);
+        let mut row = record(&format!("synthetic-album-{i}"));
+        row.timestamp += i64::from(i);
+        row.text = String::new();
+        row.raw = raw;
+        row.content = content;
+        if explicit {
+            // Indices reverse arrival order: the zip follows album order.
+            row.album = Some(crate::message_content::Album {
+                parent: "synthetic-album".into(),
+                index: Some(2 - i),
+            });
+        }
+        rows.push(row);
+        originals.push(bytes);
+    }
+    archive
+        .ingest(Batch {
+            messages: rows,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let chat = archive
+        .view(0, 100, String::new(), false, false)
+        .await
+        .unwrap()
+        .chats[0]
+        .id;
+    let messages = archive
+        .view(chat, 100, String::new(), false, false)
+        .await
+        .unwrap()
+        .conversation
+        .unwrap()
+        .messages;
+    assert_eq!(messages.len(), 3);
+    let mut photos = Vec::new();
+    let mut raws = Vec::new();
+    for (message, bytes) in messages.iter().zip(&originals) {
+        let request = archive
+            .download_request(chat, message.id)
+            .await
+            .unwrap()
+            .unwrap();
+        raws.push(request.raw);
+        photos.push((message.id, bytes.clone()));
+    }
+    if explicit {
+        photos.reverse();
+        raws.reverse();
+    }
+    AlbumFixture {
+        _dir: dir,
+        archive,
+        chat,
+        photos,
+        raws,
+    }
+}
+fn originals(album: &AlbumFixture) -> Arc<Originals> {
+    Arc::new(Originals {
+        by_raw: album
+            .raws
+            .iter()
+            .cloned()
+            .zip(album.photos.iter().map(|(_, b)| b.clone()))
+            .collect(),
+        calls: AtomicUsize::new(0),
+        fail: Default::default(),
+        hold: Default::default(),
+        started: Notify::new(),
+    })
+}
+fn start_album(album: &AlbumFixture, message: i32) -> Command {
+    Command::Start(Target {
+        chat: album.chat,
+        message,
+        parent: String::new(),
+        demo: None,
+        album: true,
+    })
+}
+fn zip_entries(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut file = zip.by_index(i).unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            (file.name().unwrap().to_string(), bytes)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn album_saves_every_photo_into_one_verified_zip_for_explicit_and_inferred_albums() {
+    for explicit in [true, false] {
+        let album = seed_album(explicit).await;
+        // The first photo is already cached; the others need the network.
+        let (first, first_bytes) = album.photos[0].clone();
+        album
+            .archive
+            .save_photo(
+                &crate::photos::Request {
+                    id: first,
+                    raw: album.raws[0].clone(),
+                },
+                crate::photos::Cached {
+                    original: first_bytes,
+                    preview: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let target = files.path().join("group.zip");
+        let picker = Arc::new(Choose {
+            path: Some(target.clone()),
+            calls: AtomicUsize::new(0),
+            hold: false,
+            opened: Notify::new(),
+        });
+        let source = originals(&album);
+        let (_archives, arx) = watch::channel(Some(album.archive.clone()));
+        let (_sources, srx) = watch::channel(Some(source.clone() as Arc<dyn Source>));
+        let (tx, rx) = mpsc::channel(8);
+        let (updates, mut status) = watch::channel(Status::default());
+        let task = tokio::spawn(run(arx, srx, rx, updates, picker.clone()));
+        // Any member of the card starts the same group save.
+        tx.send(start_album(&album, album.photos[1].0))
+            .await
+            .unwrap();
+        let saved = phase(&mut status, 4).await;
+        assert_eq!(saved.files, Some((3, 3)));
+        assert_eq!(saved.name, "group.zip");
+        assert_eq!(picker.calls.load(Ordering::SeqCst), 1, "one Save As");
+        assert_eq!(
+            source.calls.load(Ordering::SeqCst),
+            2,
+            "the verified cached original is not fetched again"
+        );
+        let entries = zip_entries(&target);
+        assert_eq!(entries.len(), 3);
+        for ((name, bytes), (_, original)) in entries.iter().zip(&album.photos) {
+            assert_eq!(bytes, original, "{name} holds its own verified original");
+            assert!(
+                name.starts_with("Photo ") && name.ends_with(".jpg"),
+                "{name}"
+            );
+        }
+        let mut names: Vec<_> = entries.iter().map(|(n, _)| n.clone()).collect();
+        names.dedup();
+        assert_eq!(names.len(), 3, "entry names are unique");
+        clean(files.path());
+        drop(tx);
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn album_failure_or_cancellation_publishes_nothing_and_keeps_the_destination() {
+    let album = seed_album(true).await;
+    let files = tempfile::tempdir().unwrap();
+    let target = files.path().join("group.zip");
+    std::fs::write(&target, b"existing user file").unwrap();
+    let picker = Arc::new(Choose {
+        path: Some(target.clone()),
+        calls: AtomicUsize::new(0),
+        hold: false,
+        opened: Notify::new(),
+    });
+    let source = originals(&album);
+    *source.fail.lock().unwrap() = Some(album.raws[2].clone());
+    let (_archives, arx) = watch::channel(Some(album.archive.clone()));
+    let (_sources, srx) = watch::channel(Some(source.clone() as Arc<dyn Source>));
+    let (tx, rx) = mpsc::channel(8);
+    let (updates, mut status) = watch::channel(Status::default());
+    let task = tokio::spawn(run(arx, srx, rx, updates, picker));
+    tx.send(start_album(&album, album.photos[0].0))
+        .await
+        .unwrap();
+    let failed = phase(&mut status, 5).await;
+    assert_eq!(failed.error, Some(Error::Integrity));
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing user file");
+    clean(files.path());
+
+    // Cancel while the second photo is still downloading.
+    *source.fail.lock().unwrap() = None;
+    *source.hold.lock().unwrap() = Some(album.raws[1].clone());
+    tx.send(Command::Retry).await.unwrap();
+    source.started.notified().await;
+    assert_eq!(status.borrow().files, Some((2, 3)));
+    tx.send(Command::Cancel).await.unwrap();
+    phase(&mut status, 6).await;
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing user file");
+    clean(files.path());
+
+    // Retry after both problems are gone replaces the file with the archive.
+    *source.hold.lock().unwrap() = None;
+    tx.send(Command::Retry).await.unwrap();
+    phase(&mut status, 4).await;
+    assert_eq!(zip_entries(&target).len(), 3);
+    clean(files.path());
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn album_offline_with_uncached_photos_fails_before_the_chooser() {
+    let album = seed_album(false).await;
+    let picker = Arc::new(Choose {
+        path: None,
+        calls: AtomicUsize::new(0),
+        hold: false,
+        opened: Notify::new(),
+    });
+    let (_archives, arx) = watch::channel(Some(album.archive.clone()));
+    let (_sources, srx) = watch::channel(None);
+    let (tx, rx) = mpsc::channel(8);
+    let (updates, mut status) = watch::channel(Status::default());
+    let task = tokio::spawn(run(arx, srx, rx, updates, picker.clone()));
+    tx.send(start_album(&album, album.photos[2].0))
+        .await
+        .unwrap();
+    assert_eq!(phase(&mut status, 5).await.error, Some(Error::Offline));
+    assert_eq!(picker.calls.load(Ordering::SeqCst), 0);
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn demo_album_zip_numbers_photos_sharing_a_send_time() {
+    let files = tempfile::tempdir().unwrap();
+    let target = files.path().join("demo.zip");
+    let picker = Arc::new(Choose {
+        path: Some(target.clone()),
+        calls: AtomicUsize::new(0),
+        hold: false,
+        opened: Notify::new(),
+    });
+    let (updates, status) = watch::channel(Status::default());
+    save_album(Job {
+        archive: None,
+        sources: watch::channel(None).1,
+        picker,
+        target: Target {
+            chat: 9,
+            message: 1,
+            parent: String::new(),
+            demo: Some(Kind::Photo),
+            album: true,
+        },
+        control: Control::default(),
+        updates,
+    })
+    .await
+    .unwrap();
+    assert_eq!(status.borrow().phase, Phase::Saved);
+    let names: Vec<_> = zip_entries(&target).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names.len(), 3);
+    assert!(names[2].ends_with(" (1).png"), "{names:?}");
+    assert_eq!(names[1].replace(".png", " (1).png"), names[2]);
 }

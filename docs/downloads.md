@@ -139,3 +139,41 @@ passed. These tests do not download private account media. On 5 November 2026,
 the owner manually retried the reported `.doc` attachment and confirmed that it
 saves and opens correctly. This confirms that reported case; other attachment
 types and platforms retain their separate validation requirements.
+
+## Photo group archives — 2 December 2026
+
+An album card's menu (hover chevron or right-click, on any of its photos) offers
+**Download all photos** next to the single-photo Download. It saves every photo
+the full viewer shows for that group, including members beyond the four visible
+tiles, as one `.zip` chosen with a single Save As. Explicit protocol albums and
+inferred photo runs resolve through the same archive query as the viewer.
+Videos in mixed albums are not included. Standalone photos have no group entry.
+
+WhatsApp media is end-to-end encrypted per message, and the protocol has no
+request that bundles several media files; the only ZIP in the pinned protocol
+library is a client-built sticker pack. Archives saved by the official client
+on the owner's machine store their entries uncompressed, report an MS-DOS
+origin and name photos by send time. Heya builds its archive locally in the
+same spirit: stored (uncompressed) entries named `Photo YYYY-MM-DD at
+HH.MM.SS.ext`, numbered ` (1)` when times repeat, in album order, with each
+photo's send time as its entry time. `zip_store.rs` is a small stored-only writer
+(no ZIP64 is needed under the 2 GiB limit); it writes nothing on drop, so an
+abandoned archive never emits output. The `zip` crate is a test-only
+dependency used to read the result back independently.
+
+Each photo is verified exactly as a single download: a cached original is used
+only if its SHA-256 matches, otherwise the authenticated SDK download streams to
+an unnamed private staging file in the destination folder (removed by the OS on
+drop, including abrupt termination). Declared lengths are checked, and every
+captured envelope is compared again before publication. The archive itself is a
+private `.heya-download-*` staging file published by the same metadata-checked
+rename. Any failed, expired or cancelled photo publishes nothing and keeps an
+existing destination; Retry repeats the whole group. Offline groups with any
+uncached photo fail before the chooser opens. The status card shows
+`Photo N of M` with byte progress against the declared total.
+
+Synthetic tests cover explicit and inferred groups with a cached first photo,
+album-order entries, unique names, a failing member, cancellation mid-download,
+retry, offline refusal, the real card menu from a collapsed tile, the
+standalone-photo negative case and progress text. They do not establish the
+owner's portal dialog, live CDN behaviour or expired-media recovery.

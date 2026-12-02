@@ -5,7 +5,7 @@ mod tests;
 use crate::downloads::{Control, Error, MAX_BYTES, Progress};
 use std::{
     fs::{self, File, Metadata},
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -64,6 +64,10 @@ impl Partial {
             },
         ))
     }
+    /// The canonical folder that receives the published file.
+    pub fn folder(&self) -> &Path {
+        self.destination.parent().unwrap_or(Path::new("."))
+    }
     pub fn publish(self, mut sink: Sink) -> Result<(), Error> {
         sink.check().map_err(|_| Error::Cancelled)?;
         sink.file.flush().map_err(|_| Error::Storage)?;
@@ -120,6 +124,27 @@ fn same(a: Option<&Metadata>, b: Option<&Metadata>) -> bool {
     }
 }
 impl Sink {
+    /// An unnamed private staging file in `folder`; the OS removes it when it
+    /// is dropped, including after abrupt termination.
+    pub fn scratch(
+        folder: &Path,
+        control: Control,
+        progress: watch::Sender<Progress>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            file: tempfile::tempfile_in(folder).map_err(|_| Error::Storage)?,
+            bytes: 0,
+            position: 0,
+            control,
+            progress,
+            last: Instant::now(),
+        })
+    }
+    /// The first `bytes` of the staged output, for copying elsewhere.
+    pub fn into_reader(mut self) -> io::Result<io::Take<File>> {
+        self.file.seek(SeekFrom::Start(0))?;
+        Ok(self.file.take(self.bytes))
+    }
     pub fn control_cancelled(&self) -> bool {
         self.control.is_cancelled()
     }

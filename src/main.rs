@@ -155,6 +155,7 @@ mod voice;
 mod voice_recorder;
 mod whatsapp_link;
 mod window_state;
+mod zip_store;
 
 use slint::ComponentHandle;
 use std::{path::PathBuf, time::Duration};

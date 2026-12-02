@@ -1000,6 +1000,18 @@ pub(crate) fn photo_message(ui: &AppWindow, id: i32) -> Option<crate::MessageRow
     result
 }
 
+/// Whether `id` is shown inside a multi-photo album card.
+pub(crate) fn in_album_card(ui: &AppWindow, id: i32) -> bool {
+    let mut result = false;
+    with(ui, |model| {
+        let state = model.state.borrow();
+        if let Some(i) = state.source.iter().position(|m| m.id == id) {
+            result = state.albums.grids.contains_key(&state.albums.owner(i));
+        }
+    });
+    result
+}
+
 /// A photo collapsed into an album card, for actions on its tile.
 pub(crate) fn album_member(ui: &AppWindow, id: i32) -> Option<crate::MessageRow> {
     let mut result = None;

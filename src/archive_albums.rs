@@ -41,10 +41,7 @@ impl Archive {
                 Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,bool>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?,r.get::<_,i64>(11)?))
             }).optional()?;
             let Some((author,album,body,stamp,outgoing,name,saved,group,content,wire,delivery,raw_len))=selected else { return Ok(None); };
-            let members = if let Some(album) = album {
-                db.prepare_cached(&format!("SELECT m.id FROM messages m WHERE m.chat_id=?1 AND m.sender=?2 AND m.album=?3 AND {} ORDER BY m.album_index IS NULL,m.album_index,m.stamp,m.id", photos::ELIGIBLE))?
-                    .query_map(params![chat,author,album],|r|r.get::<_,i32>(0))?.collect::<std::result::Result<Vec<_>,_>>()?
-            } else { photo_groups::members(db,chat,id,stamp)? };
+            let members = members(db, chat, &author, album, id, stamp)?;
             let Some(position)=members.iter().position(|&member|member==id) else { return Ok(None); };
             let mut content = serde_json::from_str::<crate::message_content::Content>(&content).unwrap_or_default();
             content.metadata = crate::message_actions::Metadata {wire:wire.clone(),stamp,delivery:delivery.clone(),..Default::default()};
@@ -68,6 +65,50 @@ impl Archive {
         }).await
     }
 
+    /// The viewer's photos for `id`'s album, in album order, with send times.
+    /// Explicit and inferred albums resolve exactly as in the photo viewer.
+    pub async fn album_photos(&self, chat: i32, id: i32) -> Result<Vec<(i32, i64)>> {
+        self.call(move |db| {
+            let chat = local_chat(db, chat)?;
+            if chat_settings::unlocked(db, chat).is_err() {
+                return Ok(Vec::new());
+            }
+            let selected = db
+                .query_row(
+                    &format!("SELECT m.sender,m.album,m.stamp FROM messages m WHERE m.id=?1 AND m.chat_id=?2 AND {}", photos::ELIGIBLE),
+                    params![id, chat],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .optional()?;
+            let Some((author, album, stamp)) = selected else {
+                return Ok(Vec::new());
+            };
+            let mut when = db.prepare_cached("SELECT stamp FROM messages WHERE id=?1")?;
+            members(db, chat, &author, album, id, stamp)?
+                .into_iter()
+                .map(|member| Ok((member, when.query_row([member], |r| r.get(0))?)))
+                .collect()
+        })
+        .await
+    }
+
+    /// Which of `ids` already have a cached original photo (not yet verified).
+    pub async fn cached_photos(&self, ids: Vec<i32>) -> Result<std::collections::HashSet<i32>> {
+        self.call(move |db| {
+            let mut query = db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM message_photos WHERE message_id=?1 AND length(original)>0)",
+            )?;
+            let mut cached = std::collections::HashSet::new();
+            for id in ids {
+                if query.query_row([id], |r| r.get::<_, bool>(0))? {
+                    cached.insert(id);
+                }
+            }
+            Ok(cached)
+        })
+        .await
+    }
+
     /// Only small cached/embedded previews for the bounded filmstrip. Viewing an
     /// album never queues downloads of its other full-size photos.
     pub async fn album_thumbnails(
@@ -83,6 +124,24 @@ impl Archive {
             }
             Ok(rows)
         }).await
+    }
+}
+
+/// Explicit albums: every eligible photo with the same album key from the same
+/// author. Otherwise the inferred run containing `id`.
+fn members(
+    db: &Connection,
+    chat: i32,
+    author: &str,
+    album: Option<String>,
+    id: i32,
+    stamp: i64,
+) -> Result<Vec<i32>> {
+    if let Some(album) = album {
+        Ok(db.prepare_cached(&format!("SELECT m.id FROM messages m WHERE m.chat_id=?1 AND m.sender=?2 AND m.album=?3 AND {} ORDER BY m.album_index IS NULL,m.album_index,m.stamp,m.id", photos::ELIGIBLE))?
+            .query_map(params![chat,author,album],|r|r.get::<_,i32>(0))?.collect::<std::result::Result<Vec<_>,_>>()?)
+    } else {
+        photo_groups::members(db, chat, id, stamp)
     }
 }
 

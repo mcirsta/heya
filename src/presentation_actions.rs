@@ -12,6 +12,7 @@ const MENU: i32 = 3;
 const COPY: i32 = 4;
 const DOWNLOAD: i32 = 5;
 const COPY_SELECTION: i32 = 20;
+const DOWNLOAD_ALBUM: i32 = 21;
 #[cfg(test)]
 #[path = "presentation_viewer_action_tests.rs"]
 pub(crate) mod viewer_tests;
@@ -116,6 +117,13 @@ pub fn bind(ui: &AppWindow, submit: impl Fn(Command) -> bool + 'static) {
                         ui.set_action_error("Wait for the current download or cancel it.".into());
                     } else {
                         ui.invoke_download_message(ui.get_selected_id(), id);
+                    }
+                }
+                DOWNLOAD_ALBUM => {
+                    if (1..=3).contains(&ui.get_download_phase()) {
+                        ui.set_action_error("Wait for the current download or cancel it.".into());
+                    } else {
+                        ui.invoke_download_album(ui.get_selected_id(), id);
                     }
                 }
                 18 => ui.invoke_copy_photo(id),
@@ -528,6 +536,15 @@ fn menu_entries(ui: &AppWindow, row: &crate::MessageRow) -> Vec<crate::ui::Messa
                 false,
             );
         }
+        if row.has_photo && crate::presentation::timeline::in_album_card(ui, row.id) {
+            add(
+                DOWNLOAD_ALBUM,
+                "Download all photos",
+                !(1..=3).contains(&ui.get_download_phase()),
+                "Wait for the current download or cancel it",
+                false,
+            );
+        }
         if row.outgoing {
             add(
                 15,
@@ -565,6 +582,15 @@ fn menu_entries(ui: &AppWindow, row: &crate::MessageRow) -> Vec<crate::ui::Messa
         add(
             5,
             "Download",
+            !(1..=3).contains(&ui.get_download_phase()),
+            "Wait for the current download or cancel it",
+            false,
+        );
+    }
+    if row.has_photo && crate::presentation::timeline::in_album_card(ui, row.id) {
+        add(
+            DOWNLOAD_ALBUM,
+            "Download all photos",
             !(1..=3).contains(&ui.get_download_phase()),
             "Wait for the current download or cancel it",
             false,

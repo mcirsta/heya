@@ -76,6 +76,7 @@ pub(crate) fn bind(ui: &AppWindow, commands: mpsc::Sender<Command>) {
                 message,
                 parent: parent(&ui),
                 demo,
+                album: false,
             }))
             .is_err()
         {
@@ -83,6 +84,32 @@ pub(crate) fn bind(ui: &AppWindow, commands: mpsc::Sender<Command>) {
             if viewing {
                 ui.set_action_error("Downloads are busy. Please try again.".into());
             }
+        }
+    });
+    let weak = ui.as_weak();
+    let tx = commands.clone();
+    ui.on_download_album(move |chat, message| {
+        let Some(ui) = weak.upgrade() else { return };
+        if chat != ui.get_selected_id()
+            || (!ui.get_demo_mode() && ui.get_live_revision() != ui.get_live_shown_revision())
+        {
+            return;
+        }
+        if !crate::presentation::timeline::in_album_card(&ui, message) {
+            ui.invoke_show_error("These photos are no longer available to download.".into());
+            return;
+        }
+        if tx
+            .try_send(Command::Start(Target {
+                chat,
+                message,
+                parent: parent(&ui),
+                demo: ui.get_demo_mode().then_some(Kind::Photo),
+                album: true,
+            }))
+            .is_err()
+        {
+            ui.invoke_show_error("Downloads are busy. Please try again.".into());
         }
     });
     let weak = ui.as_weak();
@@ -117,17 +144,28 @@ pub fn publish(ui: &AppWindow, status: &Status) {
     ui.set_download_fraction(status.total.filter(|n| *n > 0).map_or(-1., |n| {
         (status.bytes as f64 / n as f64).clamp(0., 1.) as f32
     }));
-    ui.set_download_status(match status.phase {
-        Phase::Choosing => "Choose where to save the attachment…".into(),
-        Phase::Downloading => status
+    ui.set_download_status(match (status.phase, status.files) {
+        (Phase::Choosing, Some(_)) => "Choose where to save the photos…".into(),
+        (Phase::Downloading, Some((n, count))) => {
+            let mut text = format!("Photo {n} of {count}");
+            text += &status.total.map_or_else(
+                || format!(" · {}", bytes(status.bytes)),
+                |total| format!(" · {} of {}", bytes(status.bytes), bytes(total)),
+            );
+            text.into()
+        }
+        (Phase::Committing, Some(_)) => "Saving verified photos…".into(),
+        (Phase::Saved, Some((_, count))) => format!("Saved {count} photos").into(),
+        (Phase::Choosing, None) => "Choose where to save the attachment…".into(),
+        (Phase::Downloading, None) => status
             .total
             .map_or_else(
                 || format!("Downloading · {}", bytes(status.bytes)),
                 |total| format!("Downloading · {} of {}", bytes(status.bytes), bytes(total)),
             )
             .into(),
-        Phase::Committing => "Saving verified attachment…".into(),
-        Phase::Saved => "Saved".into(),
+        (Phase::Committing, None) => "Saving verified attachment…".into(),
+        (Phase::Saved, None) => "Saved".into(),
         _ => status.error.map_or("", |e| e.label()).into(),
     });
 }
@@ -206,6 +244,31 @@ pub(crate) fn check_ui() {
     publish(&ui, &status);
     assert_eq!(fill.absolute_position(), track.absolute_position());
     assert!((fill.size().width - track.size().width / 2.).abs() < 0.1);
+    // Group saves count photos; the bar still follows the total bytes.
+    let group = Status {
+        phase: Phase::Downloading,
+        name: "Photos 2026-11-30 at 17.13.41.zip".into(),
+        bytes: 3 * 1024 * 1024,
+        total: Some(12 * 1024 * 1024),
+        files: Some((3, 14)),
+        ..Default::default()
+    };
+    publish(&ui, &group);
+    assert_eq!(
+        ui.get_download_status(),
+        "Photo 3 of 14 · 3.0 MiB of 12.0 MiB"
+    );
+    assert!((fill.size().width - track.size().width / 4.).abs() < 0.1);
+    publish(
+        &ui,
+        &Status {
+            phase: Phase::Saved,
+            files: Some((14, 14)),
+            ..group.clone()
+        },
+    );
+    assert_eq!(ui.get_download_status(), "Saved 14 photos");
+    publish(&ui, &status);
     crate::presentation::timeline::take_samples();
     for bytes in 0..1000 {
         status.bytes = bytes * 1024;
