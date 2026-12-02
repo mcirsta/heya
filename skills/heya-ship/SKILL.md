@@ -52,8 +52,9 @@ cargo test --locked --no-default-features
 
 ## 3. Push and run CI
 
-- Pushing runs the Linux workflow. The macOS workflow runs on pull requests;
-  without a PR for the branch, start it with
+- Pushing runs the Linux workflow. On `main`, the macOS workflow starts by
+  itself when Linux completes (`workflow_run`); do not also dispatch it. On
+  other branches it runs on pull requests; without one, start it with
   `gh workflow run macos.yml --ref BRANCH` (check `gh pr list --head BRANCH`).
 - `gh run list --branch BRANCH` shows both runs and their commit. Report the
   run links. Watch only if the owner asks.
