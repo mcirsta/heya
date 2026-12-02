@@ -37,10 +37,14 @@ pub(crate) fn bind(ui: &AppWindow, commands: mpsc::Sender<Command>) {
         {
             return;
         }
+        // Photos collapsed into an album card have no timeline row of their own.
         let row = ui
             .get_timeline_rows()
             .iter()
-            .find(|r| r.message.id == message && r.message.has_attachment && r.message.actionable);
+            .map(|r| r.message)
+            .find(|m| m.id == message)
+            .or_else(|| crate::presentation::timeline::album_member(&ui, message))
+            .filter(|m| m.has_attachment && m.actionable);
         let panel = crate::presentation_contact_info::item(&ui, message)
             .filter(|row| matches!(row.kind, 0..=2));
         let viewing = ui.get_photo_viewer_id() == message
@@ -48,23 +52,24 @@ pub(crate) fn bind(ui: &AppWindow, commands: mpsc::Sender<Command>) {
             && ui.get_photo_viewer_message().id == message
             && ui.get_photo_viewer_message().actionable;
         if row.is_none() && panel.is_none() && !viewing {
+            ui.invoke_show_error("This attachment is no longer available to download.".into());
             return;
         }
-        let photo = row.as_ref().is_some_and(|row| row.message.has_photo)
+        let photo = row.as_ref().is_some_and(|row| row.has_photo)
             || panel.as_ref().is_some_and(|row| row.kind == 0)
             || viewing;
-        let audio = row.as_ref().is_some_and(|row| row.message.has_audio);
-        let demo = ui.get_demo_mode().then_some(
-            if row.as_ref().is_some_and(|r| r.message.contact_count > 0) {
-                Kind::Contact
-            } else if photo {
-                Kind::Photo
-            } else if audio {
-                Kind::Audio
-            } else {
-                Kind::Document
-            },
-        );
+        let audio = row.as_ref().is_some_and(|row| row.has_audio);
+        let demo =
+            ui.get_demo_mode()
+                .then_some(if row.as_ref().is_some_and(|r| r.contact_count > 0) {
+                    Kind::Contact
+                } else if photo {
+                    Kind::Photo
+                } else if audio {
+                    Kind::Audio
+                } else {
+                    Kind::Document
+                });
         if tx
             .try_send(Command::Start(Target {
                 chat,

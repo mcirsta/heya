@@ -1,5 +1,6 @@
 //! Album card actions through the real handlers: explicit albums react once to
-//! the album message, inferred albums react to the hovered photo.
+//! the album message, inferred albums react to the hovered photo, and Download
+//! saves the hovered photo even though it has no timeline row of its own.
 use crate::{AppWindow, fixtures, message_actions::Command, presentation};
 use i_slint_backend_testing::ElementHandle;
 use slint::{ComponentHandle, Model};
@@ -65,6 +66,8 @@ pub(crate) fn check_ui() {
             true
         }
     });
+    let (downloads, mut started) = tokio::sync::mpsc::channel(8);
+    crate::presentation_downloads::bind(&ui, downloads);
     let mut demo = fixtures::demo();
     demo.select(9);
     let seed = demo.conversation().messages[0].clone();
@@ -79,6 +82,28 @@ pub(crate) fn check_ui() {
         ui.show().unwrap();
         ui.invoke_layout_timeline();
         let hovered = 44003;
+
+        // Download from a collapsed tile reaches the transfer service for that photo.
+        assert!(
+            !ui.get_timeline_rows()
+                .iter()
+                .any(|r| r.message.id == hovered),
+            "the hovered photo is hidden inside the card"
+        );
+        ui.invoke_close_error();
+        ui.invoke_message_action(hovered, 5, 600., 400.);
+        assert!(
+            matches!(started.try_recv(), Ok(crate::downloads::Command::Start(t))
+                if t.chat == 9 && t.message == hovered
+                    && t.demo == Some(crate::downloads::Kind::Photo)),
+            "Download on a later album tile starts that photo's transfer"
+        );
+        assert!(ui.get_error_message().is_empty());
+        // A message that is neither shown nor in a card is refused visibly.
+        ui.invoke_download_message(9, 99_999);
+        assert!(started.try_recv().is_err());
+        assert!(!ui.get_error_message().is_empty());
+        ui.invoke_close_error();
 
         // Reply from a later tile quotes that photo in both album kinds.
         let item = hover_last_tile(&ui);
