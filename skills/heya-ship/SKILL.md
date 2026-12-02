@@ -24,6 +24,10 @@ cargo test --locked --no-default-features
 ```
 
 - `cargo test`/`clippy` do not check formatting; always run `cargo fmt`.
+- CI pins Rust 1.99.1 (`RUSTUP_TOOLCHAIN`); the local Arch toolchain may be
+  newer and its Clippy can miss lints CI enforces (for example
+  `clippy::precedence` on `a << n | b`). There is no rustup here; write such
+  expressions conservatively and treat a CI lint failure as a real finding.
 - Run the long steps in the background; the full default suite takes a few
   minutes, the UI suite alone over a minute.
 - macOS-only code (`#[cfg(target_os = "macos")]`, `src/platform/*.m`) is not
