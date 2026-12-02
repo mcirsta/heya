@@ -657,6 +657,8 @@ The default `--screenshot` uses Skia CPU and avoids that capture limitation.
 `--close-check` sends native window-close requests on the private X server and
 checks complete process exit before reopening. It covers the demo and normal
 startup with empty isolated data directories (no account or keyring access).
+It also sends SIGTERM, SIGINT and SIGHUP, including a SIGTERM before the event
+loop starts, and requires the same complete shutdown and a zero exit status.
 SDK tests separately exercise encrypted session release/reopen while an audio
 source is published, and cancellation of an in-flight audio download.
 

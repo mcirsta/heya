@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Real WM_DELETE_WINDOW and process-exit check; run via ui-offscreen.sh only."""
+"""Real WM_DELETE_WINDOW, termination-signal and process-exit check.
+
+Run via ui-offscreen.sh only. SIGTERM, SIGINT and SIGHUP must take the same
+bounded shutdown as closing the window, including before the event loop starts.
+"""
 import os
 import ctypes
 import ctypes.util
 import json
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -53,6 +58,43 @@ def request_close(window):
     finally:
         x11.XCloseDisplay(display)
 
+def check_output(output, how):
+    assert "Heya shutdown: finished" in output, output
+    assert "shutdown was interrupted" not in output, output
+    assert "did not finish" not in output, output
+    assert "could not be saved" not in output, output
+    if how != "close":
+        assert f"received {how}; shutting down" in output, output
+        assert "again; stopping" not in output, output
+
+
+def early_signal(binary, env):
+    """SIGTERM after the handlers exist but before the event loop runs."""
+    with tempfile.TemporaryDirectory(prefix="heya-early-signal-") as directory, \
+            tempfile.TemporaryFile(mode="w+") as log:
+        trace = Path(directory) / "trace.log"
+        args = [binary, "--demo", "--size", "800x600", "--startup-trace", str(trace)]
+        proc = subprocess.Popen(args, stdout=log, stderr=log, env=env)
+        try:
+            deadline = time.monotonic() + 15
+            while "stage=presentation_attach begin" not in (trace.read_text() if trace.exists() else ""):
+                assert proc.poll() is None, "Heya exited before the early signal"
+                assert time.monotonic() < deadline, "startup did not reach presentation_attach"
+                time.sleep(0.005)
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=10)
+            log.seek(0)
+            output = log.read()
+            assert code == 0, f"exit {code}: {output}"
+            check_output(output, "SIGTERM")
+            assert "stage=shutdown_finished " in trace.read_text()
+            print("early SIGTERM: bounded shutdown before the event loop", flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def main():
     # The no-session startup case exercises the real live service wiring, but must
     # never see the owner's account, keyring or desktop. The wrapper isolates all
@@ -66,7 +108,11 @@ def main():
     # Explicitly reject D-Bus autolaunch too, including in a regressed startup.
     child_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={os.environ['XDG_RUNTIME_DIR']}/no-keyring-bus"
 
-    for mode, delay in [("demo", 0), ("startup", 0), ("manual", 0.5), ("demo", 0.5), ("startup", 0.5)]:
+    cases = [("demo", 0, "close"), ("startup", 0, "close"), ("manual", 0.5, "close"),
+             ("demo", 0.5, "close"), ("startup", 0.5, "close"),
+             ("demo", 0.5, "SIGTERM"), ("startup", 0.5, "SIGTERM"),
+             ("demo", 0.5, "SIGINT"), ("demo", 0.5, "SIGHUP")]
+    for mode, delay, how in cases:
         if mode == "manual":
             # A saved-session marker would normally trigger vault access. With
             # automatic connection off, even the session lock stays unopened.
@@ -99,22 +145,23 @@ def main():
                         pass  # Unrelated short-lived worker exited during enumeration.
                 assert not audio_threads, f"idle startup created media threads: {audio_threads}"
                 started = time.monotonic()
-                request_close(window)
+                if how == "close":
+                    request_close(window)
+                else:
+                    proc.send_signal(getattr(signal, how))
                 code = proc.wait(timeout=3)
                 elapsed = (time.monotonic() - started) * 1000
                 log.seek(0)
                 output = log.read()
-                assert code == 0, output
-                assert "Heya shutdown: finished" in output, output
-                assert "shutdown was interrupted" not in output, output
-                assert "did not finish" not in output, output
+                assert code == 0, f"exit {code}: {output}"
+                check_output(output, how)
                 if mode == "manual":
                     assert "Heya connection:" not in output, output
                     assert marker.read_bytes() == b"Synthetic unopened session"
                     assert not (profile / "session.lock").exists(), "manual startup opened storage"
                     marker.unlink()
                     settings.unlink()
-                print(f"{mode}: no idle media thread; close/reopen exited in {elapsed:.0f} ms", flush=True)
+                print(f"{mode}: no idle media thread; {how} exited in {elapsed:.0f} ms", flush=True)
             except Exception:
                 log.seek(0)
                 print(log.read(), file=sys.stderr, flush=True)
@@ -127,6 +174,7 @@ def main():
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+    early_signal(sys.argv[1], child_env)
     assert not list(data.rglob("*.db")), "startup check must not create an account"
 
 

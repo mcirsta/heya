@@ -147,6 +147,8 @@ mod skia_cpu_tests;
 mod startup;
 mod storage;
 mod taskbar_badge;
+#[cfg(unix)]
+mod termination;
 mod video;
 mod video_process;
 mod voice;
@@ -345,6 +347,32 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
         .enable_all()
         .build()?;
     trace.record("runtime_create", "ok");
+    // SIGTERM/SIGINT/SIGHUP close Heya like its window does. The flag covers a
+    // request that arrives before the event loop exists to receive the quit.
+    let termination = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let requested = termination.clone();
+        termination::watch(
+            runtime.handle(),
+            &termination::REQUESTS,
+            move |signal| {
+                eprintln!(
+                    "Heya: received {}; shutting down.",
+                    termination::name(signal)
+                );
+                requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = slint::quit_event_loop();
+            },
+            |signal| {
+                eprintln!(
+                    "Heya: received {} again; stopping without finishing shutdown.",
+                    termination::name(signal)
+                );
+                termination::default_action(signal);
+            },
+        )?;
+    }
     #[cfg(target_os = "linux")]
     let (link_service, link_receiver) = if options.demo {
         (None, None)
@@ -581,7 +609,11 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
 
     let ui_watchdog = runtime.spawn(diagnostics::watch_ui());
     trace.record("event_loop", "enter");
-    let result = slint::run_event_loop();
+    let result = if termination.load(std::sync::atomic::Ordering::SeqCst) {
+        Ok(())
+    } else {
+        slint::run_event_loop()
+    };
     #[cfg(target_os = "linux")]
     if let Some(task) = link_task {
         task.abort();

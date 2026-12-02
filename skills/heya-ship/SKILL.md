@@ -79,8 +79,10 @@ cmp target/release/heya ~/.local/bin/heya
 ## 5. Restart the owner's instance (ask first)
 
 - Ask before closing a running Heya: it may be in a call or recording.
-- Heya has no SIGTERM handler; a signal skips its bounded shutdown. Ask the
-  owner to quit it from the window, and confirm with `pgrep` that it exited.
+- Once the owner agrees, `kill -TERM PID` runs the same bounded shutdown as
+  closing the window (builds from 2 December 2026 on; older ones die at once).
+  Send it once: a second signal ends Heya without finishing shutdown. Confirm
+  with `pgrep` that it exited; allow up to about 40 seconds.
 - Relaunch it the way Plasma launches menu apps, detached from the shell and
   logging to the journal, with the desktop entry's normal command (never
   `--offline`):
