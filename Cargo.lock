@@ -2506,6 +2506,7 @@ dependencies = [
  "keyring",
  "libc",
  "ogg",
+ "opus",
  "png",
  "qrcodegen",
  "rusqlite",

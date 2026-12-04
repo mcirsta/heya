@@ -245,15 +245,16 @@ Store codec is needed (LTSC has none).
 | Slice | Work | State |
 | --- | --- | --- |
 | 1 | WASAPI core: COM, endpoint list, hashed IDs, error mapping, streams with Windows or Heya format conversion; owner probes | Done, probes pending |
-| 2 | Shared Ogg writer, libopus encoder and streaming decoder, WAV reader | |
-| 3 | Split `audio::SUPPORTED` into playback, recording and call flags, unchanged on Linux and macOS | |
-| 4 | Pitch-preserving speed (WSOLA) for 0.5 to 2 times | |
-| 5 | Received voice-note playback and the output device setting | |
-| 6 | Recording, review and sending voice messages | |
-| 7 | MP3 and AAC/M4A through Media Foundation | |
-| 8 | Call audio: duplex WASAPI, communications category, echo measurement | |
-| 9 | Voice Capture DSP echo cancellation, only if slice 8 measures echo | |
-| 10 | Owner checklists from voice-messages.md and audio-calling.md | |
+| 2 | Codecs: libopus encoder writing Ogg, Ogg Opus decoder, WAV reader; macOS untouched | Done |
+| 3 | Received voice-note playback with pitch-preserving speed (0.5 to 2 times), the output device setting and a playback flag | |
+| 4 | Recording, review and sending voice messages, with a recording flag | |
+| 5 | Call audio: duplex WASAPI and the communications category; echo cancellation only if the owner hears echo | |
+
+The plan was trimmed on 5 December 2026 from ten slices to five: the flag
+split and speed control are part of playback, owner checklists are part of
+each slice, and macOS keeps its own Ogg writer rather than sharing one that
+cannot be built here. MP3 and AAC/M4A through Media Foundation are a later
+decision; voice notes are Opus.
 
 Defaults chosen with the plan: separate flags per feature; "System default"
 means the console device for playback and recording and the communications
@@ -298,6 +299,32 @@ two endpoints in 8 ms. Still to run, by the owner:
 The results decide whether later slices rely on Windows' conversion, how
 quickly a lost device is reported, and whether a denied microphone needs a
 silent-input detector.
+
+**Slice 2** (5 December 2026, `src/windows_opus.rs`). Safe Rust over the
+libopus the SDK already builds (`opus` 0.4) and `ogg` 0.9.
+- The encoder takes 48 kHz mono and writes Ogg Opus as macOS does: VoIP,
+  32 kbit/s VBR, 20 ms packets, pre-skip equal to the encoder's lookahead, a
+  page every 50 packets and an end granule that trims the padding. It refuses
+  samples past 30 minutes or 20 MiB with Limit, and an empty recording with
+  Empty.
+- The decoder accepts one logical Ogg Opus stream, mono or stereo (mapping
+  family 0). It applies the pre-skip, output gain and end trim, including
+  for streams cut from longer ones. It keeps packets compressed and seeks by
+  restarting the decoder 80 ms before the target. Pages are checked to
+  belong to one stream before parsing, so a file cannot make the Ogg reader
+  hold state for many empty streams. Audio over 6 hours is TooLong.
+- The WAV reader takes 8, 16, 24 and 32-bit PCM and 32-bit float, including
+  WAVE_FORMAT_EXTENSIBLE, in place. A data size past the end of the file, as
+  writers that stop early leave it, plays the samples present.
+- Anything that is neither Ogg nor RIFF is Codec. macOS keeps its own Ogg
+  writer.
+
+Tests cover framing, exact lengths, level and timing, gain, stereo, seeking
+against a fresh decoder, cut streams, and refusal of damaged headers,
+checksums, truncation, foreign streams and malformed WAV. How fast libopus
+settles after a seek is its own behaviour: after 80 ms of pre-roll a
+synthetic sweep still differs early in a stream, where the codec starts in
+its speech mode, and matches exactly later.
 
 ## Changes made in this preparation
 

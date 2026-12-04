@@ -170,6 +170,8 @@ mod windows_files;
 #[cfg(windows)]
 mod windows_native;
 #[cfg(windows)]
+mod windows_opus;
+#[cfg(windows)]
 mod windows_wasapi;
 mod zip_store;
 
