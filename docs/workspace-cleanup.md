@@ -34,11 +34,14 @@ Git history, `vendor/`, installed applications, global Cargo caches, account dat
 Keychain/keyring entries, settings or personal downloads. Unknown files in
 `.references/` are preserved. This is deliberately narrower than `git clean -xfd`.
 
-Dev/test incremental compilation is disabled: repeated builds of the generated
-Slint bindings had accumulated a 46 GiB incremental cache. This trades some rebuild
-speed for disk space; debug information and release optimization are unchanged.
-If needed for a short development session, `CARGO_INCREMENTAL=1 cargo build
---locked` opts back in. Clean those outputs afterwards.
+Dev/test incremental compilation is disabled for dependencies and for `heya-ui`:
+repeated builds of the generated Slint bindings had accumulated a 46 GiB
+incremental cache. Heya's own crate no longer contains the bindings and is
+incremental in the dev and test profiles. Each build configuration (dev, test,
+Clippy, with or without default features) keeps its own cache under
+`target/debug/incremental`; the test build's was about 1.8 GB. Debug
+information and release optimization are unchanged. Cleaning `target/` removes
+the caches.
 
 Release builds keep speed-oriented optimization (`opt-level = 3` and thin LTO)
 and strip symbols from the executable. Symbol stripping does not change the

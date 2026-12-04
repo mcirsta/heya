@@ -146,11 +146,22 @@ the protocol crates and Heya once more. The script writes
 it, so on its first run the file is newer than the run. This is an upstream
 behavior, unchanged by the split.
 
-Not adopted yet: enabling incremental compilation for Heya's crate while
-keeping it off for `heya-ui`. With `--config profile.dev.incremental=true
---config profile.dev.package.heya-ui.incremental=false`, a dev rebuild after
-a real edit to `src/message_time.rs` took 14 s (twice), and after a `.slint`
-change 92 s. Heya's incremental cache was 1.75 GB.
+Adopted on 4 December 2026: Heya's own crate compiles incrementally in the dev
+and test profiles (`[profile.dev.package.heya]` and `[profile.test.package.heya]`
+in `Cargo.toml`); `heya-ui` and every dependency stay non-incremental. A dev
+rebuild after a real edit to `src/message_time.rs` took 14 s (twice), and after
+a `.slint` change 92 s, with a 1.75 GB cache. After an edit to
+`src/pdf_preview.rs`, the test binary rebuilt in 18 s instead of about 116 s.
+These figures come from `--config` overrides before the change.
+
+Cargo already runs one job per logical CPU (`jobs=32 ncpu=32` in
+`cargo build --timings`). Low CPU use during a rebuild comes from single
+crates on the critical path: `heya-ui` (about 111 s for the test build, 71 s
+of it in the single-threaded front end) before Heya, and `wacore` and
+`whatsapp-rust` (about 50 s each) when the protocol crates rebuild. The
+parallel front end (`-Z threads`) needs a nightly compiler. Linking the test
+binary with `rust-lld` instead of `link.exe` saved about 3 s of a 20 s
+rebuild, so the default linker stays.
 
 ## Phase 1 progress
 

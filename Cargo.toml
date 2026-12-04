@@ -110,6 +110,15 @@ incremental = false
 [profile.test]
 incremental = false
 
+# The bindings now compile in heya-ui, so the application crate itself can be
+# incremental: an edit rebuilds the Windows test binary in about 18 s instead
+# of about 116 s, for about 1.8 GB of cache per profile.
+[profile.dev.package.heya]
+incremental = true
+
+[profile.test.package.heya]
+incremental = true
+
 [profile.release]
 opt-level = 3
 lto = "thin"
