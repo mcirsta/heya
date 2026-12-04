@@ -1,4 +1,4 @@
-//! Narrow boundary to Windows platform services. PDF strips are rendered by the
+//! Narrow boundary to Windows platform services. PDF pages are rendered by the
 //! built-in Windows PDF engine in a disposable, confined helper process.
 // SAFETY: every handle below is created, checked and closed by this module;
 // structures passed by pointer outlive the calls that read them, and mapped
@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use crate::document_previews::{HEIGHT, MAX_BYTES, WIDTH};
-use image::{ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbImage};
 use windows::{
     Data::Pdf::{PdfDocument, PdfPage},
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
@@ -149,81 +149,148 @@ pub(crate) fn lower_integrity() -> windows::core::Result<()> {
 }
 
 /// Called before UI/account initialization, in a bounded, kill-on-drop child.
-/// `args` follow `--heya-pdf-worker`; only the received-card strip (no
-/// arguments) is rendered so far.
+/// `args` follow `--heya-pdf-worker`, with the macOS worker's modes and output:
+/// none for the received-card strip; `page` for an outgoing thumbnail (the
+/// big-endian page count, then the PNG); `count` (the count alone); and
+/// `view PAGE EDGE` for one viewer page.
 pub fn pdf_worker(args: &[&str]) -> ! {
+    use crate::pdf_preview::{
+        MAX_PDF_BYTES, MAX_VIEW_BYTES, MAX_VIEW_EDGE, MAX_VIEW_PNG, PAGE_EDGE,
+    };
     use std::io::{Read, Write};
-    if !args.is_empty() || lower_integrity().is_err() {
+    enum Mode {
+        Strip,
+        Page,
+        Count,
+        View(u32, u32),
+    }
+    let mode = match args {
+        [] => Mode::Strip,
+        ["page"] => Mode::Page,
+        ["count"] => Mode::Count,
+        ["view", page, edge] => match (page.parse(), edge.parse()) {
+            (Ok(page), Ok(edge)) if page > 0 && (1..=MAX_VIEW_EDGE).contains(&edge) => {
+                Mode::View(page, edge)
+            }
+            _ => std::process::exit(1),
+        },
+        _ => std::process::exit(1),
+    };
+    if lower_integrity().is_err() {
         std::process::exit(1);
     }
+    let input_limit = match mode {
+        Mode::Strip | Mode::Page => MAX_PDF_BYTES,
+        Mode::Count | Mode::View(..) => MAX_VIEW_BYTES,
+    };
     let mut bytes = Vec::new();
     let read = std::io::stdin()
-        .take((crate::pdf_preview::MAX_PDF_BYTES + 1) as u64)
+        .take((input_limit + 1) as u64)
         .read_to_end(&mut bytes);
-    if read.is_err()
-        || bytes.len() > crate::pdf_preview::MAX_PDF_BYTES
-        || !bytes.starts_with(b"%PDF-")
-    {
+    if read.is_err() || bytes.len() > input_limit || !bytes.starts_with(b"%PDF-") {
         std::process::exit(1);
     }
-    let Some(png) = render_strip(&bytes) else {
+    let Ok(document) = load(&bytes) else {
+        std::process::exit(1);
+    };
+    // The engine's stream holds its own copy; a viewer PDF need not stay twice.
+    drop(bytes);
+    let output = match mode {
+        Mode::Strip => render_strip(&document),
+        Mode::Page => render_page(&document, 0, PAGE_EDGE, MAX_BYTES).map(|png| {
+            let pages = document.PageCount().unwrap_or(0);
+            [&pages.to_be_bytes()[..], &png[..]].concat()
+        }),
+        Mode::Count => document
+            .PageCount()
+            .ok()
+            .filter(|pages| *pages > 0)
+            .map(|pages| pages.to_be_bytes().to_vec()),
+        Mode::View(page, edge) => render_page(&document, page - 1, edge, MAX_VIEW_PNG),
+    };
+    let Some(output) = output else {
         std::process::exit(1);
     };
     // The libtest child writes to stderr so its stdout banners stay out of the image.
     let written = if cfg!(test) {
-        std::io::stderr().write_all(&png)
+        std::io::stderr().write_all(&output)
     } else {
         let mut stdout = std::io::stdout();
-        stdout.write_all(&png).and_then(|()| stdout.flush())
+        stdout.write_all(&output).and_then(|()| stdout.flush())
     };
     std::process::exit(if written.is_ok() { 0 } else { 1 });
 }
 
-/// The top of page one at full strip width on white, as on Linux and macOS.
-fn render_strip(bytes: &[u8]) -> Option<Vec<u8>> {
-    let page = first_page(bytes).ok()?;
-    let size = page.Size().ok()?;
-    let (page_width, page_height) = (f64::from(size.Width), f64::from(size.Height));
-    if !(page_width.is_finite() && page_height.is_finite() && page_width > 0. && page_height > 0.) {
-        return None;
-    }
-    let (width, height) = (f64::from(WIDTH), f64::from(HEIGHT));
-    let source_height = (page_width * height / width).min(page_height);
-    let rows = (width * source_height / page_width)
-        .round()
-        .clamp(1., height) as u32;
-    let rgba = unsafe { render_on_warp(&page, size.Width, source_height as f32, rows) }.ok()?;
-    let strip = RgbaImage::from_raw(WIDTH, HEIGHT, rgba)?;
-    let mut png = Vec::new();
-    image::DynamicImage::ImageRgba8(strip)
-        .to_rgb8()
-        .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
-        .ok()?;
-    (png.len() <= MAX_BYTES).then_some(png)
-}
-
 /// The PDF stays in memory: no plaintext file ever reaches the PDF engine.
-fn first_page(bytes: &[u8]) -> windows::core::Result<PdfPage> {
+fn load(bytes: &[u8]) -> windows::core::Result<PdfDocument> {
     let stream = InMemoryRandomAccessStream::new()?;
     let writer = DataWriter::CreateDataWriter(&stream)?;
     writer.WriteBytes(bytes)?;
     writer.StoreAsync()?.join()?;
     writer.DetachStream()?;
     stream.Seek(0)?;
-    PdfDocument::LoadFromStreamAsync(&stream)?
-        .join()?
-        .GetPage(0)
+    PdfDocument::LoadFromStreamAsync(&stream)?.join()
 }
 
-/// Renders through IPdfRendererNative onto WARP, Windows' software rasterizer.
+/// The page as displayed, after its crop box and rotation, in 96 DPI pixels.
+fn page_size(page: &PdfPage) -> Option<(f64, f64)> {
+    let size = page.Size().ok()?;
+    let (width, height) = (f64::from(size.Width), f64::from(size.Height));
+    (width.is_finite() && height.is_finite() && width > 0. && height > 0.)
+        .then_some((width, height))
+}
+
+/// The top of page one at full strip width on white, as on Linux and macOS.
+fn render_strip(document: &PdfDocument) -> Option<Vec<u8>> {
+    let page = document.GetPage(0).ok()?;
+    let (page_width, page_height) = page_size(&page)?;
+    let (width, height) = (f64::from(WIDTH), f64::from(HEIGHT));
+    let source_height = (page_width * height / width).min(page_height);
+    let rows = (width * source_height / page_width)
+        .round()
+        .clamp(1., height) as u32;
+    let source = (page_width as f32, source_height as f32);
+    let rgb = unsafe { render_on_warp(&page, source, (WIDTH, HEIGHT), rows) }.ok()?;
+    png(WIDTH, HEIGHT, rgb, MAX_BYTES)
+}
+
+/// Page `index` (from 0) whole, its longest edge `edge` pixels. Like Poppler's
+/// `-scale-to`, small pages are scaled up, which keeps the viewer sharp.
+fn render_page(document: &PdfDocument, index: u32, edge: u32, limit: usize) -> Option<Vec<u8>> {
+    if index >= document.PageCount().ok()? {
+        return None;
+    }
+    let page = document.GetPage(index).ok()?;
+    let (page_width, page_height) = page_size(&page)?;
+    let scale = f64::from(edge) / page_width.max(page_height);
+    let pixels = |length: f64| (length * scale).round().clamp(1., f64::from(edge)) as u32;
+    let (width, height) = (pixels(page_width), pixels(page_height));
+    let source = (page_width as f32, page_height as f32);
+    let rgb = unsafe { render_on_warp(&page, source, (width, height), height) }.ok()?;
+    png(width, height, rgb, limit)
+}
+
+/// Opaque RGB PNG, as Poppler and Quartz produce, of at most `limit` bytes.
+fn png(width: u32, height: u32, rgb: Vec<u8>, limit: usize) -> Option<Vec<u8>> {
+    let image = RgbImage::from_raw(width, height, rgb)?;
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+        .ok()?;
+    (png.len() <= limit).then_some(png)
+}
+
+/// Renders the page's `source` rectangle (from its top left, in page pixels)
+/// into the top `rows` of a white `size` bitmap and returns it as RGB. Drawing
+/// goes through IPdfRendererNative onto WARP, Windows' software rasterizer.
 /// No GPU driver is loaded into the process that parses untrusted PDFs, the
 /// context is 96 DPI so sizes are exact pixels, and every object is released
 /// before exit. (PdfPage::RenderToStreamAsync creates its own hardware device:
 /// on this development machine the AMD D3D11 driver then faults at process exit.)
 unsafe fn render_on_warp(
     page: &PdfPage,
-    source_width: f32,
-    source_height: f32,
+    source: (f32, f32),
+    size: (u32, u32),
     rows: u32,
 ) -> windows::core::Result<Vec<u8>> {
     unsafe {
@@ -256,14 +323,12 @@ unsafe fn render_on_warp(
             bitmapOptions: options,
             ..Default::default()
         };
-        let size = D2D_SIZE_U {
-            width: WIDTH,
-            height: HEIGHT,
-        };
+        let (width, height) = size;
+        let bitmap = D2D_SIZE_U { width, height };
         let target =
-            context.CreateBitmap(size, None, 0, &properties(D2D1_BITMAP_OPTIONS_TARGET))?;
+            context.CreateBitmap(bitmap, None, 0, &properties(D2D1_BITMAP_OPTIONS_TARGET))?;
         let readback = context.CreateBitmap(
-            size,
+            bitmap,
             None,
             0,
             &properties(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
@@ -278,10 +343,10 @@ unsafe fn render_on_warp(
             SourceRect: D2D_RECT_F {
                 left: 0.,
                 top: 0.,
-                right: source_width,
-                bottom: source_height,
+                right: source.0,
+                bottom: source.1,
             },
-            DestinationWidth: WIDTH,
+            DestinationWidth: width,
             DestinationHeight: rows,
             BackgroundColor: D2D_COLOR_F {
                 r: 1.,
@@ -301,17 +366,18 @@ unsafe fn render_on_warp(
         rendered?;
         readback.CopyFromBitmap(None, &target, None)?;
         let mapped = readback.Map(D2D1_MAP_OPTIONS_READ)?;
-        let mut rgba = Vec::with_capacity(WIDTH as usize * HEIGHT as usize * 4);
-        for row in 0..HEIGHT as usize {
+        // Drawn over opaque white, so every pixel's alpha is 1.
+        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+        for row in 0..height as usize {
             let line = std::slice::from_raw_parts(
                 mapped.bits.add(row * mapped.pitch as usize),
-                WIDTH as usize * 4,
+                width as usize * 4,
             );
             for bgra in line.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[bgra[2], bgra[1], bgra[0], 255]);
+                rgb.extend_from_slice(&[bgra[2], bgra[1], bgra[0]]);
             }
         }
         readback.Unmap()?;
-        Ok(rgba)
+        Ok(rgb)
     }
 }

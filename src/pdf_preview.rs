@@ -12,8 +12,6 @@ use tokio::{
 
 pub const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 /// Longest edge of an outgoing document's thumbnail, as WhatsApp Web sends it.
-// The Windows worker does not render whole pages yet.
-#[cfg_attr(windows, allow(dead_code))]
 pub const PAGE_EDGE: u32 = 480;
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// Sending waits for this render, so it gets WhatsApp Web's shorter budget.
@@ -133,11 +131,6 @@ fn command(job: Job) -> Result<Command, Error> {
     }
     #[cfg(any(target_os = "macos", windows))]
     {
-        // The Windows worker renders only the received-card strip so far.
-        #[cfg(windows)]
-        if job != Job::Strip {
-            return Err(Error::Unavailable);
-        }
         // The helper exits before creating UI, preferences or account services.
         let mut command = Command::new(std::env::current_exe().unwrap_or_default());
         #[cfg(not(test))]

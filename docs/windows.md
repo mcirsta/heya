@@ -38,7 +38,7 @@ unverified.
 | Data paths | `%LOCALAPPDATA%\heya\Heya\data\default-v2`; settings in `%APPDATA%\heya\Heya\config` | None known |
 | File permissions | Unix `0600`/`0700` steps skipped; files inherit the profile ACL | Consider an explicit owner-only DACL, mainly for unencrypted storage |
 | Open/save/folder dialogs | `Error::Picker` | Native adapter required for attachments and downloads |
-| PDF first-page previews | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
+| PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, video, calls | `Disabled` / `NotBuilt` | Native media adapters |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | No-op | `ITaskbarList3` overlay icon |
@@ -228,7 +228,7 @@ Proposed Windows implementations, following the macOS table:
 | Archive key | Credential Manager generic credential through keyring `windows-native`; the existing byte API avoids its UTF-16 password transcoding. Any process of the same user can read it, and there is no unlock prompt |
 | Dialogs | `IFileOpenDialog`/`IFileSaveDialog` through the `windows` crate (0.62 is already in `Cargo.lock` through Slint), on a dedicated STA thread, parented to the Slint HWND, with `IFileDialog::Close` for cancellation. This matches the macOS adapter's asynchronous, cancellable contract. `rfd` is an alternative but lacks cancellation |
 | Downloads | Add Mark of the Web (a `Zone.Identifier` stream with `ZoneId=3`, or `IAttachmentExecute`) after publication. The audited Windows reference applies it ([media audit](desktop-media-audit.md)) |
-| PDF previews | `Windows.Data.Pdf` in an isolated helper process; see [PDF previews](#pdf-previews) |
+| PDF previews and viewer | `Windows.Data.Pdf` in an isolated helper process; see [PDF previews](#pdf-previews) |
 | Audio I/O | WASAPI shared mode for playback, recording and device selection |
 | Opus/Ogg | In-process libopus (`opusic-sys`, already built for the SDK) plus the `ogg` crate already used on macOS. This avoids optional Store codec packages, which LTSC editions lack |
 | Video playback | Media Foundation `IMFSourceReader` (MP4/H.264/AAC) behind the existing `--heya-video-worker` protocol |
@@ -265,10 +265,20 @@ checks the SQLite header and a row marker.
 
 ## PDF previews
 
-Implemented on 2 November 2026 (phase 1). Windows renders the same first-page
-strip as Linux and macOS: page one at the strip's full width, top-aligned on
-white, 768×320 px, as PNG of at most 1 MiB. Only PDFs without a usable
-supplied preview image are rendered.
+Implemented on 2 November 2026 (phase 1) for received-card strips; whole pages
+for outgoing thumbnails and the in-app viewer followed on 4 December 2026. The
+helper takes the macOS worker's arguments (`--heya-pdf-worker` and a mode) and
+returns the same output as Linux and macOS:
+
+- **Strip:** page one at the strip's full width, top-aligned on white,
+  768×320 px, as PNG of at most 1 MiB. Only received PDFs without a usable
+  supplied preview image are rendered.
+- **Page:** an outgoing PDF's whole first page, longest edge 480 px, preceded
+  by its page count, for the two thumbnails WhatsApp Web sends.
+- **Count** and **view:** the page count, and one whole page for the
+  [viewer](pdf-viewer.md), longest edge up to 3,200 px, for documents of up to
+  64 MiB. Like Poppler's `-scale-to`, small pages are scaled up as well as
+  down, so the viewer stays sharp on HiDPI displays.
 
 **Engine.** The PDF engine built into Windows 10 and 11 (`Windows.Data.Pdf`),
 with no Store package or bundled PDF library. The helper loads the document
@@ -296,18 +306,27 @@ run exits normally and no faults are recorded.
   values) and one active process, and blocks the desktop, clipboard and
   other windows.
 - The helper drops itself to Low integrity before reading input.
-- `pdf_preview::run`'s 8 s timeout, kill-on-drop and output bounds apply as
-  on the other platforms.
+- `pdf_preview::run`'s timeouts (8 s for strips, 3 s for outgoing thumbnails,
+  10 s for viewer pages), kill-on-drop and output bounds apply as on the other
+  platforms.
+- The helper drops its copy of the PDF once the engine has loaded it, so a
+  64 MiB viewer document is not held twice for the render.
 
 | Test (Windows) | Establishes |
 | --- | --- |
 | `actual_pdf_renders_first_page_at_card_resolution_without_plaintext_files` | Portrait, landscape and rotated fixtures produce 768×320 strips with text, one-pixel rules and no lower-page content; the archive and presenter retain them; non-PDF, oversized and corrupt input fail |
 | `windows_helper_jobs_block_child_processes_and_runaway_cpu` | A confined helper cannot start another process; a busy loop stops at the CPU limit |
 | `the_windows_pdf_helper_cannot_write_user_files_after_dropping_integrity` | After lowering itself, the helper cannot write in the user's temp directory |
+| `actual_pdfs_yield_both_thumbnails_at_whatsapp_web_sizes` | An outgoing portrait, landscape or rotated PDF yields a 360×480 or 480×360 page with ink, its page count, and an embedded JPEG under 1,300 bytes |
+| `invalid_and_cancelled_pdfs_yield_no_thumbnails` | Non-PDF and corrupt input give no thumbnail; cancellation stops the helper |
+| `the_real_helper_renders_any_page_sharply_and_counts_pages` | The viewer gets the page count, page one scaled up to 1200×1600, page two (the red page) at 600×800, and failures for a missing page and an oversized edge |
 
 Debug-build render time on this machine is about 350 ms per strip, including
-process start. Real-world PDFs, password-protected files and Windows 11 have
-not been checked.
+process start, when one test runs alone. With the three fixture tests running at
+once, each helper run took 0.5–0.9 s, and the viewer's count plus two pages
+took 1.4 s, inside the 3 s thumbnail and 10 s page budgets. Real-world PDFs,
+large documents near the 64 MiB and 3,200 px limits, password-protected files
+and Windows 11 have not been checked.
 
 ### Isolation on each platform
 

@@ -20,7 +20,9 @@ Other document types keep their card without opening.
   is not cached: closing releases it, and reopening downloads it again.
 - Pages are rendered by the existing isolated helper (`pdf_preview`): sandboxed
   Poppler (`pdftoppm`/`pdfinfo` in Bubblewrap with resource limits) on Linux,
-  Quartz in a separate Heya worker process on macOS. The PDF goes in over a pipe,
+  Quartz in a separate Heya worker process on macOS, and the built-in Windows
+  PDF engine in a confined, Low-integrity worker process on Windows
+  ([details](windows.md#pdf-previews)). The PDF goes in over a pipe,
   a PNG of one page comes back, with a ten-second limit. PNG decoding runs on the
   bounded decode pool. Only the current page's pixels are retained.
 - The render size follows the fitted page size × zoom × the display scale,
@@ -48,7 +50,8 @@ page clamping, resize settling into one render, reuse for smaller views, size
 bounds, failed pages awaiting an explicit retry, close releasing the document,
 offline/retry, disconnect during download, non-PDF rejection, one download per
 open, and the real sandboxed Poppler helper rendering both pages of the synthetic
-fixture at upscaled HiDPI sizes. The Slint check opens the viewer through the
+fixture at upscaled HiDPI sizes. The same real-helper test passes with the
+confined Windows worker on Windows 10. The Slint check opens the viewer through the
 card's own target and checks containment and aspect at five window sizes,
 navigation, zoom, stale results, retry, Download, Close and chat changes.
 
