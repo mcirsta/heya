@@ -222,10 +222,11 @@ All of these leave Linux and macOS builds unchanged.
 5. **Environment check** (`scripts/check_environment.py`). Adds Windows checks
    for the MSVC host, Build Tools, Windows SDK and CMake. This machine has no
    Python yet, so the script itself has not been run on Windows.
-6. **CI** (`.github/workflows/windows.yml`). A manual (`workflow_dispatch`)
-   job on `windows-2025` that builds, lints and tests, then starts the
-   synthetic demo with `--startup-check` on both the default and the CPU
-   renderer. Add push/pull-request triggers once it passes. It never publishes.
+6. **CI** (`.github/workflows/windows.yml`). A job on `windows-2025` that
+   builds, lints and tests, then starts the synthetic demo with
+   `--startup-check` on both the default and the CPU renderer. Like the macOS
+   workflow, it runs on pull requests, on demand, and on `main` after the
+   Linux workflow passes for a push. It never publishes.
 
 ## Platform services
 

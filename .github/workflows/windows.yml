@@ -1,16 +1,21 @@
 name: Windows
 
-# Port bring-up: run manually until the Windows build, lint and synthetic tests
-# pass, then add the Linux workflow's push/pull_request triggers. It never
-# publishes, opens an account or uses a camera or microphone.
+# Runs like the macOS workflow: on pull requests, on demand, and on main after
+# the Linux workflow passes for a push. It never publishes, opens an account or
+# uses a camera or microphone.
 on:
+  pull_request:
   workflow_dispatch:
+  workflow_run:
+    workflows: [Linux]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.workflow }}-${{ github.ref }}
+  group: windows-${{ github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -21,6 +26,11 @@ env:
 
 jobs:
   build-and-test:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -29,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
@@ -39,7 +50,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows2025-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}-${{ github.sha }}
+          key: windows2025-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}-${{ github.event.workflow_run.head_sha || github.sha }}
           restore-keys: |
             windows2025-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}-
             windows2025-rust-1.99.1-
