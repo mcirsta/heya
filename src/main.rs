@@ -1,3 +1,10 @@
+// Release builds start without a console window; see
+// windows_native::attach_console_for_output for terminal output.
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod appearance;
 mod archive;
 mod attachment_worker;
@@ -282,7 +289,18 @@ fn options_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options
     Ok(Some(options))
 }
 
+/// Whether this build runs as a Windows GUI-subsystem program (no console).
+#[cfg(windows)]
+const GUI_SUBSYSTEM: bool = cfg!(all(not(debug_assertions), not(test)));
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|arg| arg.starts_with("--heya-") && arg.ends_with("-worker"))
+    {
+        windows_native::end_startup_feedback();
+    }
     if std::env::args().nth(1).as_deref() == Some("--heya-video-worker") {
         std::process::exit(if video_process::child().is_ok() { 0 } else { 1 });
     }
@@ -308,8 +326,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--heya-media-worker") {
         media_process::child_main(&std::env::args().nth(2).unwrap_or_default());
     }
-    let Some(options) = options_from(std::env::args().skip(1)).map_err(std::io::Error::other)?
-    else {
+    // Help and the demo automation modes print to the terminal that started them.
+    #[cfg(windows)]
+    if std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--help" | "-h" | "--screenshot" | "--ui-benchmark" | "--startup-check"
+        )
+    }) {
+        windows_native::attach_console_for_output();
+    }
+    let options = options_from(std::env::args().skip(1)).map_err(std::io::Error::other);
+    #[cfg(windows)]
+    if options.is_err() {
+        windows_native::attach_console_for_output();
+    }
+    let Some(options) = options? else {
         return Ok(());
     };
     let trace = startup::Trace::start(options.startup_trace.clone());
@@ -336,6 +368,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     trace.record("system", &macos::startup_system_info());
     let result = run(options, &trace);
+    #[cfg(windows)]
+    if result.is_err() {
+        windows_native::attach_console_for_output();
+    }
     trace.record(
         "process_exit",
         if result.is_ok() {

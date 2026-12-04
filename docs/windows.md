@@ -194,6 +194,29 @@ strict Clippy:
   it. Volumes without alternate data streams (FAT32, exFAT, some network
   shares) save without it, as browsers do. A Windows test checks new and
   replaced files.
+- **Executable** (4 December 2026): build.rs writes `heya.res` itself
+  (`packaging/windows/resources.rs`, original code following Microsoft's
+  documented `.res`, icon-group and `VS_VERSIONINFO` layouts) and link.exe
+  embeds it. No resource compiler, Windows SDK lookup or new dependency is
+  needed. The resources are the icon (the macOS iconset's 16 to 256 pixel
+  PNGs), version information from `Cargo.toml` (`HEYA_BUILD_NUMBER` sets the
+  fourth field), and `packaging/windows/heya.exe.manifest`. The manifest sets
+  PerMonitorV2 DPI awareness (Windows 10 1703; older releases use the
+  per-monitor fallback), long paths (1607, when the system policy is on), the
+  UTF-8 code page (1903) and Common Controls 6. Release builds use the GUI
+  subsystem, so Explorer opens no console. `--help`, option errors, a failed
+  run and the demo automation modes attach to the parent terminal's console;
+  pipes, files and NUL are kept. Debug and test builds remain console
+  programs. Helpers are the same executable, so in release builds each one
+  reports itself idle at start, which ends Windows' busy cursor at once
+  instead of after its timeout. A test reads the built PE (subsystem, resource
+  types, manifest bytes, version string) and checks `--help` and an option
+  error through pipes; in release builds it also checks that a helper is idle
+  within a second. cmd.exe and PowerShell do not wait for GUI programs, so
+  release automation from them needs `Start-Process -Wait -PassThru` or
+  `cargo run --release`; while such a run is attached, Ctrl+C in that terminal
+  also ends it. Not yet seen: the icon in Explorer and the taskbar, and DPI
+  behavior on a second monitor.
 
 The real dialogs have been built and linted, and an opt-in test
 (`cancelling_closes_real_dialogs`, ignored by default because it opens
@@ -201,8 +224,8 @@ windows) checks that cancelling closes each of them. Choosing files with the
 mouse, Save As over an existing file, and attaching or saving through Heya's
 window have not been tried yet.
 
-Still open in phase 1: the executable manifest, icon and GUI subsystem, and a
-deliberate live check by the owner.
+Still open in phase 1: a deliberate live check by the owner, including the
+file dialogs and the executable's icon in Explorer and the taskbar.
 
 ## Changes made in this preparation
 
@@ -268,7 +291,7 @@ Proposed Windows implementations, following the macOS table:
 | Calls | WASAPI duplex audio; Media Foundation camera capture and H.264 encoder/decoder transforms behind the existing `call_audio`/`call_video` `Device` traits |
 | Taskbar badge | `ITaskbarList3::SetOverlayIcon` with a generated count icon |
 | Notifications, single instance | An AppUserModelID with a Start-menu shortcut, or MSIX identity, for toasts. Activate the existing window over a named pipe or window message (roadmap priority 5) |
-| Executable | Icon, version resource and manifest (PerMonitorV2 DPI, UTF-8 code page, long paths); `windows_subsystem = "windows"` for release builds, with `AttachConsole` for `--help` |
+| Executable | Icon, version resource and manifest (PerMonitorV2 DPI, UTF-8 code page, long paths) from a `.res` file written by build.rs; `windows_subsystem = "windows"` for release builds, with `AttachConsole` for `--help`, option errors, failed runs and automation modes (implemented, [Phase 1 progress](#phase-1-progress)) |
 | Logs | Write startup diagnostics automatically under `%LOCALAPPDATA%\Heya\Logs`, as macOS does under `~/Library/Logs/Heya` |
 
 ## SQLCipher without OpenSSL
@@ -464,8 +487,11 @@ Found by code reading; none has been reproduced yet.
    Manager failure is shown once and waits for **Connect**. That matches
    Credential Manager, which has no locked or still-starting state. Real
    Credential Manager behavior still needs the opt-in keyring test.
-8. **Console window.** No `windows_subsystem` attribute is set, so a release
-   build started from Explorer also opens a console.
+8. **Console window.** No `windows_subsystem` attribute was set, so a release
+   build started from Explorer also opened a console. Done on 4 December
+   2026: release builds use the GUI subsystem and attach to the parent console
+   only to print ([Phase 1 progress](#phase-1-progress)); debug builds keep the
+   console.
 
 ## Phased plan
 

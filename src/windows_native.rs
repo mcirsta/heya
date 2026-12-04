@@ -381,3 +381,96 @@ unsafe fn render_on_warp(
         Ok(rgb)
     }
 }
+
+/// Release builds use the GUI subsystem, so Explorer opens no console and a
+/// terminal gets no output by default. Paths that must print (help, option
+/// errors, a failed run and the demo automation modes) call this first: it
+/// keeps stdout and stderr that are pipes, files or NUL, and otherwise attaches
+/// to the parent process's console, if there is one. A normal GUI run never
+/// attaches, so closing that terminal cannot end Heya. Debug and test builds
+/// are console programs and are left alone.
+///
+/// cmd.exe and PowerShell do not wait for GUI programs: they print their
+/// prompt at once and do not see the exit code. Automation from those shells
+/// uses `Start-Process -Wait -PassThru` or `cargo run --release`.
+pub fn attach_console_for_output() {
+    use windows::Win32::{
+        Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, CONSOLE_MODE, GetConsoleMode, GetStdHandle,
+            STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        },
+    };
+    if !crate::GUI_SUBSYSTEM {
+        return;
+    }
+    let handle = |which: STD_HANDLE| unsafe {
+        GetStdHandle(which)
+            .ok()
+            .filter(|handle| !handle.is_invalid() && !handle.0.is_null())
+    };
+    // A character device is NUL or a console handle passed down by a console
+    // parent such as cargo; only the console needs replacing, which is known
+    // once attached.
+    let kind = |which: STD_HANDLE| handle(which).map(|handle| unsafe { GetFileType(handle) });
+    let candidates = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .into_iter()
+        .filter(|which| !matches!(kind(*which), Some(FILE_TYPE_PIPE | FILE_TYPE_DISK)))
+        .collect::<Vec<_>>();
+    if candidates.is_empty() || unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_err() {
+        return;
+    }
+    let missing = candidates
+        .into_iter()
+        .filter(|which| match handle(*which) {
+            None => true,
+            Some(current) => {
+                let mut mode = CONSOLE_MODE::default();
+                unsafe {
+                    GetFileType(current) == FILE_TYPE_CHAR
+                        && GetConsoleMode(current, &mut mode).is_ok()
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return;
+    }
+    let Ok(console) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONOUT$")
+    else {
+        return;
+    };
+    // Kept open for the rest of the process: std looks the handle up per write.
+    let console = HANDLE(std::os::windows::io::IntoRawHandle::into_raw_handle(
+        console,
+    ));
+    for which in &missing {
+        let _ = unsafe { SetStdHandle(*which, console) };
+    }
+    // The shell has already printed its prompt; start on a fresh line.
+    if missing.contains(&STD_ERROR_HANDLE) {
+        eprintln!();
+    }
+}
+
+/// Windows shows the "app starting" cursor for a few seconds after it starts
+/// a GUI-subsystem process, until that process waits for input. The release
+/// helpers are heya.exe too but never open a window, so each one reports itself
+/// idle at once. A zero-timeout wait for input on a thread with a message queue
+/// does that; PeekMessage alone, which creates the queue, does not.
+pub fn end_startup_feedback() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PeekMessageW, QS_ALLINPUT,
+    };
+    if !crate::GUI_SUBSYSTEM {
+        return;
+    }
+    let mut message = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+        MsgWaitForMultipleObjects(None, false, 0, QS_ALLINPUT);
+    }
+}

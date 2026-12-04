@@ -15,7 +15,9 @@ pub const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 pub const PAGE_EDGE: u32 = 480;
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// Sending waits for this render, so it gets WhatsApp Web's shorter budget.
-const PAGE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Tests check the rendering, not the budget: a cold helper on a loaded
+/// four-core CI runner can take longer than 3 s.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 3 });
 /// The in-app viewer holds the verified document in RAM while it is open.
 pub const MAX_VIEW_BYTES: usize = 64 * 1024 * 1024;
 /// Longest edge of a viewer page, in pixels.

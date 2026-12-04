@@ -1,6 +1,18 @@
+// Compiled on every host so Linux and macOS lint it; used for Windows targets.
+#[path = "packaging/windows/resources.rs"]
+mod windows_resources;
+
 fn main() {
     // Without this, Cargo reruns the script after any change in the package.
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=packaging/windows/resources.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            windows_resources::emit();
+        } else {
+            println!("cargo:warning=Windows resources are embedded only for MSVC targets");
+        }
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/platform/macos.m");
         println!("cargo:rerun-if-changed=src/platform/macos_audio.m");
