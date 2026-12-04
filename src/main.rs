@@ -169,6 +169,8 @@ mod windows_dialogs;
 mod windows_files;
 #[cfg(windows)]
 mod windows_native;
+#[cfg(windows)]
+mod windows_wasapi;
 mod zip_store;
 
 use slint::ComponentHandle;

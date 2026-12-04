@@ -1,4 +1,4 @@
-//! Portable GStreamer device snapshots and per-operation audio configuration.
+//! Portable device snapshots (GStreamer, macOS, WASAPI) and per-operation audio configuration.
 //! Device discovery runs only in finite helpers, never in a chat row or UI loop.
 use crate::voice_recorder::Error;
 use serde::{Deserialize, Serialize};
@@ -98,8 +98,13 @@ pub fn snapshot() -> Result<Vec<Device>, Error> {
 pub fn snapshot() -> Result<Vec<Device>, Error> {
     crate::macos_audio::devices()
 }
+#[cfg(windows)]
+pub fn snapshot() -> Result<Vec<Device>, Error> {
+    crate::windows_wasapi::devices()
+}
 #[cfg(not(any(
     target_os = "macos",
+    windows,
     all(feature = "media-gstreamer", target_os = "linux")
 )))]
 pub fn snapshot() -> Result<Vec<Device>, Error> {

@@ -231,6 +231,74 @@ window have not been tried yet.
 Still open in phase 1: a deliberate live check by the owner, including the
 file dialogs and the executable's icon in Explorer and the taskbar.
 
+## Phase 2 progress
+
+Plan agreed on 5 December 2026. Windows supplies only the platform functions
+macOS supplies (`audio_player::run`, `voice_recorder::capture` and
+`probe_input`, `audio_devices::snapshot`, `call_audio::platform`). The
+coordinator, helper protocols, archive and Slint presentation stay shared.
+Audio runs only in the existing helpers (`--heya-audio-worker`,
+`--heya-media-worker`, `--heya-call-audio-worker`), which end with Heya, never
+on the Slint event loop. Opus uses the libopus the SDK already builds, so no
+Store codec is needed (LTSC has none).
+
+| Slice | Work | State |
+| --- | --- | --- |
+| 1 | WASAPI core: COM, endpoint list, hashed IDs, error mapping, streams with Windows or Heya format conversion; owner probes | Done, probes pending |
+| 2 | Shared Ogg writer, libopus encoder and streaming decoder, WAV reader | |
+| 3 | Split `audio::SUPPORTED` into playback, recording and call flags, unchanged on Linux and macOS | |
+| 4 | Pitch-preserving speed (WSOLA) for 0.5 to 2 times | |
+| 5 | Received voice-note playback and the output device setting | |
+| 6 | Recording, review and sending voice messages | |
+| 7 | MP3 and AAC/M4A through Media Foundation | |
+| 8 | Call audio: duplex WASAPI, communications category, echo measurement | |
+| 9 | Voice Capture DSP echo cancellation, only if slice 8 measures echo | |
+| 10 | Owner checklists from voice-messages.md and audio-calling.md | |
+
+Defaults chosen with the plan: separate flags per feature; "System default"
+means the console device for playback and recording and the communications
+device for calls; calls do not lower other apps' volume; volume is Heya's
+own gain, never the system or per-app mixer; a saved device that is missing
+is reported, never replaced; every probe that opens speakers or a
+microphone, and every Heya window, is run by the owner on request.
+
+**Slice 1** (5 December 2026, `src/windows_wasapi.rs`). Device discovery
+lists active endpoints (at most 64 per direction) with cleaned friendly
+names. Settings store sha256("windows:{input}:{endpoint ID}"), so endpoint IDs
+never leave the helper. A stream first asks Windows to convert Heya's format
+(`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`); if refused, it uses the device's mix
+format and Heya remixes (front channels first) and resamples (linear, exact
+across chunks, after an 8th-order Butterworth low-pass at 40% of the new rate
+when downsampling, so 48 kHz capture does not alias at 16 kHz). A denied microphone maps to Permission, a missing endpoint to
+NoInput or Playback, and anything else, such as an unplugged device, a device
+in exclusive use or a stopped audio service, to Device or Playback. Nothing is
+visible yet: `audio::SUPPORTED` is still false on Windows, so the media helper
+still refuses its device mode.
+
+Synthetic tests cover the IDs, names, selection, error mapping, format
+parsing, sample encoding, remixing, resampling and anti-aliasing (a 10 kHz
+tone resampled from 48 kHz to 16 kHz is at least 30 dB down; without the
+filter it survives at full level). On this machine the device list returned
+two endpoints in 8 ms. Still to run, by the owner:
+
+- `cargo test --locked -- --ignored --nocapture wasapi_endpoint_probe` renders
+  one second of silence for each of four format cases, then opens microphones
+  three times for one second each: the default microphone twice (Windows'
+  conversion, then Heya's) and the communications microphone once. Each line
+  says whether Windows converts, the device's mix format needed no conversion,
+  or Heya converts; failures show Heya's error and the raw HRESULT. It prints
+  formats, buffer sizes and counts, never audio. Run it once normally and once
+  with Settings > Privacy > Microphone > "Allow desktop apps to access your
+  microphone" off.
+- `cargo test --locked -- --ignored --nocapture wasapi_invalidation_probe`
+  renders silence for up to a minute; let the monitor sleep or unplug the
+  output while it runs. It reports the error and how long after the last
+  successful refill it arrived.
+
+The results decide whether later slices rely on Windows' conversion, how
+quickly a lost device is reported, and whether a denied microphone needs a
+silent-input detector.
+
 ## Changes made in this preparation
 
 All of these leave Linux and macOS builds unchanged.
