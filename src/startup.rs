@@ -134,6 +134,9 @@ fn open_log(path: &Path) -> io::Result<Sink> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    let file = crate::windows_files::open_no_final_link(&options, path)?;
+    #[cfg(not(windows))]
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -546,6 +549,19 @@ mod tests {
             std::os::unix::fs::symlink(&other, &link).unwrap();
             assert!(open_log(&link).is_err());
             assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
+        }
+        #[cfg(windows)]
+        {
+            use crate::windows_files::tests::{file_symlink, junction};
+            let (link, created) = (dir.path().join("link.log"), dir.path().join("created"));
+            junction(&link, &created);
+            assert!(open_log(&link).is_err());
+            assert!(!created.exists());
+            let symlink = dir.path().join("symlink.log");
+            if file_symlink(&symlink, &other).is_some() {
+                assert!(open_log(&symlink).is_err());
+                assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+            }
         }
     }
 }

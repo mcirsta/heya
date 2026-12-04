@@ -55,6 +55,10 @@ use windows::{
     core::{IUnknown, Interface, PCWSTR},
 };
 
+#[cfg(test)]
+#[path = "windows_native_tests.rs"]
+mod tests;
+
 /// SE_GROUP_INTEGRITY: the label attribute required for TokenIntegrityLevel.
 const SE_GROUP_INTEGRITY: u32 = 0x20;
 
@@ -65,6 +69,44 @@ unsafe impl Send for PdfJob {}
 impl Drop for PdfJob {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// One kill-on-close job for every media, audio, video and call helper. Its
+/// handle is never closed by Heya: when Heya ends, however it ends, Windows
+/// closes it and ends the helpers. It is not inheritable, so no helper keeps it
+/// open. It sets no UI limits, which would stop it nesting inside a terminal's
+/// or cargo's own job. The storage restart's successor is never added: it
+/// must outlive Heya.
+static HELPER_JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+fn helper_job() -> Option<HANDLE> {
+    let job = *HELPER_JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        Some(job.0 as usize)
+    });
+    job.map(|job| HANDLE(job as *mut core::ffi::c_void))
+}
+
+/// Ends the helper with Heya, including after a crash. Called right after the
+/// spawn, before anything is written to the helper, which until then only
+/// waits on stdin. Best effort: a helper also exits when its stdin closes.
+pub fn tie_helper_to_heya(child: &tokio::process::Child) {
+    if let (Some(job), Some(process)) = (helper_job(), child.raw_handle()) {
+        let _ = unsafe { AssignProcessToJobObject(job, HANDLE(process)) };
     }
 }
 

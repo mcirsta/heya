@@ -7,6 +7,7 @@
 
 mod appearance;
 mod archive;
+mod atomic_replace;
 mod attachment_worker;
 mod attachments;
 mod audio;
@@ -164,6 +165,8 @@ mod whatsapp_link;
 mod window_state;
 #[cfg(windows)]
 mod windows_dialogs;
+#[cfg(windows)]
+mod windows_files;
 #[cfg(windows)]
 mod windows_native;
 mod zip_store;

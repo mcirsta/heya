@@ -91,6 +91,8 @@ async fn pump(
         Mode::Devices => "devices",
     };
     let mut child = command(name)?.spawn().map_err(|_| Error::Device)?;
+    #[cfg(windows)]
+    crate::windows_native::tie_helper_to_heya(&child);
     let mut input = child.stdin.take().ok_or(Error::Device)?;
     let output = child.stdout.take().ok_or(Error::Device)?;
     let settings = match &mode {

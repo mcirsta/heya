@@ -173,7 +173,7 @@ pub fn save(path: &Path, preferences: &Preferences) -> anyhow::Result<()> {
     serde_json::to_writer_pretty(&mut file, preferences)?;
     file.write_all(b"\n")?;
     file.as_file().sync_all()?;
-    file.persist(path)?;
+    crate::atomic_replace::persist(file, path)?;
     Ok(())
 }
 

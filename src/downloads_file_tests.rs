@@ -193,3 +193,85 @@ fn windows_downloads_are_marked_as_from_the_internet() {
     }
     clean(dir.path());
 }
+
+/// A different file with the same size and modification time renamed over the
+/// destination is still seen as a change: by inode on Unix, by file ID on
+/// Windows.
+#[test]
+fn same_size_and_time_replacements_are_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("existing.txt");
+    let replacement = dir.path().join("replacement.txt");
+    fs::write(&destination, b"AAAA").unwrap();
+    let (partial, mut sink, _) = staging(destination.clone());
+    fs::write(&replacement, b"BBBB").unwrap();
+    let modified = fs::metadata(&destination).unwrap().modified().unwrap();
+    File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    fs::rename(&replacement, &destination).unwrap();
+    let now = fs::metadata(&destination).unwrap();
+    assert_eq!((now.len(), now.modified().unwrap()), (4, modified));
+    sink.write_all(b"verified output").unwrap();
+    assert_eq!(partial.publish(sink), Err(Error::DestinationChanged));
+    assert_eq!(fs::read(&destination).unwrap(), b"BBBB");
+    clean(dir.path());
+}
+
+/// Another program's handle on the destination, even one sharing nothing,
+/// neither blocks the check nor, once released, the save.
+#[cfg(windows)]
+#[test]
+fn windows_destinations_held_by_other_programs_are_checked_and_replaced() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("existing.txt");
+    fs::write(&destination, b"original").unwrap();
+    let exclusive = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&destination)
+        .unwrap();
+    let (partial, mut sink, _) = staging(destination.clone());
+    drop(exclusive);
+    sink.write_all(b"verified output").unwrap();
+    // A scanner holds it briefly while the save is published.
+    let scanner = fs::OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .open(&destination)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(scanner);
+    });
+    partial.publish(sink).unwrap();
+    release.join().unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), b"verified output");
+
+    // A program that changes the file while holding it wins: it is not replaced.
+    let (partial, mut sink, _) = staging(destination.clone());
+    sink.write_all(b"newer output").unwrap();
+    let mut editor = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .open(&destination)
+        .unwrap();
+    let edit = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        editor.write_all(b" edited").unwrap();
+        editor.sync_all().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        drop(editor);
+    });
+    assert_eq!(partial.publish(sink), Err(Error::DestinationChanged));
+    edit.join().unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), b"verified output edited");
+    clean(dir.path());
+}

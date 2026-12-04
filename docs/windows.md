@@ -217,6 +217,10 @@ strict Clippy:
   `cargo run --release`; while such a run is attached, Ctrl+C in that terminal
   also ends it. Not yet seen: the icon in Explorer and the taskbar, and DPI
   behavior on a second monitor.
+- **Bring-up file and process issues** (5 December 2026): links at the final
+  path component are refused for uploads and the startup log, downloads
+  compare file IDs, renames retry briefly past scanners, and helpers end with
+  Heya. Details and limits are under known issues 2 to 5.
 
 The real dialogs have been built and linted, and an opt-in test
 (`cancelling_closes_real_dialogs`, ignored by default because it opens
@@ -458,22 +462,57 @@ Found by code reading; none has been reproduced yet.
    `AlreadyRunning` or sharing violations. Pass the parent PID and wait for it
    to exit, with a time limit, before opening storage.
 2. **Following reparse points.** The Unix `O_NOFOLLOW` opens
-   ([protocol_uploads.rs:130](../src/protocol_uploads.rs#L130),
-   [startup.rs:135](../src/startup.rs#L135)) have no Windows equivalent yet.
-   Do not simply add `FILE_FLAG_OPEN_REPARSE_POINT`: OneDrive Files On-Demand
-   placeholders are reparse points and would stop uploading. Decide a policy
-   and test it with OneDrive files, junctions and symlinks.
-3. **Download identity check.** `same()` ([downloads_file.rs:97](../src/downloads_file.rs#L97))
-   compares device/inode only on Unix. Windows falls back to size and mtime.
-   Use the volume serial number and file index (`GetFileInformationByHandle`,
-   or the `same-file` crate).
-4. **Atomic replacement.** Settings, `storage.json` and downloads publish
-   through `persist`/`MoveFileExW`. Antivirus and indexer handles can cause
-   transient sharing violations, so add a bounded Windows retry.
-5. **Helper lifetime.** tokio's `kill_on_drop` covers cancellation, but a
-   crashed parent leaves its helpers running unless each one exits when its
-   stdin reaches EOF. Verify that, and put all helpers in a kill-on-close Job
-   Object.
+   ([protocol_uploads.rs](../src/protocol_uploads.rs) `prepare`,
+   [startup.rs](../src/startup.rs) `open_log`) had no Windows equivalent. Do
+   not simply add `FILE_FLAG_OPEN_REPARSE_POINT`: OneDrive Files On-Demand
+   placeholders are reparse points and would stop uploading. Done on 5
+   December 2026 (`src/windows_files.rs`): at the final path component Heya
+   refuses name-surrogate reparse points (symlinks, junctions, mount points)
+   and follows all others (cloud placeholders, deduplicated and compressed
+   files). Parent folders are followed, as with `O_NOFOLLOW`. The name is
+   opened without following reparse points and checked, then opened normally
+   so a placeholder can download; both handles must be the same file. The
+   upload pre-check through `symlink_metadata` already refused links at the
+   name; this closes the gap between that check and the open, and adds the
+   missing check for the startup log. A plain open already fails on a
+   junction, so the junction tests guard against regressions; the symlink
+   tests are the discriminating ones and need Developer Mode or
+   administrator rights, so they skip on this machine and run on the GitHub
+   runner. No test can swap a name between the two opens. OneDrive
+   placeholders, including offline ones, still need a manual check. Like
+   `O_NOFOLLOW`, this is defense in depth against links planted by another
+   program of the same user or a synced folder, not a sandbox boundary.
+3. **Download identity check.** `same()` ([downloads_file.rs](../src/downloads_file.rs))
+   compared device and inode only on Unix; Windows fell back to size and
+   modification time. Done on 5 December 2026: the destination's volume and
+   file ID (FileIdInfo, else the older file index) are compared too, taken
+   from one attribute-only handle that does not follow links, download a
+   placeholder or wait for other programs' handles. Volumes that report no
+   ID keep the size and time check. A test renames a different file with the
+   same size and time over the destination; it failed before this change.
+   The gap between the final check and the rename remains, as on Unix. No
+   real network share was tried.
+4. **Atomic replacement.** Settings, `storage.json`, window state and
+   downloads publish through `persist`/`MoveFileExW`, which antivirus and
+   indexer handles can fail. Done on 5 December 2026
+   (`src/atomic_replace.rs`): on Windows, access, sharing and lock violations
+   are retried for up to about one second, starting at 5 ms. All four callers
+   run on workers, never on the Slint event loop. A download checks its
+   destination again before each retry and is not published over a file that
+   changed. Other errors, and every error on Unix, fail at once. Files a
+   program keeps open, such as a document open in an editor, still fail
+   after the retries. Tests hold the destination or the staged file for
+   100 ms; they failed before this change.
+5. **Helper lifetime.** tokio's `kill_on_drop` covers cancellation, but not a
+   crashed parent. Done on 5 December 2026: every media, audio, video and
+   call helper joins one kill-on-close job right after it starts (the PDF
+   helper already had its own), so it ends with Heya however Heya ends. The
+   job sets no UI limits, so it nests in a terminal's or cargo's job. The
+   storage restart's successor is deliberately left out. A test terminates a
+   parent with two helpers that never read stdin and checks that both end;
+   without the job they survive. No Windows media helper does device or
+   decoder work yet; helpers added in phases 2 and 3 must call
+   `windows_native::tie_helper_to_heya` after spawning.
 6. **Suggested filenames.** The sender's document name is passed straight to
    the save dialog ([downloads.rs:248](../src/downloads.rs#L248)). Windows
    rejects `<>:"/\|?*`, control characters, reserved device names (`CON`,

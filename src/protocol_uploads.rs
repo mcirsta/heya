@@ -129,7 +129,11 @@ fn prepare(path: &Path, kind: Kind, control: &Control) -> Result<Staged, Error> 
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let input = options.open(path).map_err(|_| Error::File)?;
+    #[cfg(windows)]
+    let input = crate::windows_files::open_no_final_link(&options, path);
+    #[cfg(not(windows))]
+    let input = options.open(path);
+    let input = input.map_err(|_| Error::File)?;
     let before = input.metadata().map_err(|_| Error::File)?;
     if !before.is_file() {
         return Err(Error::File);

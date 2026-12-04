@@ -138,6 +138,8 @@ async fn pump(
     mut stopped: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let mut child = command()?.spawn().map_err(|_| Error::Device)?;
+    #[cfg(windows)]
+    crate::windows_native::tie_helper_to_heya(&child);
     let result = async {
         let mut input = child.stdin.take().ok_or(Error::Device)?;
         let mut output = child.stdout.take().ok_or(Error::Device)?;

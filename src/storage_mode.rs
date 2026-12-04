@@ -99,7 +99,7 @@ fn publish(root: &Path, state: Status) -> Result<(), Failure> {
     file.as_file()
         .sync_all()
         .map_err(|_| Failure::DataDirectory)?;
-    file.persist(root.join("storage.json"))
+    crate::atomic_replace::persist(file, &root.join("storage.json"))
         .map_err(|_| Failure::DataDirectory)?;
     Ok(())
 }

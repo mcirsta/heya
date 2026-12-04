@@ -158,6 +158,8 @@ async fn pump(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| Error::Playback)?;
+    #[cfg(windows)]
+    crate::windows_native::tie_helper_to_heya(&child);
     let mut input = child.stdin.take().ok_or(Error::Playback)?;
     let output = child.stdout.take().ok_or(Error::Playback)?;
     let json = serde_json::to_vec(&header).map_err(|_| Error::Playback)?;
