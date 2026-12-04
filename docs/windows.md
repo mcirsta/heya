@@ -37,7 +37,7 @@ unverified.
 | Encrypted storage | SQLCipher with a Windows CNG crypto provider ([below](#sqlcipher-without-openssl)); Credential Manager through keyring | Opt-in keyring test; storage-change restart race (below) |
 | Data paths | `%LOCALAPPDATA%\heya\Heya\data\default-v2`; settings in `%APPDATA%\heya\Heya\config` | None known |
 | File permissions | Unix `0600`/`0700` steps skipped; files inherit the profile ACL | Consider an explicit owner-only DACL, mainly for unencrypted storage |
-| Open/save/folder dialogs | `Error::Picker` | Native adapter required for attachments and downloads |
+| Open/save/folder dialogs | `IFileOpenDialog`/`IFileSaveDialog` on an STA thread, modal to Heya ([Phase 1 progress](#phase-1-progress)) | Interactive check through Heya's window |
 | PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, video, calls | `Disabled` / `NotBuilt` | Native media adapters |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
@@ -178,9 +178,30 @@ strict Clippy:
   flag must now shape to a single glyph; Segoe UI Emoji has no flag glyphs.
   Replaced on 3 November 2026 by the bundled font ([Emoji](#emoji)).
 - **PDF previews:** a confined WARP helper ([PDF previews](#pdf-previews)).
+- **File dialogs** (4 December 2026, `src/windows_dialogs.rs`): attachments
+  (documents, or JPEG/PNG photos), Save As and the download-folder setting use
+  `IFileOpenDialog`/`IFileSaveDialog`. Each dialog runs on its own STA thread,
+  modal to Heya's window, so the Slint event loop keeps running. Save asks
+  before overwriting. A user cancel returns no paths. Cancelling the request
+  posts Cancel to the dialog, after answering No to its own prompts such as
+  the overwrite confirmation, and retries until the dialog thread ends. The
+  dialogs read the chosen paths only; no file is opened there.
+- **Suggested filenames:** the sender's document name is sanitized for the
+  save dialog (known issue 6), with tests that also run on Linux.
+- **Mark of the Web** (4 December 2026): published downloads, including album
+  ZIPs, carry a `Zone.Identifier` stream with only `ZoneId=3`. It is written
+  on the staged file before the rename, so the file never appears without
+  it. Volumes without alternate data streams (FAT32, exFAT, some network
+  shares) save without it, as browsers do. A Windows test checks new and
+  replaced files.
 
-Still open in phase 1: open/save/folder dialogs with filename sanitization,
-Mark of the Web, the executable manifest, icon and GUI subsystem, and a
+The real dialogs have been built and linted, and an opt-in test
+(`cancelling_closes_real_dialogs`, ignored by default because it opens
+windows) checks that cancelling closes each of them. Choosing files with the
+mouse, Save As over an existing file, and attaching or saving through Heya's
+window have not been tried yet.
+
+Still open in phase 1: the executable manifest, icon and GUI subsystem, and a
 deliberate live check by the owner.
 
 ## Changes made in this preparation
@@ -238,8 +259,8 @@ Proposed Windows implementations, following the macOS table:
 | Fonts | Segoe UI (**System**); bundled Noto Color Emoji ([Emoji](#emoji)) |
 | Emoji coverage | The shared shaping probe in `font_emoji.rs`, run against the bundled font |
 | Archive key | Credential Manager generic credential through keyring `windows-native`; the existing byte API avoids its UTF-16 password transcoding. Any process of the same user can read it, and there is no unlock prompt |
-| Dialogs | `IFileOpenDialog`/`IFileSaveDialog` through the `windows` crate (0.62 is already in `Cargo.lock` through Slint), on a dedicated STA thread, parented to the Slint HWND, with `IFileDialog::Close` for cancellation. This matches the macOS adapter's asynchronous, cancellable contract. `rfd` is an alternative but lacks cancellation |
-| Downloads | Add Mark of the Web (a `Zone.Identifier` stream with `ZoneId=3`, or `IAttachmentExecute`) after publication. The audited Windows reference applies it ([media audit](desktop-media-audit.md)) |
+| Dialogs | `IFileOpenDialog`/`IFileSaveDialog` through the `windows` crate (0.62 is already in `Cargo.lock` through Slint), on a dedicated STA thread, owned by the Slint HWND (implemented). Cancellation posts Cancel to the dialog thread's windows instead of calling `IFileDialog::Close`, which only works from the dialog's own event callbacks. This matches the macOS adapter's asynchronous, cancellable contract. `rfd` is an alternative but lacks cancellation |
+| Downloads | Mark of the Web: a `Zone.Identifier` stream with `ZoneId=3`, written before publication (implemented). The audited Windows reference applies it ([media audit](desktop-media-audit.md)) |
 | PDF previews and viewer | `Windows.Data.Pdf` in an isolated helper process; see [PDF previews](#pdf-previews) |
 | Audio I/O | WASAPI shared mode for playback, recording and device selection |
 | Opus/Ogg | In-process libopus (`opusic-sys`, already built for the SDK) plus the `ogg` crate already used on macOS. This avoids optional Store codec packages, which LTSC editions lack |
@@ -434,7 +455,9 @@ Found by code reading; none has been reproduced yet.
    the save dialog ([downloads.rs:248](../src/downloads.rs#L248)). Windows
    rejects `<>:"/\|?*`, control characters, reserved device names (`CON`,
    `NUL`, `COM1`…) and trailing dots or spaces, and `:` names an alternate data
-   stream. Sanitize in the Windows picker adapter.
+   stream. Sanitize in the Windows picker adapter. Done on 4 December 2026:
+   `downloads_picker::windows_file_name` replaces those characters with `_`,
+   prefixes reserved names with `_` and keeps at most 255 UTF-16 units.
 7. **Credential failures.** `keyring_failure` ([storage.rs:50](../src/storage.rs#L50))
    classifies typed causes only on Linux and macOS. Only `KeyringUnavailable`
    is retried automatically, and Windows never produces it, so a Credential

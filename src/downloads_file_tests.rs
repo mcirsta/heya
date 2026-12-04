@@ -164,3 +164,32 @@ fn sdk_rewind_preserves_length_and_seeking_does_not_bypass_write_limits() {
     assert_eq!(fs::read(destination).unwrap(), b"zyc!");
     clean(dir.path());
 }
+
+/// Published downloads carry Mark of the Web (zone 3, nothing else), both as
+/// new files and when replacing an existing one.
+#[cfg(windows)]
+#[test]
+fn windows_downloads_are_marked_as_from_the_internet() {
+    let dir = tempfile::tempdir().unwrap();
+    let zone = |path: &Path| {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        fs::read(stream).ok()
+    };
+    for existing in [false, true] {
+        let destination = dir.path().join(format!("Synthetic {existing}.docm"));
+        if existing {
+            fs::write(&destination, b"older local copy").unwrap();
+            assert_eq!(zone(&destination), None);
+        }
+        let (partial, mut sink, _) = staging(destination.clone());
+        sink.write_all(b"synthetic document").unwrap();
+        partial.publish(sink).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"synthetic document");
+        assert_eq!(
+            zone(&destination).as_deref(),
+            Some(b"[ZoneTransfer]\r\nZoneId=3\r\n".as_slice())
+        );
+    }
+    clean(dir.path());
+}

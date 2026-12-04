@@ -156,6 +156,8 @@ mod voice_recorder;
 mod whatsapp_link;
 mod window_state;
 #[cfg(windows)]
+mod windows_dialogs;
+#[cfg(windows)]
 mod windows_native;
 mod zip_store;
 

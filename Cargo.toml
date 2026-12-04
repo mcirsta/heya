@@ -84,8 +84,9 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_W
 # SQLCipher uses Windows CNG through vendor/libsqlite3-sys: no OpenSSL or Perl.
 rusqlite = { version = "0.40", features = ["bundled-sqlcipher"] }
 keyring = { version = "3.6", features = ["windows-native"] }
-# Windows PDF strips on WARP and helper confinement; the version Slint already locks.
-windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Pdf"] }
+# Windows PDF pages on WARP, helper confinement and the common item file
+# dialogs; the version Slint already locks.
+windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Pdf", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # Skia's platform renderer uses Direct3D 12 on Windows, with Skia's CPU surface
 # as the fallback. The Linux Vulkan feature would take priority over D3D12 here.
 # The fontique API registers the bundled emoji font (font_emoji.rs).

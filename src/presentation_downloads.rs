@@ -20,6 +20,9 @@ pub(crate) fn parent(ui: &AppWindow) -> String {
             |window| match window.window_handle().ok().map(|h| h.as_raw()) {
                 Some(RawWindowHandle::Xlib(h)) => format!("x11:{:x}", h.window),
                 Some(RawWindowHandle::Xcb(h)) => format!("x11:{:x}", h.window.get()),
+                // Owner of Windows' modal file dialogs (windows_dialogs.rs).
+                // Unsigned: 64-bit HWNDs may be sign-extended (negative isize).
+                Some(RawWindowHandle::Win32(h)) => format!("win32:{:x}", h.hwnd.get() as usize),
                 // The portal accepts an empty identifier. Wayland export/parenting is
                 // separate from choosing the file; no raw pointer is kept after here.
                 _ => String::new(),

@@ -82,6 +82,8 @@ impl Partial {
         // Dropping the future before this stage unlinks the partial immediately,
         // even if an SDK blocking HTTP reader still holds its file descriptor.
         drop(sink.file);
+        #[cfg(windows)]
+        mark_from_internet(&self.path);
         if self.previous.is_some() {
             self.path
                 .persist(&self.destination)
@@ -93,6 +95,18 @@ impl Partial {
         }
         Ok(())
     }
+}
+/// Mark of the Web: tags the staged file as downloaded from the internet
+/// before it is published, so the rename carries the tag and the file is
+/// never visible without it. SmartScreen then checks programs and Office opens
+/// documents in Protected View, as for browser downloads. Only the zone is
+/// recorded: no sender, chat or URL. Volumes without alternate data streams
+/// (FAT32/exFAT, some network shares) cannot keep it; the save still succeeds.
+#[cfg(windows)]
+fn mark_from_internet(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let _ = fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
     match fs::symlink_metadata(path) {
