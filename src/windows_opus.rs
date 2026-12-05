@@ -3,9 +3,6 @@
 //! Nothing here opens a device; playback and recording feed these from the
 //! audio helpers.
 
-// The encoder is for recording, slice 4; remove this once it is used.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::{
     audio::Error as PlaybackError,
     voice_recorder::{Error as RecordError, MAX_BYTES, MAX_SECONDS},
@@ -54,6 +51,7 @@ impl Encoder {
         })
     }
     /// Samples accepted so far.
+    #[cfg(test)]
     pub fn samples(&self) -> u64 {
         self.samples
     }

@@ -33,7 +33,11 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(mode: Mode, progress: watch::Sender<Progress>) -> Result<Self, Error> {
-        if !crate::audio::SUPPORTED && !(crate::audio::PLAYBACK && matches!(mode, Mode::Devices)) {
+        let enabled = match mode {
+            Mode::Devices => crate::audio::PLAYBACK,
+            Mode::Capture(..) | Mode::Preview { .. } => crate::audio::RECORDING,
+        };
+        if !enabled {
             return Err(Error::Disabled);
         }
         let (control, commands) = watch::channel(Desired::Record);
@@ -513,6 +517,7 @@ mod tests {
     }
     #[cfg(any(
         target_os = "macos",
+        target_os = "windows",
         all(feature = "media-gstreamer", target_os = "linux")
     ))]
     #[tokio::test]
@@ -557,6 +562,7 @@ mod tests {
     }
     #[cfg(any(
         target_os = "macos",
+        target_os = "windows",
         all(target_os = "linux", feature = "media-gstreamer")
     ))]
     #[tokio::test]
@@ -574,6 +580,7 @@ mod tests {
     }
     #[cfg(any(
         target_os = "macos",
+        target_os = "windows",
         all(feature = "media-gstreamer", target_os = "linux")
     ))]
     #[tokio::test]

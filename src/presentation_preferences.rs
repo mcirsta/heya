@@ -530,8 +530,8 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
             "Audio",
             if crate::audio::PLAYBACK {
                 let mut rows = Vec::new();
-                // Recording follows its own flag; on Windows it comes later.
-                if crate::audio::SUPPORTED {
+                // Recording follows its own flag.
+                if crate::audio::RECORDING {
                     rows.extend([
                         audio_choice(ui, "audio_input", "Microphone", p, true),
                         SettingRow {

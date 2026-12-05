@@ -345,6 +345,7 @@ pub async fn run(
     test,
     any(
         target_os = "macos",
+        target_os = "windows",
         all(feature = "media-gstreamer", target_os = "linux")
     )
 ))]

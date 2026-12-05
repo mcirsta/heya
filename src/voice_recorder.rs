@@ -31,7 +31,11 @@ impl Error {
                 {
                     "macOS could not encode the voice message."
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                {
+                    "Heya could not encode the voice message."
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     "Voice recording needs the GStreamer Opus and Ogg plugins."
                 }
@@ -50,7 +54,11 @@ impl Error {
                 {
                     "Microphone access is unavailable. Open Heya.app and allow Heya in System Settings → Privacy & Security → Microphone."
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                {
+                    "Microphone access is off. Turn on Settings → Privacy → Microphone, including access for desktop apps."
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     "Microphone access was denied. Check your system's microphone permissions."
                 }
@@ -361,6 +369,10 @@ pub(crate) fn capture(
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn probe_input() -> Result<(), Error> {
+    crate::windows_recording::probe_input()
+}
 #[cfg(target_os = "macos")]
 pub(crate) fn probe_input() -> Result<(), Error> {
     crate::macos_audio::devices()?
@@ -371,6 +383,7 @@ pub(crate) fn probe_input() -> Result<(), Error> {
 }
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "windows",
     all(feature = "media-gstreamer", target_os = "linux")
 )))]
 pub(crate) fn probe_input() -> Result<(), Error> {
@@ -411,6 +424,15 @@ mod input_tests {
         ));
     }
 }
+#[cfg(target_os = "windows")]
+pub(crate) fn capture(
+    input: Input,
+    settings: crate::audio_devices::Settings,
+    publish: impl FnMut(Progress),
+    commands: std::sync::mpsc::Receiver<Desired>,
+) -> Result<Clip, Error> {
+    crate::windows_recording::capture(input, settings, publish, commands)
+}
 #[cfg(target_os = "macos")]
 pub(crate) fn capture(
     input: Input,
@@ -422,6 +444,7 @@ pub(crate) fn capture(
 }
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "windows",
     all(feature = "media-gstreamer", target_os = "linux")
 )))]
 pub(crate) fn capture(
@@ -434,6 +457,7 @@ pub(crate) fn capture(
 }
 #[cfg(any(
     target_os = "macos",
+    target_os = "windows",
     all(feature = "media-gstreamer", target_os = "linux")
 ))]
 pub(crate) fn compact(levels: &[u8]) -> Vec<u8> {

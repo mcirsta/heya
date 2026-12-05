@@ -13,8 +13,8 @@
 // PropVariantClear. Buffers COM returns are read only within their reported
 // sizes and before they are released.
 #![allow(unsafe_code)]
-// Capture (decode, Communications) is for recording and calls, slices 4 and 5;
-// Heya-side conversion is chosen by the owner probe. Remove once they use it.
+// The communications role is for calls, slice 5, and Heya-side conversion
+// is chosen by the owner probe. Remove once they are used.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::{audio_devices::Device, voice_recorder::Error};

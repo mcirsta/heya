@@ -28,7 +28,7 @@ pub fn attach(
 }
 pub(crate) fn bind(ui: &AppWindow, commands: mpsc::Sender<Command>) {
     let weak = ui.as_weak();
-    ui.set_voice_supported(crate::audio::SUPPORTED);
+    ui.set_voice_supported(crate::audio::RECORDING);
     ui.on_voice_control(move |action| {
         let Some(ui) = weak.upgrade() else { return };
         let command = match action {
@@ -121,7 +121,7 @@ pub(crate) fn check_ui() {
     ui.set_draft("".into());
     ui.show().unwrap();
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
-    if crate::audio::SUPPORTED {
+    if crate::audio::RECORDING {
         ElementHandle::find_by_accessible_label(&ui, "Record a voice message")
             .next()
             .unwrap()
@@ -187,7 +187,7 @@ pub(crate) fn check_ui() {
     assert!(ui.get_timeline_rows() == model);
     key(slint::platform::Key::Escape.into());
     assert!(!ui.get_microphone_dialog());
-    if crate::audio::SUPPORTED {
+    if crate::audio::RECORDING {
         ElementHandle::find_by_accessible_label(&ui, "Record a voice message")
             .next()
             .unwrap()

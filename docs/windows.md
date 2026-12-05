@@ -247,7 +247,7 @@ Store codec is needed (LTSC has none).
 | 1 | WASAPI core: COM, endpoint list, hashed IDs, error mapping, streams with Windows or Heya format conversion; owner probes | Done, probes pending |
 | 2 | Codecs: libopus encoder writing Ogg, Ogg Opus decoder, WAV reader; macOS untouched | Done |
 | 3 | Received voice-note playback with pitch-preserving speed (0.5 to 2 times), the output device setting and a playback flag | Done, probes pending |
-| 4 | Recording, review and sending voice messages, with a recording flag | |
+| 4 | Recording, review and sending voice messages, with a recording flag | Done, probes pending |
 | 5 | Call audio: duplex WASAPI and the communications category; echo cancellation only if the owner hears echo | |
 
 The plan was trimmed on 5 December 2026 from ten slices to five: the flag
@@ -360,6 +360,35 @@ Windows with Silent output. Still to run, by the owner:
   0.5x, and prints position against time.
 - In Heya: play a received voice note; pause, seek and try 1.5x and 2x by
   ear; set playback volume to 50%; choose another output, then unplug it.
+
+**Slice 4** (5 December 2026, `src/windows_recording.rs`). Voice messages
+can be recorded, reviewed and sent on Windows.
+- `audio::RECORDING` is new and true on Windows; `audio::SUPPORTED` now means
+  call audio only and stays false there until slice 5. All three flags are
+  equal on Linux and macOS. The microphone and recording volume settings and
+  the record button appear on Windows.
+- The media helper opens the chosen (or default console) microphone as a
+  WASAPI shared stream asking for 48 kHz mono, with Windows converting when
+  it can and slice 1's converter otherwise, and drains it every 20 ms. Pause
+  stops the stream, so the microphone indicator goes off. Level bars, the
+  30-minute limit, Empty under 0.1 s and the 5 s stall error match macOS.
+  The microphone is released before encoding finishes.
+- Denied access maps to Permission, with a label pointing to Settings →
+  Privacy → Microphone; a missing saved microphone is NoInput, never
+  replaced. Review plays through slice 3.
+
+Tests: packet conversion, gain, level bars, the limit and Empty, synthetic
+capture, and the shared recording, review, sending and helper tests now run
+on Windows. Still to run, by the owner:
+
+- `cargo test --locked -- --ignored --nocapture wasapi_recording_probe`
+  records about three seconds from the default microphone and prints levels
+  and lengths only. Run it normally and with microphone access for desktop
+  apps off. If the second run records silence instead of an error, a
+  silent-input check is needed.
+- In Heya: record, pause, resume and finish; review, discard, record again
+  and send to a test chat; set recording volume to 50%; unplug a chosen USB
+  microphone before and during recording.
 
 ## Changes made in this preparation
 

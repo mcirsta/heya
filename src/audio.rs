@@ -13,7 +13,9 @@ pub const PLAYBACK: bool = cfg!(any(
     target_os = "windows",
     all(feature = "media-gstreamer", target_os = "linux")
 ));
-/// Voice recording and call audio; on Linux and macOS the same as `PLAYBACK`.
+/// Voice recording, review and sending.
+pub const RECORDING: bool = PLAYBACK;
+/// Call audio; on Linux and macOS the same as `PLAYBACK`.
 pub const SUPPORTED: bool = cfg!(any(
     target_os = "macos",
     all(feature = "media-gstreamer", target_os = "linux")

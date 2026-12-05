@@ -174,6 +174,8 @@ mod windows_opus;
 #[cfg(windows)]
 mod windows_playback;
 #[cfg(windows)]
+mod windows_recording;
+#[cfg(windows)]
 mod windows_tempo;
 #[cfg(windows)]
 mod windows_wasapi;
