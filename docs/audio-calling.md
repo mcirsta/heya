@@ -74,6 +74,10 @@ microphone startup.
 
 macOS uses AVAudioEngine with Core Audio device selection, native voice processing
 and microphone permission in the application bundle. It does not load GStreamer.
+Windows uses WASAPI shared streams on the communications devices, in the
+communications category (driver voice processing where offered) and opted out of
+ducking; Heya adds no echo cancellation of its own
+([Windows phase 2](windows.md#phase-2-progress)).
 No-default-feature Linux builds retain signaling/history but report call audio
 unavailable. Idle call state and the active timer update independently of the
 conversation transcript and image models.
@@ -125,7 +129,7 @@ and UI timing runs use the normal optimized release profile.
 
 These tests establish lifecycle, bounds, PCM flow and UI behavior. They do not
 establish real microphone/speaker quality, acoustic echo cancellation, macOS
-device/permission interoperability, or successful calls to an official client.
+or Windows device/permission interoperability, or successful calls to an official client.
 Those require deliberate manual calls with suitable hardware. Heya never places
 an account call as part of its automated tests.
 
