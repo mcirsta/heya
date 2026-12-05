@@ -683,15 +683,27 @@ Native dependencies on Arm64:
   `no-runtime-feature-detection`, since NEON is always present there. On macOS
   arm64 the corrected names now reach libopus, and the macOS voice tests cover
   that.
-- Risk to watch: the vendored `cmake` crate passes `-Thost=x64` for Arm64
-  targets. If the Arm leg's libopus build fails on it, patch the crate to use
-  the native Arm64 host tools.
+- The vendored `cmake` crate passes `-Thost=x64` for Arm64 targets. libopus
+  builds that way on the runner, whose Visual Studio has the x64-hosted
+  tools. An Arm64 machine without them may need the crate to use the native
+  Arm64 host tools.
 
-A green Arm leg establishes that Heya builds natively and passes the synthetic
-suite and demo start-up on Windows 11 Arm64, with Direct3D 12 on WARP. It does
-not establish real Arm GPU drivers, audio or camera hardware, Windows 10 on
-Arm, or an Arm64 installer. The installer is a later slice, built on the
-packaging workflow.
+The first Arm run (run 47518374006, commit 6bd9cb3) passed from a cold cache
+in 25 minutes:
+
+- Rust host `aarch64-pc-windows-msvc`, with clang 22.1.8;
+- the app's 534 synthetic tests, including the Opus round trips, and the
+  executable checks, including the import check;
+- the Media Foundation camera-codec loopback;
+- both demo start-ups, each tracing `arch=aarch64`, with no Direct3D 12
+  fallback.
+
+The runner's only display adapter is Microsoft Hyper-V Video, so Direct3D 12
+drew without a GPU. This establishes that Heya builds natively and passes the
+synthetic suite and demo start-up on Windows 11 Arm64. It does not establish
+real Arm GPU drivers, audio or camera hardware, Windows 10 on Arm, or an
+Arm64 installer. The installer is a later slice, built on the packaging
+workflow.
 
 ## Changes made in this preparation
 
