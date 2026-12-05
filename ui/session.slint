@@ -48,6 +48,9 @@ export component SessionView inherits Rectangle {
     in property <string> error;
     in property <bool> blocked;
     in property <bool> can-relink;
+    // Saved chats can be read without a connection, so cancelling pairing
+    // works offline instead of leaving an empty window.
+    in property <bool> saved-chats;
     in property <image> qr;
     in property <int> seconds;
     callback connect();
@@ -116,7 +119,7 @@ export component SessionView inherits Rectangle {
                 }
 
                 status := Text {
-                    text: root.state == 0 ? @tr("Connect to WhatsApp") : root.state == 1 ? (root.waiting-key-store ? @tr("Waiting for the OS key store…") : @tr("Opening your saved session…")) : root.state == 2 ? @tr("Connecting…") : root.state == 3 ? @tr("Link your phone") : root.state == 4 ? @tr("Finishing pairing…") : root.state == 5 ? @tr("Connected to WhatsApp") : root.state == 6 ? @tr("Reconnecting…") : root.state == 7 ? @tr("Saving and disconnecting…") : root.state == 8 ? @tr("Disconnected") : @tr("Connection needs attention");
+                    text: root.state == 0 ? @tr("Connect to WhatsApp") : root.state == 1 ? (root.waiting-key-store ? @tr("Waiting for the OS key store…") : @tr("Opening your saved session…")) : root.state == 2 ? @tr("Connecting…") : root.state == 3 ? (root.saved-chats ? @tr("Link this computer again") : @tr("Link your phone")) : root.state == 4 ? @tr("Finishing pairing…") : root.state == 5 ? @tr("Connected to WhatsApp") : root.state == 6 ? @tr("Reconnecting…") : root.state == 7 ? @tr("Saving and disconnecting…") : root.state == 8 ? @tr("Disconnected") : @tr("Connection needs attention");
                     color: Theme.text;
                     font-size: 17px;
                     font-weight: 600;
@@ -157,6 +160,14 @@ export component SessionView inherits Rectangle {
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
+
+                    if root.saved-chats: relink-note := Text {
+                        text: @tr("This computer is not linked to WhatsApp. Scan with the same account to keep your saved chats, or work offline to read them without connecting.");
+                        color: Theme.secondary;
+                        font-size: Metrics.body;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
                 }
                 if root.state == 9: Text {
                     text: root.error;
@@ -180,7 +191,7 @@ export component SessionView inherits Rectangle {
                     horizontal-alignment: center;
                 }
                 action := SessionButton {
-                    label: root.can-relink ? @tr("Link again") : root.state == 7 ? @tr("Disconnecting…") : root.active ? (root.state == 5 ? @tr("Disconnect") : @tr("Cancel connection")) : @tr("Connect");
+                    label: root.can-relink ? @tr("Link again") : root.state == 7 ? @tr("Disconnecting…") : root.active ? (root.state == 5 ? @tr("Disconnect") : (root.state == 3 || root.state == 4) && root.saved-chats ? @tr("Work offline") : @tr("Cancel connection")) : @tr("Connect");
                     enabled: root.state != 7 && (!root.blocked || root.can-relink);
                     activated => { if root.can-relink { root.relink(); } else if root.active { root.disconnect(); } else { root.connect(); } }
                 }

@@ -1278,6 +1278,47 @@ mod tests {
         element(ui, "AccountDialog::confirm").invoke_accessible_default_action();
         assert_eq!(*requested.borrow_and_update(), Request::Logout);
         assert_eq!(ui.get_connection_state(), 7);
+
+        // A revoked device pairs again without asking
+        // (protocol::relinks_automatically). With saved chats, the code
+        // explains why and cancelling it works offline.
+        ui.set_archive_ready(true);
+        ui.set_chats(ModelRc::new(VecModel::from(vec![
+            crate::ui::ChatRow::default(),
+        ])));
+        ui.window().set_size(slint::LogicalSize::new(1200., 800.));
+        live_presentation::publish(ui, &pairing);
+        assert!(!ui.get_live_chat_view(), "the code replaces the chats");
+        let action = element(ui, "SessionView::action");
+        assert_eq!(action.accessible_label().unwrap(), "Work offline");
+        assert_eq!(
+            element(ui, "SessionView::status")
+                .accessible_label()
+                .unwrap(),
+            "Link this computer again"
+        );
+        let note = element(ui, "SessionView::relink-note");
+        assert!(
+            qr.absolute_position().y + qr.size().height <= note.absolute_position().y
+                && note.absolute_position().y + note.size().height <= action.absolute_position().y
+        );
+        live_presentation::publish(ui, &Snapshot::new(Phase::Pairing));
+        assert_eq!(action.accessible_label().unwrap(), "Work offline");
+        action.invoke_accessible_default_action();
+        assert_eq!(*requested.borrow_and_update(), Request::Disconnect);
+        assert_eq!(ui.get_connection_state(), 7);
+        assert!(ui.get_live_chat_view(), "saved chats return at once");
+        ui.set_chats(ModelRc::default());
+        ui.set_archive_ready(false);
+        ui.set_live_chat_view(false);
+        live_presentation::publish(ui, &pairing);
+        assert_eq!(
+            element(ui, "SessionView::action")
+                .accessible_label()
+                .unwrap(),
+            "Cancel connection",
+            "without saved chats there is nothing to read offline"
+        );
         ui.global::<crate::Theme>().set_dark(true);
         ui.set_demo_mode(true);
     }

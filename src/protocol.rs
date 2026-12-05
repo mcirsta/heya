@@ -181,6 +181,20 @@ fn requested(requests: &watch::Receiver<Request>) -> bool {
     requests.has_changed().is_ok() && requests.borrow().connects()
 }
 
+/// WhatsApp revoked this device, now or before this launch, while Heya was
+/// connecting or connected: link again at once, so the window shows a new QR
+/// code instead of an error. The revoked credentials are useless; the archive
+/// stays, and its account check still refuses a different account. Cancelling
+/// the code works offline. A deliberate unlink, a stop, or a failed relink
+/// never relinks.
+fn relinks_automatically(
+    result: Result<(), Failure>,
+    relinked: bool,
+    requests: &watch::Receiver<Request>,
+) -> bool {
+    result == Err(Failure::LoggedOut) && !relinked && requested(requests)
+}
+
 /// The name in the phone's Linked Devices list. WhatsApp keeps the name sent
 /// when the device is linked, so an existing link shows it after relinking.
 const DEVICE_NAME: &str = if cfg!(target_os = "linux") {
@@ -733,31 +747,39 @@ pub async fn run(
             continue;
         }
         let (files, archive) = prepared.as_ref().expect("prepared above");
-        let prepare_connection = async {
-            if relink {
-                reset_session(files.clone()).await?;
-                archive
-                    .set_needs_link(false)
+        let mut relink = relink;
+        let result = loop {
+            let prepare_connection = async {
+                if relink {
+                    reset_session(files.clone()).await?;
+                    archive
+                        .set_needs_link(false)
+                        .await
+                        .map_err(archive_failure)?;
+                } else if archive.needs_link().await.map_err(archive_failure)? {
+                    return Err(Failure::LoggedOut);
+                }
+                Ok(())
+            }
+            .await;
+            let result = match prepare_connection {
+                Ok(()) => {
+                    connect(
+                        &mut requests,
+                        &updates,
+                        files.clone(),
+                        archive.clone(),
+                        &services,
+                    )
                     .await
-                    .map_err(archive_failure)?;
-            } else if archive.needs_link().await.map_err(archive_failure)? {
-                return Err(Failure::LoggedOut);
+                }
+                Err(error) => Err(error),
+            };
+            if relinks_automatically(result, relink, &requests) {
+                relink = true;
+            } else {
+                break result;
             }
-            Ok(())
-        }
-        .await;
-        let result = match prepare_connection {
-            Ok(()) => {
-                connect(
-                    &mut requests,
-                    &updates,
-                    files.clone(),
-                    archive.clone(),
-                    &services,
-                )
-                .await
-            }
-            Err(error) => Err(error),
         };
         match result {
             Ok(()) => {
@@ -786,6 +808,53 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_revoked_connection_relinks_once_on_its_own() {
+        let (requests, receiver) = watch::channel(Request::Startup);
+        let revoked = Err(Failure::LoggedOut);
+        for request in [Request::Startup, Request::Connect] {
+            requests.send_replace(request);
+            assert!(
+                relinks_automatically(revoked, false, &receiver),
+                "{request:?}"
+            );
+            assert!(
+                !relinks_automatically(revoked, true, &receiver),
+                "a relink that is revoked again stops with the error"
+            );
+        }
+        for result in [
+            Ok(()),
+            Err(Failure::ArchiveIdentity),
+            Err(Failure::LogoutUnconfirmed),
+            Err(Failure::Protocol),
+            Err(Failure::QrExpired),
+        ] {
+            assert!(
+                !relinks_automatically(result, false, &receiver),
+                "{result:?}"
+            );
+        }
+        for request in [
+            Request::Logout,
+            Request::Disconnect,
+            Request::Idle,
+            Request::OpenOffline,
+        ] {
+            requests.send_replace(request);
+            assert!(
+                !relinks_automatically(revoked, false, &receiver),
+                "{request:?}"
+            );
+        }
+        requests.send_replace(Request::Startup);
+        drop(requests);
+        assert!(
+            !relinks_automatically(revoked, false, &receiver),
+            "closing Heya does not relink"
+        );
+    }
 
     #[test]
     fn new_links_name_the_platform_heya_runs_on() {

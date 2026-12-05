@@ -98,10 +98,15 @@ profile busy. Session connections still retain the owner until their work ends;
 mode conversion uses the same guard. A deterministic Unix test holds an inherited
 descriptor in a live child while checking release and reacquisition.
 
-Unlink and relink require an explicit confirmation in the UI. Unlink calls the
+Unlink and **Link again** require an explicit confirmation in the UI. Unlink calls the
 SDK's remote logout API and distinguishes confirmed removal from an uncertain
 result. Revocation is persisted in archive metadata to avoid repeatedly trying
-rejected credentials after restart. Relink uses the public transactional
+rejected credentials after restart. A connection that ends in revocation, or
+finds that mark, relinks once without asking (`protocol::relinks_automatically`),
+because the rejected credentials cannot be used again. A deliberate unlink, a
+stop request or a second revocation does not. The pairing screen then offers
+**Work offline**, which cancels pairing and keeps the saved chats readable.
+Relink uses the public transactional
 `SqliteDatabase::reset_device` API only after the old SDK store-release fence
 has completed. It leaves archive content, keys and phone identity intact; pairing
 a different account is rejected before ingestion. No session files are deleted

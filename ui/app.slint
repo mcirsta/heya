@@ -1508,6 +1508,7 @@ export component AppWindow inherits Window {
                 error: root.connection-error;
                 blocked: root.connection-blocked;
                 can-relink: root.connection-can-relink;
+                saved-chats: root.archive-ready && root.chats.length > 0;
                 qr: root.pairing-qr;
                 seconds: root.qr-seconds;
                 connect => { root.connect-account(); }

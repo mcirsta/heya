@@ -157,10 +157,14 @@ current encrypted storage until you change it. Downloads and backups are outside
 this setting. See [local storage choices and recovery](docs/local-storage.md).
 
 **Settings → Account → Unlink** asks for confirmation before requesting remote
-unlinking. It preserves saved chats. A revoked or successfully unlinked session
-offers **Link again**, also with confirmation; this replaces protocol credentials
-while preserving the encrypted archive and its account binding. Scan with the
-same WhatsApp account. An unconfirmed remote unlink is reported explicitly;
+unlinking. It preserves saved chats. Afterwards, **Link again** asks for
+confirmation too. If WhatsApp no longer accepts this computer, for example after
+it was removed from Linked devices on the phone, Heya shows a new QR code as soon
+as it connects; the old credentials cannot be used again. The same happens at
+the next connection after an unlink. Either way, Heya replaces only the protocol
+credentials and keeps the encrypted archive and its account binding. Scan with
+the same WhatsApp account, or choose **Work offline** to read your saved chats
+without connecting. An unconfirmed remote unlink is reported explicitly;
 reconnect or remove Heya from the phone's linked-device list.
 
 Heya names itself Heya (Linux), Heya (macOS) or Heya (Windows) when it links.
@@ -553,8 +557,9 @@ file permissions and the same process lock. A locked or unavailable keyring
 produces a retryable error;
 Heya never falls back to plaintext or replaces a missing key for an existing
 database. Only one process can open this account. Do not remove either database
-or its key independently. A revoked linked session is retained until an explicit
-**Link again** confirmation. An interrupted shutdown blocks reconnection until
+or its key independently. Revoked credentials are kept until Heya next connects
+or **Link again** is confirmed; either one replaces them through pairing. An
+interrupted shutdown blocks reconnection until
 Heya is restarted, so two protocol clients cannot share the same credential store.
 
 This pre-release storage change requires QR pairing again. The former `default`
