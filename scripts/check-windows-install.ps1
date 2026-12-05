@@ -6,10 +6,11 @@ user, and checks each step. For CI runners only.
 .DESCRIPTION
 This changes the machine it runs on: it installs Heya under
 %LOCALAPPDATA%\Programs\Heya, adds a Start-menu shortcut and an uninstall
-entry, writes synthetic marker files in Heya's data and settings folders, and
-then uninstalls Heya again. It refuses to run outside CI (CI=true) unless
--Force is given, and always refuses if Heya is already installed for this
-user. Opens no window and uses no account.
+entry, registers Heya for whatsapp: links during the upgrade, writes
+synthetic marker files in Heya's data and settings folders, and then
+uninstalls Heya again. It refuses to run outside CI (CI=true) unless -Force
+is given, and always refuses if Heya is already installed for this user or
+whatsapp: links already have a handler. Opens no window and uses no account.
 
 .PARAMETER Arch
 x64 or arm64; defaults to the host's architecture.
@@ -69,11 +70,19 @@ $dataDirs = (Join-Path $env:LOCALAPPDATA 'heya\Heya\data'), (Join-Path $env:APPD
 if ((Test-Path -LiteralPath $userKey) -or (Test-Path -LiteralPath $appDir)) {
     throw 'Heya is already installed for this user; this check would uninstall it'
 }
+# What the opt-in whatsapplinks task writes.
+$linkKeys = 'HKCU:\Software\Classes\whatsapp', 'HKCU:\Software\Classes\org.heya.Heya.whatsapp', 'HKCU:\Software\org.heya.Heya'
+function Test-Registered {
+    $null -ne (Get-ItemProperty -LiteralPath 'HKCU:\Software\RegisteredApplications' -Name 'Heya' -ErrorAction SilentlyContinue)
+}
+if (@($linkKeys | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0 -or (Test-Registered)) {
+    throw 'This user already has a whatsapp: link handler or Heya link registration; this check would replace it'
+}
 
-function Invoke-Setup([string] $Program, [string] $Log) {
-    $process = Start-Process -FilePath $Program -PassThru -ArgumentList @(
+function Invoke-Setup([string] $Program, [string] $Log, [string[]] $Extra = @()) {
+    $process = Start-Process -FilePath $Program -PassThru -ArgumentList (@(
         '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$Log`""
-    )
+    ) + $Extra)
     # Windows PowerShell reports ExitCode only if the handle was read.
     $null = $process.Handle
     if (-not $process.WaitForExit(300000)) {
@@ -118,6 +127,11 @@ try {
     foreach ($key in $machineKeys) {
         Assert-Check (-not (Test-Path -LiteralPath $key)) "nothing under $key"
     }
+    # Handling whatsapp: links is opt-in.
+    foreach ($key in $linkKeys) {
+        Assert-Check (-not (Test-Path -LiteralPath $key)) "a default install leaves $key alone"
+    }
+    Assert-Check (-not (Test-Registered)) 'a default install does not register Heya for links'
 
     # 3. The Start-menu shortcut starts heya.exe with Heya's AppUserModelID.
     Assert-Check (Test-Path -LiteralPath $shortcut -PathType Leaf) "$shortcut exists"
@@ -151,11 +165,20 @@ try {
         $mutex.Dispose()
     }
     Assert-Check ($code -ne 0) "setup refuses while org.heya.Heya.running exists (exit code $code)"
-    $code = Invoke-Setup $Installer (Join-Path $LogDir 'upgrade.log')
+    $code = Invoke-Setup $Installer (Join-Path $LogDir 'upgrade.log') '/TASKS=whatsapplinks'
     Assert-Check ($code -eq 0) "the upgrade exits 0 (exit code $code)"
     Assert-Check (Test-Path -LiteralPath $exe -PathType Leaf) 'heya.exe is still installed after the upgrade'
 
-    # 6. Uninstalling removes the app, shortcut and entry but keeps user data.
+    # 6. The upgrade chose the whatsapplinks task: whatsapp: links open the
+    # installed heya.exe, and Windows lists Heya as a handler for them.
+    $command = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\whatsapp\shell\open\command').'(default)'
+    Assert-Check ($command -eq "`"$exe`" -- `"%1`"") "whatsapp: links run $command"
+    $protocol = Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\whatsapp' -Name 'URL Protocol' -ErrorAction SilentlyContinue
+    Assert-Check ($null -ne $protocol) 'whatsapp is registered as a URL protocol'
+    $association = (Get-ItemProperty -LiteralPath 'HKCU:\Software\org.heya.Heya\Capabilities\URLAssociations').whatsapp
+    Assert-Check ($association -eq 'org.heya.Heya.whatsapp' -and (Test-Registered)) "Heya is listed as a whatsapp: handler ($association)"
+
+    # 7. Uninstalling removes the app, shortcut and entry but keeps user data.
     $markers = foreach ($dir in $dataDirs) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $marker = Join-Path $dir 'heya-install-check.synthetic'
@@ -172,6 +195,10 @@ try {
     Assert-Check (-not (Test-Path -LiteralPath $appDir)) "$appDir is removed"
     Assert-Check (-not (Test-Path -LiteralPath $shortcut)) "$shortcut is removed"
     Assert-Check (-not (Test-Path -LiteralPath $userKey)) 'the uninstall entry is removed'
+    foreach ($key in $linkKeys) {
+        Assert-Check (-not (Test-Path -LiteralPath $key)) "$key is removed"
+    }
+    Assert-Check (-not (Test-Registered)) 'the link handler registration is removed'
     foreach ($marker in $markers) {
         Assert-Check (Test-Path -LiteralPath $marker -PathType Leaf) "$marker is kept"
     }

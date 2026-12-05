@@ -113,6 +113,7 @@ where supported and generated PNG fallbacks otherwise. See
 Heya can open direct-chat `whatsapp:` links from other apps. On Linux use
 `python3 scripts/install-desktop.py --set-whatsapp-default`. In the installed
 macOS bundle choose **Settings → System → WhatsApp links → Make default**.
+In the Windows installer tick **Open WhatsApp links with Heya**.
 When a browser offers to open the app from a `wa.me` page, choose Heya.
 Heya lets you review the recipient and any linked text before opening the chat.
 The text fills an empty composer as a draft for you to send.

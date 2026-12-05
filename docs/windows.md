@@ -624,8 +624,15 @@ Inno Setup 6.3 or later).
 - Uninstalling keeps `%LOCALAPPDATA%\heya\Heya`, `%APPDATA%\heya\Heya\config`
   and the Credential Manager item `org.heya.Heya`/`master-v1`.
 - Unsigned. `/DArch=arm64` builds an Arm64 installer with the same AppId; the
-  x64 installer also runs on Windows 11 on Arm under emulation. The
-  `whatsapp:` link handler is not registered yet.
+  x64 installer also runs on Windows 11 on Arm under emulation.
+- Packaging slice 2: an opt-in task, *Open WhatsApp links with Heya*, is
+  unchecked by default, as on Linux and macOS. When chosen, it registers the
+  `whatsapp:` URL scheme in HKCU to run `"heya.exe" -- "%1"`, and a running
+  Heya takes the link over. It also registers Heya's `URLAssociations`
+  capability under `RegisteredApplications`, so Heya can be picked in
+  *Settings → Apps → Default apps* when another app already handles these
+  links. Windows keeps a user's existing choice. Uninstalling removes all of
+  it. To opt in later, run the installer again and tick the task.
 
 To build it locally, install [Inno Setup 6](https://jrsoftware.org/isdl.php)
 (the per-user install is found too, or set `ISCC` to `ISCC.exe`), then run
@@ -648,21 +655,25 @@ silent install (exit code, files, the HKCU entry and its `DisplayVersion`,
 nothing in HKLM, the shortcut's target and AppUserModelID), the installed
 `heya.exe --help` and PDF helper, that Setup fails while the script itself
 holds `org.heya.Heya.running` and the upgrade succeeds once it is released,
-and a silent uninstall that removes the program, shortcut and entry but keeps
-marker files in both data folders. The installer and its checksum are kept
+that the default install registers no link handler while the upgrade with
+`/TASKS=whatsapplinks` does, and a silent uninstall that removes the program,
+shortcut, entry and link registration but keeps marker files in both data
+folders. The installer and its checksum are kept
 for 14 days as `windows-x64-testing`; nothing is published. A signing step is
 in place and switched off.
 
 The first green run (run 47521804595, commit 5b85c3d) compiled the installer
-in 28 s, and every check above passed. Setup exited 1 while the mutex was
-held. The installer is 35 MB.
+in 28 s and passed every check above except the link checks, which came
+later. Setup exited 1 while the mutex was held. The installer is 35 MB.
 
 This establishes that the x64 installer installs, upgrades and uninstalls
 silently for one user on Windows Server 2025. It does not establish the
 interactive wizard, SmartScreen on a downloaded unsigned installer, signing,
 a client Windows 10 machine without the Visual C++ runtime installed (the
-import check covers that only statically), notifications, or a running Heya
-blocking Setup. The Arm64 installer is [phase 5](#phase-5-progress).
+import check covers that only statically), notifications, a running Heya
+blocking Setup, or a browser or another app actually opening a `whatsapp:`
+link in Heya (the owner's check: tick the task, then open a direct-chat link).
+The Arm64 installer is [phase 5](#phase-5-progress).
 
 ## Phase 5 progress
 

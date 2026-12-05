@@ -56,6 +56,8 @@ OutputBaseFilename=Heya-{#AppVersion}-windows-{#Arch}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; Tells Explorer when the whatsapplinks task adds or removes the link handler.
+ChangesAssociations=yes
 #ifdef Sign
 SignTool=heya
 #endif
@@ -73,6 +75,26 @@ Source: "{#StageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversio
 [Icons]
 ; Notifications identify Heya by this shortcut's AppUserModelID.
 Name: "{autoprograms}\Heya"; Filename: "{app}\heya.exe"; AppUserModelID: "org.heya.Heya"
+
+[Tasks]
+; Opt-in, as on Linux and macOS: Heya handles whatsapp: links only if chosen.
+Name: "whatsapplinks"; Description: "Open WhatsApp links with Heya"; Flags: unchecked
+
+[Registry]
+; The whatsapp: scheme opens heya.exe -- <link>; a running Heya takes it over.
+Root: HKCU; Subkey: "Software\Classes\whatsapp"; ValueType: string; ValueName: ""; ValueData: "URL:WhatsApp link"; Flags: uninsdeletekey; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\Classes\whatsapp"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\Classes\whatsapp\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\heya.exe"",0"; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\Classes\whatsapp\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\heya.exe"" -- ""%1"""; Tasks: whatsapplinks
+; Lists Heya under Settings > Default apps for WHATSAPP links, so it can be
+; chosen even when another app is already the default.
+Root: HKCU; Subkey: "Software\Classes\org.heya.Heya.whatsapp"; ValueType: string; ValueName: ""; ValueData: "WhatsApp link"; Flags: uninsdeletekey; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\Classes\org.heya.Heya.whatsapp\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\heya.exe"" -- ""%1"""; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\org.heya.Heya"; Flags: uninsdeletekeyifempty; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\org.heya.Heya\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Heya"; Flags: uninsdeletekey; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\org.heya.Heya\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Desktop chat client"; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\org.heya.Heya\Capabilities\URLAssociations"; ValueType: string; ValueName: "whatsapp"; ValueData: "org.heya.Heya.whatsapp"; Tasks: whatsapplinks
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Heya"; ValueData: "Software\org.heya.Heya\Capabilities"; Flags: uninsdeletevalue; Tasks: whatsapplinks
 
 [Run]
 Filename: "{app}\heya.exe"; Description: "Open Heya"; Flags: nowait postinstall skipifsilent
