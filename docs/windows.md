@@ -643,8 +643,8 @@ that chat both while Heya runs and after it has closed; the privacy switch
 hides the text.
 
 **Notification-area slice** (`src/windows_tray.rs`, 5 December 2026).
-- Settings → System → **Keep running when the window closes** (off by
-  default) puts Heya's icon in the notification area. Closing the window then
+- Settings → System → **Keep running when the window closes** (on by
+  default since 6 December 2026) puts Heya's icon in the notification area. Closing the window then
   hides it; Heya stays connected, keeps the archive current and still shows
   toasts. An incoming call brings the window back so it can be answered. The
   first time, a notification says Heya is still running. Without
@@ -653,8 +653,11 @@ hides the text.
 - The icon is Heya's, with the unread-chat count in its corner ("9+" above
   9), cut out from the teal so it stays readable. It turns grey while Heya is
   not connected. The tooltip gives the count and any connection problem
-  (connecting, offline, not linked), never names or message text. A click,
-  or Enter on the focused icon, brings the window back. If Explorer restarts,
+  (connecting, offline, not linked), never names or message text. A click
+  brings the window back. The icon uses the original callback format, in
+  which the shell reports mouse messages: switching to version 4
+  (`NIM_SETVERSION`) timed out on the owner's Windows 10 desktop, and the
+  icon then ignored every click. If Explorer restarts,
   the icon is added again.
 - Its menu: **Open Heya**; **Pause notifications** for 1 hour, for 8 hours,
   or until turned back on; and **Quit Heya**, which runs the usual shutdown.

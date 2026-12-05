@@ -21,7 +21,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::{
             LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
@@ -29,17 +29,17 @@ use windows::{
         UI::{
             Shell::{
                 NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
-                NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-                NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+                NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE,
+                NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
-                DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GetSystemMetrics, HICON,
-                LR_DEFAULTCOLOR, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
-                RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-                SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-                WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_USER, WNDCLASSW,
-                WS_OVERLAPPED,
+                DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos,
+                GetSystemMetrics, HICON, LR_DEFAULTCOLOR, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+                MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+                SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP, WM_NULL,
+                WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
             },
         },
     },
@@ -48,9 +48,6 @@ use windows::{
 
 /// The message the shell sends for clicks and keys on the icon.
 const CALLBACK: u32 = WM_APP + 1;
-/// NIN_SELECT and NIN_KEYSELECT: a click, or Enter or Space on the icon.
-const SELECT: u32 = WM_USER;
-const KEY_SELECT: u32 = WM_USER + 1;
 const ICON_ID: u32 = 1;
 
 const OPEN: usize = 1;
@@ -253,11 +250,6 @@ fn sync() {
                 // Explorer may not be running yet; TaskbarCreated retries.
                 return;
             }
-            if adding {
-                let mut data = data(window);
-                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
-            }
             Some(look)
         }
     };
@@ -459,13 +451,16 @@ unsafe extern "system" fn procedure(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == CALLBACK {
-        match lparam.0 as u32 & 0xffff {
-            SELECT | KEY_SELECT => act(OPEN),
-            WM_CONTEXTMENU => {
-                // Version 4 passes the anchor point in wParam.
-                let x = (wparam.0 & 0xffff) as u16 as i16 as i32;
-                let y = ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
-                if let Some(command) = menu(window, x, y) {
+        // The original callback format: lParam is the mouse message. The
+        // newer one (NIM_SETVERSION 4) timed out on a Windows 10 desktop and
+        // left the icon sending these anyway.
+        match lparam.0 as u32 {
+            WM_LBUTTONUP => act(OPEN),
+            WM_RBUTTONUP => {
+                let mut point = POINT::default();
+                if unsafe { GetCursorPos(&mut point) }.is_ok()
+                    && let Some(command) = menu(window, point.x, point.y)
+                {
                     act(command);
                 }
             }

@@ -70,7 +70,8 @@ impl Default for Preferences {
             send_receipts: true,
             notifications: true,
             notification_previews: true,
-            keep_running: false,
+            // Windows keeps Heya in the notification area by default.
+            keep_running: TRAY,
             start_at_login: false,
             tray_hint_shown: false,
             audio: Default::default(),
@@ -269,6 +270,8 @@ mod tests {
         save(&path, &settings).unwrap();
         assert!(!load(&path).unwrap().connect_automatically);
         assert!(!settings.change("connect_automatically", 2));
+        // Windows keeps Heya in the notification area unless switched off.
+        assert_eq!(Preferences::default().keep_running, TRAY);
         // Keeping Heya running and starting it at login need its tray icon.
         for key in ["keep_running", "start_at_login", "tray_hint_shown"] {
             assert_eq!(settings.change(key, 1), TRAY);
