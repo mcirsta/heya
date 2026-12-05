@@ -279,6 +279,8 @@ mod tests {
         for (text, expect_color) in [
             ("Latin 0123456789 # *", false),
             ("❤\u{fe0e}", false),
+            ("I ❤\u{fe0e} you", false),
+            ("✓ ☎\u{fe0e} ★", false),
             ("😟", true),
             ("❤️", true),
             ("👩🏽‍💻", true),
@@ -301,11 +303,8 @@ mod tests {
                             expect_color,
                             "{text:?}"
                         );
-                        // Known gap: Segoe UI has no ❤ and no text fallback
-                        // supplies it, so Windows draws a missing glyph.
-                        let known_missing = cfg!(windows) && text.contains('\u{fe0e}');
                         assert!(
-                            known_missing || glyphs.glyphs().all(|glyph| glyph.id != 0),
+                            glyphs.glyphs().all(|glyph| glyph.id != 0),
                             "missing glyph in {text:?}"
                         );
                         runs += 1;

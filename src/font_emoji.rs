@@ -36,6 +36,26 @@ pub fn register_bundled_font(collection: &mut fontique::Collection) {
         fontique::GenericFamily::Emoji,
         bundled.into_iter().chain(system),
     );
+    add_symbol_fallback(collection);
+}
+
+/// Segoe UI and Inter lack text-style symbols such as ❤︎ (U+2764 U+FE0E), and
+/// the system fallback does not supply them, so they drew as missing glyphs.
+/// Segoe UI Symbol follows the system's fallback for the scripts those
+/// symbols resolve to.
+#[cfg(windows)]
+fn add_symbol_fallback(collection: &mut fontique::Collection) {
+    let Some(symbol) = collection.family_id("Segoe UI Symbol") else {
+        return;
+    };
+    for script in [*b"Zyyy", *b"Latn"] {
+        let key = fontique::FallbackKey::new(fontique::Script::from_bytes(script), None);
+        let mut families: Vec<_> = collection.fallback_families(key).collect();
+        if !families.contains(&symbol) {
+            families.push(symbol);
+            collection.set_fallbacks(key, families.into_iter());
+        }
+    }
 }
 
 /// Inter, Heya's default text font, under the family name the theme uses

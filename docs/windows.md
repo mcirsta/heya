@@ -40,7 +40,7 @@ a time. The Gap column lists what is still unverified or missing.
 | PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, calls | WASAPI playback, recording and call audio; Opus through libopus ([Phase 2 progress](#phase-2-progress)) | Owner hardware probes and live checks |
 | Video | Media Foundation playback, posters and camera video calls ([Phase 3 progress](#phase-3-progress)) | Owner checks with a real camera and a phone |
-| Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
+| Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window |
 | Taskbar badge | Unread chats as an overlay icon ([Phase 4 progress](#phase-4-progress)) | Not yet seen on a real taskbar |
 | Notifications | Toasts for new messages in chats you are not reading, with an option to hide names and text ([Phase 4 progress](#phase-4-progress)) | Not yet seen with the installed build |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
@@ -1032,14 +1032,14 @@ it; later glyphs take well under a millisecond.
 | --- | --- |
 | `bundled_font_leads_the_windows_emoji_family` | The bundled font comes first in the emoji family, once, with Segoe UI Emoji kept behind it |
 | `retains_complete_sequences_and_rejects_missing_or_split_glyphs` | The picker offers flags, skin tones, ZWJ and Emoji 14 sequences, and rejects split or missing glyphs |
-| `emoji_fallback_does_not_replace_numbers_or_text_presentation` | With Segoe UI text, emoji, flags and keycaps use the bundled font; digits, `#`, `*` and text-style symbols do not |
+| `emoji_fallback_does_not_replace_numbers_or_text_presentation` | With Segoe UI text, emoji, flags and keycaps use the bundled font; digits, `#`, `*` and text-style symbols do not, and those symbols draw without missing glyphs, alone and inside Latin text |
 | `bundled_color_emoji_draws_in_color_inside_its_text_box` | On Skia's CPU surface at 1× and 2×, a picker emoji draws in color, about one em high and centred in its box; a flag in message text draws in color, 4/3 the height of the same flag in the emoji family, centred on the text ([Text](#text)) |
 
 The UI tests also lay out with the bundled font. Not yet checked: a native
 window on Direct3D 12, other display scales, and Windows releases other than
-21H2. Known gap with the System font: a symbol with a text-style selector,
-such as ❤ followed by U+FE0E, stays in the text font, and Segoe UI has no ❤,
-so it draws as a missing glyph. Inter, the default, has it.
+21H2. A symbol with a text-style selector, such as ❤ followed by U+FE0E, stays
+in the text font. Segoe UI has no ❤ and the system offers no fallback for it,
+so Heya appends Segoe UI Symbol to the fallback for common and Latin text.
 
 ## Known issues to address during bring-up
 
