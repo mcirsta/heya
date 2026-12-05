@@ -2,6 +2,8 @@
 //! get one; a platform backend shows them (Windows toasts so far). Chats come
 //! from the archive's unfiltered list, which omits locked chats, so those
 //! never notify.
+// The decisions are tested everywhere; only Windows shows notifications yet.
+#![cfg_attr(not(windows), allow(dead_code))]
 use crate::domain::{ChatId, ChatSummary, single_line_summary};
 use std::collections::HashMap;
 
@@ -9,7 +11,6 @@ use std::collections::HashMap;
 const PREVIEW_CHARS: usize = 200;
 /// Messages older than this before startup are backlog, never news. The
 /// margin allows for a computer clock that runs ahead of the sender's.
-#[cfg_attr(not(windows), allow(dead_code))]
 const STARTUP_MARGIN_SECONDS: i64 = 600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
