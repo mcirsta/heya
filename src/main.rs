@@ -339,6 +339,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
         windows_native::pdf_worker(&args);
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--heya-uninstall") {
+        windows_native::remove_pdf_container();
+        std::process::exit(0);
+    }
     if std::env::args().nth(1).as_deref() == Some("--heya-call-audio-worker") {
         call_audio::child_main();
     }

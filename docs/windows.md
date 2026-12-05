@@ -37,7 +37,7 @@ a time. The Gap column lists what is still unverified or missing.
 | Data paths | `%LOCALAPPDATA%\heya\Heya\data\default-v2`; settings in `%APPDATA%\heya\Heya\config` | None known |
 | File permissions | The storage directory has the protected access list of the user's DPAPI keys: the user, SYSTEM and Administrators ([Phase 1 progress](#phase-1-progress)) | None known |
 | Open/save/folder dialogs | `IFileOpenDialog`/`IFileSaveDialog` on an STA thread, modal to Heya ([Phase 1 progress](#phase-1-progress)) | Interactive check through Heya's window |
-| PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
+| PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | Real-world PDFs |
 | Audio, voice, calls | WASAPI playback, recording and call audio; Opus through libopus ([Phase 2 progress](#phase-2-progress)) | Owner hardware probes and live checks |
 | Video | Media Foundation playback, posters and camera video calls ([Phase 3 progress](#phase-3-progress)) | Owner checks with a real camera and a phone |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window |
@@ -907,8 +907,21 @@ run exits normally and no faults are recorded.
 
 **Isolation.** Each helper run is confined as follows:
 
-- Heya places the helper in a Job Object before sending any bytes. Closing
-  the job kills the helper, including after a Heya crash.
+- Heya starts the helper itself (`windows_native::spawn_pdf_helper`), suspended,
+  in an AppContainer without capabilities, so it has no network and cannot
+  read the user's files, which grant AppContainers nothing. Only its two pipe
+  ends are inherited. std cannot set the AppContainer attribute on stable
+  Rust, hence the direct CreateProcessW call.
+- The container (`Heya.PdfPreview`) is registered for the user on first use:
+  a mapping under HKCU and an empty folder in `AppData\Local\Packages`. The
+  uninstaller removes both (`heya.exe --heya-uninstall`). Heya also grants the
+  container read and run access to its own executable, which a per-user
+  install or build directory does not give AppContainers; Program Files does.
+- The helper is placed in a Job Object before it runs. Closing the job kills
+  the helper, including after a Heya crash.
+- While CreateProcessW runs, the two pipe ends are inheritable, so a media
+  helper that std starts at that instant could also inherit them. That PDF
+  exchange then waits for its timeout and fails; nothing else leaks.
 - The job limits it to 512 MiB of memory and 5 s of CPU (the Linux sandbox
   values) and one active process, and blocks the desktop, clipboard and
   other windows.
@@ -924,6 +937,7 @@ run exits normally and no faults are recorded.
 | `actual_pdf_renders_first_page_at_card_resolution_without_plaintext_files` | Portrait, landscape and rotated fixtures produce 768×320 strips with text, one-pixel rules and no lower-page content; the archive and presenter retain them; non-PDF, oversized and corrupt input fail |
 | `windows_helper_jobs_block_child_processes_and_runaway_cpu` | A confined helper cannot start another process; a busy loop stops at the CPU limit |
 | `the_windows_pdf_helper_cannot_write_user_files_after_dropping_integrity` | After lowering itself, the helper cannot write in the user's temp directory |
+| `the_windows_pdf_helper_cannot_read_user_files_or_reach_the_network` | A contained child cannot read a file in the user's temp directory or connect to a listener on 127.0.0.1 |
 | `actual_pdfs_yield_both_thumbnails_at_whatsapp_web_sizes` | An outgoing portrait, landscape or rotated PDF yields a 360×480 or 480×360 page with ink, its page count, and an embedded JPEG under 1,300 bytes |
 | `invalid_and_cancelled_pdfs_yield_no_thumbnails` | Non-PDF and corrupt input give no thumbnail; cancellation stops the helper |
 | `the_real_helper_renders_any_page_sharply_and_counts_pages` | The viewer gets the page count, page one scaled up to 1200×1600, page two (the red page) at 600×800, and failures for a missing page and an oversized edge |
@@ -945,8 +959,8 @@ without a click. The platforms differ in what a compromised parser could do:
 | Parser | Poppler `pdftoppm` | Quartz (CoreGraphics) | Windows PDF engine on WARP |
 | Separate process, timeout, output bound | Yes | Yes | Yes |
 | Memory and CPU limits | 512 MiB, 5 s (`prlimit`) | None | 512 MiB, 5 s (Job Object) |
-| Read user files and Heya's data | No (bubblewrap mounts only `/usr`, `/lib`, fonts) | **Yes** | **Yes** (Low integrity blocks writes, not reads) |
-| Network | No (`--unshare-all`) | **Yes** | **Yes** |
+| Read user files and Heya's data | No (bubblewrap mounts only `/usr`, `/lib`, fonts) | **Yes** | No (AppContainer) |
+| Network | No (`--unshare-all`) | **Yes** | No (AppContainer without capabilities) |
 | Write user files | No | **Yes** | No |
 | Start other processes | Yes, inside the sandbox | **Yes** | No |
 | Kernel attack surface | No seccomp filter | Not reduced | Not reduced |
@@ -955,8 +969,7 @@ macOS is the gap. The helper runs with full user rights, as
 [docs/macos.md](macos.md) states ("not an App Sandbox or XPC service"), and
 CoreGraphics' PDF decoders have been exploited without a click (FORCEDENTRY).
 A restrictive Seatbelt profile or an XPC service, plus resource limits, should
-be added. On Windows, an AppContainer would add the missing read and network
-restrictions. On Linux, a seccomp filter would narrow the kernel surface.
+be added. On Linux, a seccomp filter would narrow the kernel surface.
 
 ## Text
 
@@ -1102,7 +1115,7 @@ addressed.
 5. **Helper lifetime.** tokio's `kill_on_drop` covers cancellation, but not a
    crashed parent. Done on 5 December 2026: every media, audio, video and
    call helper joins one kill-on-close job right after it starts (the PDF
-   helper already had its own), so it ends with Heya however Heya ends. The
+   helper has its own, joined before it runs), so it ends with Heya however Heya ends. The
    job sets no UI limits, so it nests in a terminal's or cargo's job. The
    storage restart's successor is deliberately left out. A test terminates a
    parent with two helpers that never read stdin and checks that both end;

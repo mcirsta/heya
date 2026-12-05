@@ -7,11 +7,24 @@
 
 use crate::document_previews::{HEIGHT, MAX_BYTES, WIDTH};
 use image::{ImageFormat, RgbImage};
+use std::{
+    ffi::{OsStr, OsString, c_void},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
+    ptr::null_mut,
+    sync::OnceLock,
+};
 use windows::{
     Data::Pdf::{PdfDocument, PdfPage},
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HMODULE},
+        Foundation::{
+            CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL, HMODULE, LocalFree,
+            SetHandleInformation,
+        },
         Graphics::{
             Direct2D::{
                 Common::{
@@ -31,10 +44,21 @@ use windows::{
             Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIAdapter, IDXGIDevice},
         },
         Security::{
-            CreateWellKnownSid, GetLengthSid, PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
-            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-            TokenIntegrityLevel, WinLowLabelSid,
+            Authorization::{
+                EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+                SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+                TRUSTEE_W,
+            },
+            CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetLengthSid,
+            Isolation::{
+                CreateAppContainerProfile, DeleteAppContainerProfile,
+                DeriveAppContainerSidFromAppContainerName,
+            },
+            NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+            SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
         },
+        Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ},
         System::{
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -48,11 +72,20 @@ use windows::{
                 JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
                 SetInformationJobObject,
             },
-            Threading::{GetCurrentProcess, OpenProcessToken},
+            Pipes::CreatePipe,
+            Threading::{
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+                DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+                GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+                LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+                STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+                WaitForSingleObject,
+            },
             WinRT::Pdf::{PDF_RENDER_PARAMS, PdfCreateRenderer},
         },
     },
-    core::{IUnknown, Interface, PCWSTR},
+    core::{HSTRING, IUnknown, Interface, PCWSTR, PWSTR},
 };
 
 #[cfg(test)]
@@ -110,11 +143,307 @@ pub fn tie_helper_to_heya(child: &tokio::process::Child) {
     }
 }
 
+/// The AppContainer every PDF helper runs in. It is derived from the name, so
+/// nothing is registered with Windows. It has no capabilities: no network, and
+/// no access to the user's files, which grant nothing to AppContainers.
+const PDF_CONTAINER: PCWSTR = windows::core::w!("Heya.PdfPreview");
+
+fn pdf_container() -> Option<PSID> {
+    // Freed never: one SID for the whole run.
+    static SID: OnceLock<Option<usize>> = OnceLock::new();
+    SID.get_or_init(|| unsafe {
+        CreateAppContainerProfile(
+            PDF_CONTAINER,
+            windows::core::w!("Heya PDF previews"),
+            windows::core::w!("Renders PDF previews for Heya without network or file access"),
+            None,
+        )
+        .or_else(|_| DeriveAppContainerSidFromAppContainerName(PDF_CONTAINER))
+        .ok()
+        .map(|sid| sid.0 as usize)
+    })
+    .map(|sid| PSID(sid as *mut c_void))
+}
+
+/// Run by the uninstaller: unregisters the container and deletes its empty
+/// folder under `AppData\Local\Packages`.
+pub fn remove_pdf_container() {
+    let _ = unsafe { DeleteAppContainerProfile(PDF_CONTAINER) };
+}
+
+/// Lets the container read and run Heya's own executable. Windows grants
+/// AppContainers access to its own folders and Program Files, but not to a
+/// per-user install or a build directory. Best effort, once per run.
+fn allow_container_to_run(program: &Path, sid: PSID) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    if std::env::current_exe().ok().as_deref() != Some(program) {
+        return;
+    }
+    DONE.get_or_init(|| unsafe {
+        let path = HSTRING::from(program.as_os_str());
+        let (mut dacl, mut descriptor) = (null_mut(), PSECURITY_DESCRIPTOR::default());
+        if GetNamedSecurityInfoW(
+            &path,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut descriptor,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let grant = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: PWSTR(sid.0.cast()),
+                ..Default::default()
+            },
+        };
+        let mut updated = null_mut();
+        if SetEntriesInAclW(Some(&[grant]), Some(dacl), &mut updated).is_ok() {
+            let _ = SetNamedSecurityInfoW(
+                &path,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(updated),
+                None,
+            );
+            let _ = LocalFree(Some(HLOCAL(updated.cast())));
+        }
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    });
+}
+
+/// A started PDF helper. Its pipes are plain blocking files.
+pub struct PdfHelper {
+    stdin: std::fs::File,
+    output: std::fs::File,
+    process: OwnedHandle,
+}
+
+impl PdfHelper {
+    /// Sends the PDF, reads at most `limit + 1` bytes of output and waits for
+    /// the helper to exit. Blocking: the caller's timeout closes the job,
+    /// which ends the helper and with it every pending read and write.
+    pub fn exchange(self, bytes: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Write};
+        let Self {
+            mut stdin,
+            output,
+            process,
+        } = self;
+        let mut image = Vec::new();
+        std::thread::scope(|scope| {
+            // EOF on stdin tells the helper the PDF is complete.
+            scope.spawn(move || {
+                let _ = stdin.write_all(bytes);
+            });
+            output.take(limit as u64 + 1).read_to_end(&mut image)
+        })?;
+        let mut code = 1;
+        unsafe {
+            WaitForSingleObject(HANDLE(process.as_raw_handle()), INFINITE);
+            GetExitCodeProcess(HANDLE(process.as_raw_handle()), &mut code)?;
+        }
+        if code != 0 {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        Ok(image)
+    }
+}
+
+/// Starts `program` in the PDF AppContainer, inside its job, before it can
+/// run any code. Its stdin is a pipe; its stdout, or its stderr when
+/// `output_on_stderr`, is the other. `env` is added to Heya's environment.
+///
+/// std cannot pass the AppContainer attribute on stable Rust, so this calls
+/// CreateProcessW itself. Only the two pipe ends are inherited. While the call
+/// runs they are inheritable, so another helper started at that moment by
+/// std could inherit them too; the timeout then ends that exchange.
+pub fn spawn_pdf_helper(
+    program: &OsStr,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    output_on_stderr: bool,
+) -> std::io::Result<(PdfJob, PdfHelper)> {
+    let sid = pdf_container().ok_or(std::io::ErrorKind::Unsupported)?;
+    allow_container_to_run(Path::new(program), sid);
+    let (stdin_read, stdin_write) = pipe()?;
+    let (output_read, output_write) = pipe()?;
+    for parent in [&stdin_write, &output_read] {
+        unsafe {
+            SetHandleInformation(
+                HANDLE(parent.as_raw_handle()),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAGS(0),
+            )?;
+        }
+    }
+    let inherited = [
+        HANDLE(stdin_read.as_raw_handle()),
+        HANDLE(output_write.as_raw_handle()),
+    ];
+    let mut command_line: Vec<u16> = std::iter::once(program)
+        .chain(args.iter().map(OsString::as_os_str))
+        .map(quote)
+        .collect::<Vec<_>>()
+        .join(OsStr::new(" "))
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let environment: Option<Vec<u16>> = (!env.is_empty()).then(|| {
+        let mut block = Vec::new();
+        for (key, value) in std::env::vars_os()
+            .filter(|(key, _)| !env.iter().any(|(added, _)| added.eq_ignore_ascii_case(key)))
+            .chain(env.iter().cloned())
+        {
+            block.extend(key.encode_wide());
+            block.push(u16::from(b'='));
+            block.extend(value.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    });
+    unsafe {
+        let mut capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: sid,
+            ..Default::default()
+        };
+        let mut size = 0;
+        let _ = InitializeProcThreadAttributeList(None, 2, None, &mut size);
+        // usize storage keeps the opaque list pointer-aligned.
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+        InitializeProcThreadAttributeList(Some(list), 2, None, &mut size)?;
+        let attributes = UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+            Some((&raw mut capabilities).cast()),
+            size_of::<SECURITY_CAPABILITIES>(),
+            None,
+            None,
+        )
+        .and_then(|()| {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(inherited.as_ptr().cast()),
+                size_of_val(&inherited),
+                None,
+                None,
+            )
+        });
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = inherited[0];
+        if output_on_stderr {
+            startup.StartupInfo.hStdError = inherited[1];
+        } else {
+            startup.StartupInfo.hStdOutput = inherited[1];
+        }
+        startup.lpAttributeList = list;
+        let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
+        if environment.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let mut process = PROCESS_INFORMATION::default();
+        let created = attributes.and_then(|()| {
+            CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(command_line.as_mut_ptr())),
+                None,
+                None,
+                true,
+                flags,
+                environment.as_ref().map(|block| block.as_ptr().cast()),
+                PCWSTR::null(),
+                &startup.StartupInfo,
+                &mut process,
+            )
+        });
+        DeleteProcThreadAttributeList(list);
+        created?;
+        let thread = OwnedHandle::from_raw_handle(process.hThread.0);
+        let child = OwnedHandle::from_raw_handle(process.hProcess.0);
+        // Confined before its first instruction runs.
+        let Some(job) = confine_pdf_worker(HANDLE(child.as_raw_handle())) else {
+            let _ = TerminateProcess(HANDLE(child.as_raw_handle()), 1);
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        };
+        ResumeThread(HANDLE(thread.as_raw_handle()));
+        Ok((
+            job,
+            PdfHelper {
+                stdin: stdin_write.into(),
+                output: output_read.into(),
+                process: child,
+            },
+        ))
+    }
+}
+
+fn pipe() -> std::io::Result<(OwnedHandle, OwnedHandle)> {
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: true.into(),
+    };
+    let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+    unsafe {
+        CreatePipe(&mut read, &mut write, Some(&attributes), 0)?;
+        Ok((
+            OwnedHandle::from_raw_handle(read.0),
+            OwnedHandle::from_raw_handle(write.0),
+        ))
+    }
+}
+
+/// Quotes one argument the way the C runtime and std split command lines.
+fn quote(argument: &OsStr) -> OsString {
+    let text = argument.to_string_lossy();
+    if !text.is_empty() && !text.contains([' ', '\t', '"']) {
+        return argument.to_owned();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for c in text.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        if c != '\\' {
+            quoted.push(c);
+        } else {
+            quoted.push('\\');
+        }
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes));
+    quoted.push('"');
+    quoted.into()
+}
+
 /// The Linux sandbox's limits (512 MiB, 5 s CPU), no child processes and no
-/// access to the desktop, clipboard or other processes' windows. Called before
-/// any PDF bytes are written: the helper parses nothing until stdin arrives.
-pub fn confine_pdf_worker(child: &tokio::process::Child) -> Option<PdfJob> {
-    let process = HANDLE(child.raw_handle()?);
+/// access to the desktop, clipboard or other processes' windows. Called while
+/// the helper is still suspended.
+fn confine_pdf_worker(process: HANDLE) -> Option<PdfJob> {
     unsafe {
         let job = PdfJob(CreateJobObjectW(None, PCWSTR::null()).ok()?);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();

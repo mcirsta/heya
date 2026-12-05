@@ -4,11 +4,12 @@
 use crate::document_previews::MAX_BYTES;
 #[cfg(any(not(any(target_os = "macos", windows)), test))]
 use crate::document_previews::{HEIGHT, WIDTH};
-use std::{process::Stdio, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
+#[cfg(not(windows))]
+use std::process::Stdio;
+use std::{sync::Arc, time::Duration};
+#[cfg(not(windows))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 
 pub const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 /// Longest edge of an outgoing document's thumbnail, as WhatsApp Web sends it.
@@ -313,6 +314,38 @@ fn page_count(info: &[u8]) -> Option<u32> {
         .filter(|n| *n > 0)
 }
 
+/// Windows starts the helper itself, suspended, in an AppContainer and a job
+/// (windows_native::spawn_pdf_helper). Closing the job on timeout or
+/// cancellation ends the helper and the blocking exchange with it.
+#[cfg(windows)]
+async fn run(
+    command: Command,
+    bytes: impl AsRef<[u8]> + Send + 'static,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let command = command.as_std();
+    let args: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
+    let env: Vec<_> = command
+        .get_envs()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+        .collect();
+    // The libtest child writes PNG to stderr so its stdout banners cannot
+    // enter the image stream. Production helpers use stdout exclusively.
+    let (job, helper) =
+        crate::windows_native::spawn_pdf_helper(command.get_program(), &args, &env, cfg!(test))
+            .map_err(|_| Error::Unavailable)?;
+    let exchange = tokio::task::spawn_blocking(move || helper.exchange(bytes.as_ref(), limit));
+    let result = match tokio::time::timeout(timeout, exchange).await {
+        Err(_) => Err(Error::Timeout),
+        Ok(Ok(Ok(image))) if !image.is_empty() && image.len() <= limit => Ok(image),
+        Ok(_) => Err(Error::Failed),
+    };
+    drop(job);
+    result
+}
+
+#[cfg(not(windows))]
 async fn run(
     mut command: Command,
     bytes: impl AsRef<[u8]> + Send + 'static,
@@ -320,27 +353,21 @@ async fn run(
     limit: usize,
 ) -> Result<Vec<u8>, Error> {
     command.stdin(Stdio::piped()).kill_on_drop(true);
-    #[cfg(all(any(target_os = "macos", windows), test))]
+    #[cfg(all(target_os = "macos", test))]
     command.stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(not(all(any(target_os = "macos", windows), test)))]
+    #[cfg(not(all(target_os = "macos", test)))]
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| Error::Unavailable)?;
-    // Confine the helper before writing any PDF bytes; it parses only after stdin.
-    #[cfg(windows)]
-    let Some(_job) = crate::windows_native::confine_pdf_worker(&child) else {
-        let _ = child.kill().await;
-        return Err(Error::Unavailable);
-    };
     let mut input = child.stdin.take().ok_or(Error::Failed)?;
     // The libtest child writes PNG to stderr so its stdout banners cannot
     // enter the image stream. Production helpers use stdout exclusively.
-    #[cfg(all(any(target_os = "macos", windows), test))]
+    #[cfg(all(target_os = "macos", test))]
     let mut output = child
         .stderr
         .take()
         .ok_or(Error::Failed)?
         .take((limit + 1) as u64);
-    #[cfg(not(all(any(target_os = "macos", windows), test)))]
+    #[cfg(not(all(target_os = "macos", test)))]
     let mut output = child
         .stdout
         .take()

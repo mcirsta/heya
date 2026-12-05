@@ -54,6 +54,56 @@ fn the_windows_pdf_helper_cannot_write_user_files_after_dropping_integrity() {
     assert!(!target.exists());
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess fixture, invoked only by the AppContainer regression"]
+fn contained_child() {
+    if let (Some(file), Ok(port)) = (
+        std::env::var_os("HEYA_TEST_CONTAINED_FILE"),
+        std::env::var("HEYA_TEST_CONTAINED_PORT"),
+    ) {
+        let read = std::fs::read(file).is_err();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().unwrap()));
+        let connect =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_err();
+        eprint!("read blocked {read}, connect blocked {connect}");
+        std::process::exit(0);
+    }
+}
+
+/// The helper runs in an AppContainer without capabilities: it cannot read a
+/// file in the user's temp directory or reach a local listener.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_pdf_helper_cannot_read_user_files_or_reach_the_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("container-probe");
+    std::fs::write(&file, b"synthetic").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "pdf_preview::tests::contained_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HEYA_TEST_CONTAINED_FILE", &file)
+        .env(
+            "HEYA_TEST_CONTAINED_PORT",
+            listener.local_addr().unwrap().port().to_string(),
+        );
+    let report = run(child, Vec::new(), Duration::from_secs(30), 256)
+        .await
+        .expect("the contained child must start and report");
+    assert_eq!(
+        String::from_utf8_lossy(&report),
+        "read blocked true, connect blocked true"
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err());
+}
+
 /// Each helper runs alone in a Job Object: it cannot start another process,
 /// and a runaway helper is stopped by the 5 s CPU limit, not only the timeout.
 #[cfg(windows)]
