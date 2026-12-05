@@ -234,6 +234,8 @@ fn lock_directory(directory: &Path) -> Result<DirectoryLock, Failure> {
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .map_err(|_| Failure::DataDirectory)?;
     }
+    #[cfg(windows)]
+    crate::windows_files::restrict_to_user(directory).map_err(|_| Failure::DataDirectory)?;
     let lock = private_file(&directory.join("session.lock"))?;
     lock.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => Failure::AlreadyRunning,
@@ -649,6 +651,12 @@ pub(crate) mod tests {
                 fs::metadata(&files.path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+        #[cfg(windows)]
+        {
+            use crate::windows_files::tests::{dacl, entries};
+            assert!(dacl(temp.path()).starts_with("D:P"));
+            assert_eq!(entries(&dacl(&files.path)).len(), 3);
         }
         drop(files);
         drop(prepare_at(temp.path(), &vault).unwrap());
