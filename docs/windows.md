@@ -1,14 +1,15 @@
 # Windows port preparation
 
-Status on 2 November 2026: **the Windows build, strict lint and synthetic
-tests pass on the development machine** (see [Phase 0 results](#phase-0-results)).
-The demo has not been started yet, and no live account has been used. This
-document began as a code-reading analysis at commit `091e495`; the table of
-expected behavior below is still from that reading unless a result says
-otherwise.
+Status on 5 December 2026: **the work of every phase is in place, and CI
+passes on x64 and Arm64**. CI covers the build, strict lint, the synthetic
+tests, demo start-up, and installing, upgrading and uninstalling both
+installers ([phased plan](#phased-plan)). The owner's live-account and
+hardware checks listed under each phase are still open. This document began as
+a code-reading analysis at commit `091e495`. The progress sections record what
+each phase changed and what it established.
 
-Windows is an active target, starting at Windows 10 on x64; ARM64 is
-[phase 5](#phased-plan). It follows the macOS approach: Rust and Slint
+Windows is an active target, starting at Windows 10 on x64; Arm64 is
+[phase 5](#phase-5-progress). It follows the macOS approach: Rust and Slint
 everywhere, and native platform services behind the existing `cfg`-gated
 adapters. Linux and macOS behavior must not change. Every Windows adaptation
 stays scoped to `target_os = "windows"`.
@@ -24,26 +25,24 @@ already inside `#[cfg(unix)]`, and the upload reader already has a Windows
 `seek_read` path. `Cargo.toml` already selects keyring's `windows-native`
 backend.
 
-A Windows build is therefore expected to compile into a text-only client:
-live pairing, archive and messaging work, while dialogs, PDF rendering, audio,
-video, calls and the badge report themselves unavailable. This is roughly
-Linux with `--no-default-features` and no file chooser. The expectation is
-unverified.
+The first Windows build was therefore a text-only client, with the other
+services reporting themselves unavailable. The phases then added them one at
+a time. The Gap column lists what is still unverified or missing.
 
-| Area | Windows today (code reading) | Gap |
+| Area | Windows today | Gap |
 | --- | --- | --- |
 | Window, input, clipboard, drops | winit Win32 through Slint; arboard's Windows backend, including `CF_HDROP` file lists | Verify IME, Explorer drops, clipboard images with alpha |
 | Rendering | Skia over Direct3D 12 through wgpu, with Skia CPU fallback (changed below) | Verify on real GPUs and on the WARP/basic display adapter |
-| Encrypted storage | SQLCipher with a Windows CNG crypto provider ([below](#sqlcipher-without-openssl)); Credential Manager through keyring | Opt-in keyring test; storage-change restart race (below) |
+| Encrypted storage | SQLCipher with a Windows CNG crypto provider ([below](#sqlcipher-without-openssl)); Credential Manager through keyring | Persistence across sign-out |
 | Data paths | `%LOCALAPPDATA%\heya\Heya\data\default-v2`; settings in `%APPDATA%\heya\Heya\config` | None known |
-| File permissions | Unix `0600`/`0700` steps skipped; files inherit the profile ACL | Consider an explicit owner-only DACL, mainly for unencrypted storage |
+| File permissions | The storage directory has the protected access list of the user's DPAPI keys: the user, SYSTEM and Administrators ([Phase 1 progress](#phase-1-progress)) | None known |
 | Open/save/folder dialogs | `IFileOpenDialog`/`IFileSaveDialog` on an STA thread, modal to Heya ([Phase 1 progress](#phase-1-progress)) | Interactive check through Heya's window |
 | PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, calls | WASAPI playback, recording and call audio; Opus through libopus ([Phase 2 progress](#phase-2-progress)) | Owner hardware probes and live checks |
 | Video | Media Foundation playback, posters and camera video calls ([Phase 3 progress](#phase-3-progress)) | Owner checks with a real camera and a phone |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | Unread chats as an overlay icon ([Phase 4 progress](#phase-4-progress)) | Not yet seen on a real taskbar |
-| Notifications | Toasts for new messages in chats you are not reading, with an option to hide names and text ([Phase 4 progress](#phase-4-progress)) | Not yet seen; needs the installed Start-menu shortcut |
+| Notifications | Toasts for new messages in chats you are not reading, with an option to hide names and text ([Phase 4 progress](#phase-4-progress)) | Not yet seen with the installed build; a click after Heya has closed does nothing |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
 | Accessibility | Bridge disabled in the pinned Slint snapshot | Same as Linux and macOS |
 
@@ -233,6 +232,21 @@ strict Clippy:
   path component are refused for uploads and the startup log, downloads
   compare file IDs, renames retry briefly past scanners, and helpers end with
   Heya. Details and limits are under known issues 2 to 5.
+- **Storage access list** (5 December 2026, `windows_files::restrict_to_user`):
+  in place of Unix `0700`, the storage directory gets the access list Windows
+  gives the user's DPAPI keys and saved credentials. That list is protected
+  from the profile's own and grants full control to the user, SYSTEM and
+  Administrators, and every file and folder inside inherits it. The profile's
+  list can carry grants other software added. On this machine, an
+  AppContainer package has full control of all of `AppData\Local`, so a new
+  storage directory would have let that app read the archive, unencrypted or
+  not. The first start after an upgrade rewrites the lists of the existing
+  files once. A list that is already protected, for example one the user
+  edited, is kept. As with `0700`, administrators keep access. A test gives
+  a synthetic profile an extra Users grant: after the call, existing and new
+  files and folders inside carry only the three inherited entries, and a
+  second call keeps an edited list. The storage test checks that a prepared
+  session database inherits it.
 
 The real dialogs have been built and linted, and an opt-in test
 (`cancelling_closes_real_dialogs`, ignored by default because it opens
@@ -648,8 +662,13 @@ C++ runtime, or one of the three shipped runtime DLLs. Delay-loaded DLLs
 (Media Foundation) may be absent, but must not be runtime DLLs.
 
 `.github/workflows/windows-package.yml` runs on `windows-2025`: a release
-build, the release-only executable checks, packaging, then
-`scripts/check-windows-install.ps1`. That script refuses to run outside CI
+build, packaging, the release-only executable checks on the staged
+`heya.exe` (through `HEYA_CHECK_EXE`), then
+`scripts/check-windows-install.ps1`. The checks come after packaging because
+building the test turns on dev-dependency features (Slint's testing backend
+among them) and rebuilds `target\release\heya.exe`. Until 5 December 2026 they
+ran first, so the installers built in CI shipped that test build. On the Arm
+runner the rebuild took 11 of the job's 31 minutes. That script refuses to run outside CI
 without `-Force`, and refuses if Heya is already installed. It checks a
 silent install (exit code, files, the HKCU entry and its `DisplayVersion`,
 nothing in HKLM, the shortcut's target and AppUserModelID), the installed
@@ -665,6 +684,9 @@ in place and switched off.
 The first green run (run 47521804595, commit 5b85c3d) compiled the installer
 in 28 s and passed every check above except the link checks, which came
 later. Setup exited 1 while the mutex was held. The installer is 35 MB.
+Run 47526007818 (commit 1e7bec2) passed the link checks too, on both
+architectures. A default install leaves `whatsapp:` alone, the upgrade with
+the task registers it, and uninstalling removes it.
 
 This establishes that the x64 installer installs, upgrades and uninstalls
 silently for one user on Windows Server 2025. It does not establish the
@@ -726,6 +748,15 @@ install, upgrade and uninstall checks. The Arm64 installer
 redist folder and shares the x64 installer's AppId, so either replaces the
 other. It is kept for 14 days as `windows-arm64-testing`. The x64 installer
 still installs on Windows 11 on Arm, where it runs under emulation.
+
+The first Arm64 installer run (run 47524558406, commit 966094b) passed every
+install, upgrade and uninstall check. Setup exited 1 while the mutex was held,
+`vcruntime140_1.dll` was staged from the Arm64 redist folder too, and the
+installed PDF helper counted the fixture's pages. The cold release build took
+16 minutes, and ISCC compiled the installer in 28 s. The next run, on commit
+1e7bec2, also passed the `whatsapp:` link checks on Arm64. Both runs packaged
+the test build described under phase 4. Not established: the interactive
+wizard, SmartScreen, or an install on Arm hardware.
 
 ## Changes made in this preparation
 
@@ -992,7 +1023,8 @@ so it draws as a missing glyph. Inter, the default, has it.
 
 ## Known issues to address during bring-up
 
-Found by code reading; none has been reproduced yet.
+Found by code reading; none has been reproduced yet. All eight are now
+addressed.
 
 1. **Storage-change restart race.** On Unix the restart `exec`s; on Windows
    it `spawn`s a child ([main.rs:512](../src/main.rs#L512)-[526](../src/main.rs#L526))
@@ -1000,8 +1032,11 @@ Found by code reading; none has been reproduced yet.
    `session.lock` immediately ([storage.rs:238](../src/storage.rs#L238)), and
    pooled SQLite connections can close asynchronously after drop
    ([protocol.rs:1148](../src/protocol.rs#L1148)). Expect intermittent
-   `AlreadyRunning` or sharing violations. Pass the parent PID and wait for it
-   to exit, with a time limit, before opening storage.
+   `AlreadyRunning` or sharing violations. Done on 2 November 2026
+   (`storage_mode.rs`): conversion only runs in the freshly restarted process,
+   so it retries a held lock every 50 ms for up to 10 s instead of passing
+   the parent's PID. A real second instance still fails after that wait. A
+   synthetic test covers it.
 2. **Following reparse points.** The Unix `O_NOFOLLOW` opens
    ([protocol_uploads.rs](../src/protocol_uploads.rs) `prepare`,
    [startup.rs](../src/startup.rs) `open_log`) had no Windows equivalent. Do
@@ -1086,8 +1121,17 @@ Each phase ends with recorded evidence, as on the other platforms.
 | 4. Desktop integration | Taskbar badge, notifications, single-instance activation, installer and signing | A clean install passes smoke tests and uninstalls cleanly |
 | 5. ARM64 | `aarch64-pc-windows-msvc` builds of Heya, SQLCipher, libopus and Skia; an ARM64 package | The synthetic suite and the demo pass on Windows on Arm hardware. The owner has none, so this needs an Arm CI runner or a borrowed device; until then ARM64 stays unvalidated |
 
-Until phase 5, Windows 11 on Arm can run the x64 build under emulation.
-Windows 10 on Arm cannot: it emulates only 32-bit x86.
+State on 5 December 2026: the work in every row is implemented. CI meets
+phase 4's condition on both architectures. It meets phase 5's with the
+`windows-11-arm` runner standing in for Arm hardware: the suite, demo start-up
+and installer pass there. Phase 3's synthetic clips play in CI. The other
+conditions need the owner on real hardware: the local demo, pairing and
+messaging, the audio and camera checks, and the installed build's
+notifications, badge and links. Signing and echo cancellation wait for the
+decisions below.
+
+Windows 11 on Arm can also run the x64 build under emulation. Windows 10 on
+Arm cannot: it emulates only 32-bit x86.
 
 ## Decisions for the owner
 
