@@ -584,11 +584,29 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
         ),
         (
             "Notifications",
-            vec![
-                pending(
-                    "Desktop notifications",
-                    "Notify for chats you are not looking at; muted chats stay quiet.",
-                ),
+            [
+                if crate::notifications::SUPPORTED {
+                    vec![
+                        toggle(
+                            "notifications",
+                            "Desktop notifications",
+                            "Notify for chats you are not looking at; muted chats stay quiet.",
+                            p.notifications,
+                        ),
+                        toggle(
+                            "notification_previews",
+                            "Show previews",
+                            "Show the chat name and message text. Off shows only that a message arrived.",
+                            p.notification_previews,
+                        ),
+                    ]
+                } else {
+                    vec![pending(
+                        "Desktop notifications",
+                        "Notify for chats you are not looking at; muted chats stay quiet.",
+                    )]
+                },
+                vec![
                 pending("Message sound", "Choose a sound for new messages."),
                 pending(
                     "Play sounds for group messages",
@@ -598,7 +616,9 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                     "Mention sound",
                     "Choose a sound for mentions and replies to you.",
                 ),
-            ],
+                ],
+            ]
+            .concat(),
         ),
         (
             "Privacy",

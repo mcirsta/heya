@@ -16,6 +16,7 @@ fn snapshot(count: u32) -> Snapshot {
             can_send: false,
             history_failed: false,
             phone_more: false,
+            all_chats: Default::default(),
         })),
         ..Snapshot::empty()
     }

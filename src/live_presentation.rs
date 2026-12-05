@@ -307,6 +307,7 @@ pub fn attach(
     let (commands, command_rx) = mpsc::channel(256);
     let (views, view_rx) = watch::channel(messaging::Snapshot::empty());
     let badge = crate::taskbar_badge::run(ui.as_weak(), view_rx.clone());
+    let notify = crate::notifications::run(ui.as_weak(), view_rx.clone(), preferences.clone());
     bind_messages(ui, commands);
     let weak = ui.as_weak();
     let message_weak = weak.clone();
@@ -422,6 +423,7 @@ pub fn attach(
             message_presentation,
             contact_info,
             badge,
+            notify,
             own_account
         );
     })

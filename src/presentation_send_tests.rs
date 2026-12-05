@@ -30,6 +30,7 @@ pub fn check_ui() {
             can_send: true,
             history_failed: false,
             phone_more: false,
+            all_chats: Default::default(),
         })),
         ..messaging::Snapshot::empty()
     };
@@ -317,6 +318,7 @@ pub fn check_failed_send_after_leaving_chat() {
             can_send: true,
             history_failed: false,
             phone_more: false,
+            all_chats: Default::default(),
         })),
         ..messaging::Snapshot::empty()
     };
@@ -386,6 +388,7 @@ pub fn check_merged_chat_ui() {
             can_send: true,
             history_failed: false,
             phone_more: false,
+            all_chats: Default::default(),
         })),
         ..messaging::Snapshot::empty()
     };

@@ -65,6 +65,7 @@ mod message_navigation;
 mod message_thumbnails;
 mod message_time;
 mod messaging;
+mod notifications;
 mod own_account;
 mod pdf_preview;
 mod pdf_viewer;
@@ -173,6 +174,8 @@ mod windows_dialogs;
 mod windows_files;
 #[cfg(windows)]
 mod windows_native;
+#[cfg(windows)]
+mod windows_notifications;
 #[cfg(windows)]
 mod windows_opus;
 #[cfg(windows)]

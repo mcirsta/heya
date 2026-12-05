@@ -160,6 +160,10 @@ pub struct View {
     pub can_send: bool,
     pub history_failed: bool,
     pub phone_more: bool,
+    /// Every listed, unlocked chat in all folders, unfiltered, with its latest
+    /// visible message time in seconds. Filled only where notifications use it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub all_chats: Arc<[(domain::ChatSummary, i64)]>,
 }
 
 struct Inner {
@@ -843,13 +847,14 @@ impl Archive {
                 let sender_name = domain::participant_name(&sender_name, saved, &sender);
                 let notice = r.get::<_,Option<String>>(14)?.and_then(|s| serde_json::from_str::<crate::message_content::Notice>(&s).ok());
                 let notice_text = notice.map(|n| n.label(if outgoing {"You"} else {&sender_name}));
-                let preview = domain::chat_preview(
-                    &r.get::<_, String>(4)?, r.get::<_,i32>(0)? == selected,
-                    notice_text.as_deref().unwrap_or(&r.get::<_, String>(12)?),
-                    r.get::<_, Option<String>>(13)?.as_deref(),
-                    (group && !outgoing && notice.is_none()).then_some(sender_name.as_str()),
-                );
-                Ok(domain::ChatSummary {
+                let text = notice_text.unwrap_or(r.get::<_, String>(12)?);
+                let caption = r.get::<_, Option<String>>(13)?;
+                let group_sender = (group && !outgoing && notice.is_none()).then_some(sender_name.as_str());
+                let draft = r.get::<_, String>(4)?;
+                let preview = domain::chat_preview(&draft, r.get::<_,i32>(0)? == selected, &text, caption.as_deref(), group_sender);
+                // Notifications describe the message, never the user's draft.
+                let message = (cfg!(windows) && !draft.is_empty()).then(|| domain::chat_preview("", true, &text, caption.as_deref(), group_sender));
+                let summary = domain::ChatSummary {
                     id: r.get(0)?,
                     initials: domain::initials(&title),
                     title,
@@ -863,13 +868,20 @@ impl Archive {
                     marked_unread: r.get(6)?,
                     muted: r.get(15)?,
                     archived: r.get(16)?,
-                })
+                };
+                Ok((summary, message, r.get::<_, i64>(5)?))
             })?.collect::<std::result::Result<Vec<_>,_>>()?;
-            let summary = rows.iter().find(|c| c.id == selected && c.archived==archived).cloned();
-            let archived_count=rows.iter().filter(|c|c.archived).count();
-            let unread_chats = rows.iter().filter(|c| !c.archived && !c.muted && (c.unread > 0 || c.marked_unread)).count().try_into().unwrap_or(u32::MAX);
+            let summary = rows.iter().map(|(c,..)| c).find(|c| c.id == selected && c.archived==archived).cloned();
+            let archived_count=rows.iter().filter(|(c,..)|c.archived).count();
+            let unread_chats = rows.iter().filter(|(c,..)| !c.archived && !c.muted && (c.unread > 0 || c.marked_unread)).count().try_into().unwrap_or(u32::MAX);
             let query = query.trim().to_lowercase();
-            let chats = rows.into_iter().filter(|c| c.archived==archived && (!unread || c.unread > 0 || c.marked_unread) && c.title.to_lowercase().contains(&query)).collect();
+            let shown = |c: &domain::ChatSummary| c.archived==archived && (!unread || c.unread > 0 || c.marked_unread) && c.title.to_lowercase().contains(&query);
+            let (chats, all_chats) = if cfg!(windows) {
+                let chats = rows.iter().map(|(c,..)| c).filter(|c| shown(c)).cloned().collect();
+                (chats, rows.into_iter().map(|(c,message,stamp)| (domain::ChatSummary {preview: message.unwrap_or(c.preview), ..c}, stamp)).collect())
+            } else {
+                (rows.into_iter().map(|(c,..)| c).filter(|c| shown(c)).collect(), Arc::from([]))
+            };
             let mut can_send = false;
             let conversation = if let Some(summary) = summary {
                 let (group,draft,read_only): (bool,String,bool) = db.query_row("SELECT is_group,draft,read_only FROM chats WHERE id=?1", [selected], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -884,7 +896,7 @@ impl Archive {
                 None
             };
             let history_failed = db.query_row("SELECT EXISTS(SELECT 1 FROM history_chunks WHERE state='failed')", [], |r| r.get(0))?;
-            let result=View {chats,unread_chats,archived_count,archived_view:archived,conversation,can_send,history_failed,phone_more:end.is_none() && history::more(db,selected)?};
+            let result=View {chats,unread_chats,archived_count,archived_view:archived,conversation,can_send,history_failed,phone_more:end.is_none() && history::more(db,selected)?,all_chats};
             if let (Some(probe),Some(started))=(probe,started) {probe.record(crate::performance::Metric::ViewBuild,started.elapsed());}
             Ok(result)
         }).await

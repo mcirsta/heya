@@ -43,6 +43,7 @@ unverified.
 | Video | Media Foundation playback, posters and camera video calls ([Phase 3 progress](#phase-3-progress)) | Owner checks with a real camera and a phone |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | Unread chats as an overlay icon ([Phase 4 progress](#phase-4-progress)) | Not yet seen on a real taskbar |
+| Notifications | Toasts for new messages in chats you are not reading, with an option to hide names and text ([Phase 4 progress](#phase-4-progress)) | Not yet seen; needs the installed Start-menu shortcut |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
 | Accessibility | Bridge disabled in the pinned Slint snapshot | Same as Linux and macOS |
 
@@ -572,6 +573,39 @@ afterwards, and badge drawing and icon creation. Still to check, by the
 owner, in Heya: launch it twice, including from a minimized window, and see
 the first window come forward; check the badge with unread chats, at 100%
 and at a higher display scale.
+
+**Notifications slice** (`src/notifications.rs`, `src/windows_notifications.rs`).
+- A new message in a chat you are not reading shows a Windows toast with the
+  chat name and a one-line preview of the message (never your draft) of at
+  most 200 characters. "Reading" uses the rule that marks messages read: the
+  chat is open in a focused, unobscured window with no dialog over it. Muted
+  and archived chats stay quiet, as they do on the taskbar badge. Each chat
+  keeps one toast, replaced by the next. Clicking it opens that chat and
+  brings Heya forward.
+- Heya watches every chat, whatever folder, filter or search the sidebar
+  shows. A chat notifies when its unread count rises together with a newer
+  latest message. Messages older than ten minutes before startup never
+  notify, so the first view, offline backlog and history sync stay quiet,
+  including the unread counts history sync copies from the phone. A chat
+  appearing in the list, newly created or unlocked, notifies only for a
+  message newer than any already seen. Locked chats are absent and never
+  notify.
+- Settings → Notifications switches toasts off, or hides the chat name and
+  text ("Heya: New message"). Other platforms keep the row marked as not yet
+  available, and the preference is refused there.
+- Windows shows toasts only for an app whose Start-menu shortcut carries the
+  AppUserModelID, which the installer creates. A development build without
+  it may show nothing and report nothing. Heya notes the first failure to
+  show a toast on standard error, without its content. Clicking a toast
+  after Heya has closed does nothing yet. Clicking one while the Archived
+  folder is open returns to the chats list first.
+
+Tests: which messages notify (first view, newer messages, reads, history
+sync and backlog, unlocked chats, muted, archived and open chats), private
+mode, bounded single-line previews, and toast XML escaping parsed by Windows.
+Still to check, by the owner, with the installed build: a message in another
+chat shows a toast; clicking it opens that chat; the privacy switch hides the
+text.
 
 **Packaging slice 1**, a per-user Inno Setup installer (`packaging/windows/heya.iss`,
 Inno Setup 6.3 or later).

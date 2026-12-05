@@ -32,6 +32,8 @@ pub struct Preferences {
     pub show_wallpaper: bool,
     pub auto_download_photos: bool,
     pub send_receipts: bool,
+    pub notifications: bool,
+    pub notification_previews: bool,
     pub audio: crate::audio_devices::Settings,
     pub download_directory: PathBuf,
 }
@@ -56,6 +58,8 @@ impl Default for Preferences {
             show_wallpaper: true,
             auto_download_photos: true,
             send_receipts: true,
+            notifications: true,
+            notification_previews: true,
             audio: Default::default(),
             download_directory: default_download_directory(),
         }
@@ -106,6 +110,17 @@ impl Preferences {
                     "enter_sends" => &mut self.enter_sends,
                     "show_shortcut_hint" => &mut self.show_shortcut_hint,
                     _ => &mut self.show_wallpaper,
+                };
+                *field = value == 1;
+            }
+            // Only platforms that show notifications offer these switches.
+            "notifications" | "notification_previews"
+                if crate::notifications::SUPPORTED && (0..=1).contains(&value) =>
+            {
+                let field = if key == "notifications" {
+                    &mut self.notifications
+                } else {
+                    &mut self.notification_previews
                 };
                 *field = value == 1;
             }
@@ -221,6 +236,11 @@ mod tests {
         save(&path, &settings).unwrap();
         assert!(!load(&path).unwrap().auto_download_photos);
         assert!(!settings.change("auto_download_photos", 2));
+        let supported = crate::notifications::SUPPORTED;
+        assert_eq!(settings.change("notification_previews", 0), supported);
+        assert_eq!(settings.notification_previews, !supported);
+        assert!(!settings.change("notifications", 2));
+        assert!(settings.notifications);
         assert!(settings.connect_automatically);
         assert!(settings.change("connect_automatically", 0));
         save(&path, &settings).unwrap();

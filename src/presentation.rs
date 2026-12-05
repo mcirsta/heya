@@ -1314,6 +1314,7 @@ mod tests {
                 can_send: true,
                 history_failed: false,
                 phone_more: false,
+                all_chats: Default::default(),
             })),
         };
         live_presentation::publish(
