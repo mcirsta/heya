@@ -380,8 +380,19 @@ pub(crate) fn run(
     crate::macos_audio::play(desired, updates, output)
 }
 
+/// Windows: decoded in Rust, rendered through WASAPI.
+#[cfg(target_os = "windows")]
+pub(crate) fn run(
+    desired: watch::Receiver<Desired>,
+    updates: watch::Sender<Status>,
+    output: Output,
+) -> Status {
+    crate::windows_playback::play(desired, updates, output)
+}
+
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "windows",
     all(feature = "media-gstreamer", target_os = "linux")
 )))]
 pub(crate) fn run(

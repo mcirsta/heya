@@ -246,7 +246,7 @@ Store codec is needed (LTSC has none).
 | --- | --- | --- |
 | 1 | WASAPI core: COM, endpoint list, hashed IDs, error mapping, streams with Windows or Heya format conversion; owner probes | Done, probes pending |
 | 2 | Codecs: libopus encoder writing Ogg, Ogg Opus decoder, WAV reader; macOS untouched | Done |
-| 3 | Received voice-note playback with pitch-preserving speed (0.5 to 2 times), the output device setting and a playback flag | |
+| 3 | Received voice-note playback with pitch-preserving speed (0.5 to 2 times), the output device setting and a playback flag | Done, probes pending |
 | 4 | Recording, review and sending voice messages, with a recording flag | |
 | 5 | Call audio: duplex WASAPI and the communications category; echo cancellation only if the owner hears echo | |
 
@@ -325,6 +325,41 @@ checksums, truncation, foreign streams and malformed WAV. How fast libopus
 settles after a seek is its own behaviour: after 80 ms of pre-roll a
 synthetic sweep still differs early in a stream, where the codec starts in
 its speech mode, and matches exactly later.
+
+**Slice 3** (5 December 2026, `src/windows_playback.rs`,
+`src/windows_tempo.rs`). Received voice notes play on Windows.
+- `audio::PLAYBACK` is new and true on Windows; `audio::SUPPORTED` now means
+  recording and calls and stays false there. On Linux and macOS both flags
+  are equal, so nothing changes. On Windows the Audio settings show the
+  speakers, playback volume and refresh rows, but no microphone yet.
+- The audio helper decodes with slice 2, stretches with an in-tree WSOLA
+  (10 ms hop, 20 ms Hann window, ±7.5 ms search; exactly 1x passes audio
+  through unchanged) and renders through a WASAPI shared stream with about
+  400 ms of buffering, refilled on the helper's 100 ms loop. Windows converts
+  the format when it can; otherwise slice 1's converter does.
+- A seek or speed change stops and resets the stream, so no audio at the
+  old position or speed stays queued, and fades in over 5 ms (the old audio
+  stops without a fade-out, which may click slightly). A speed change restarts
+  from the device's current position. Position
+  counts only what has left the device buffer. Playback ends when the
+  decoder, stretcher and device buffer are empty, or when the device stops
+  draining its last audio for 1.5 s, but only while playing: paused at the
+  end stays paused, as on macOS. Every applied control gets a status reply.
+- Volume is Heya's own gain. A missing saved device is a Playback error,
+  never replaced. Silent output, used by tests, opens no device.
+
+Tests: the stretcher keeps length, pitch, level and continuity at 0.5 to 2x
+(48 and 8 kHz, mono and stereo), tracks source position, is independent of
+chunking and stays bounded over ten minutes; position, end, gain, fade and
+clamping are tested without a device; and the shared player tests (pause,
+seek, speed, end, replacement, bad media and played receipts) now run on
+Windows with Silent output. Still to run, by the owner:
+
+- `cargo test --locked -- --ignored --nocapture wasapi_playback_probe` plays
+  a quiet tone for about eight seconds, changing to 2x and then seeking at
+  0.5x, and prints position against time.
+- In Heya: play a received voice note; pause, seek and try 1.5x and 2x by
+  ear; set playback volume to 50%; choose another output, then unplug it.
 
 ## Changes made in this preparation
 

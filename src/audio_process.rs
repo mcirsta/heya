@@ -405,6 +405,7 @@ mod tests {
         );
         #[cfg(any(
             target_os = "macos",
+            target_os = "windows",
             all(target_os = "linux", feature = "media-gstreamer")
         ))]
         {

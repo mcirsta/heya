@@ -7,6 +7,13 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, watch};
 
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
+/// Received-audio playback, including output device settings.
+pub const PLAYBACK: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(feature = "media-gstreamer", target_os = "linux")
+));
+/// Voice recording and call audio; on Linux and macOS the same as `PLAYBACK`.
 pub const SUPPORTED: bool = cfg!(any(
     target_os = "macos",
     all(feature = "media-gstreamer", target_os = "linux")
@@ -52,7 +59,11 @@ impl Error {
                 {
                     "macOS could not decode this audio format"
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                {
+                    "Heya cannot play this audio format on Windows"
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     "Required GStreamer audio plugin is missing"
                 }
@@ -104,7 +115,7 @@ async fn load(
     id: i32,
     demo: bool,
 ) -> Result<(Option<Request>, Arc<[u8]>), Error> {
-    if !crate::audio::SUPPORTED {
+    if !crate::audio::PLAYBACK {
         return Err(Error::NotBuilt);
     }
     if demo {
@@ -182,6 +193,7 @@ pub async fn run(
     test,
     any(
         target_os = "macos",
+        target_os = "windows",
         all(feature = "media-gstreamer", target_os = "linux")
     )
 ))]
@@ -404,6 +416,7 @@ async fn run_with_player_and_receipts(
     test,
     any(
         target_os = "macos",
+        target_os = "windows",
         all(feature = "media-gstreamer", target_os = "linux")
     )
 ))]

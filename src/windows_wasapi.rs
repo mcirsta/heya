@@ -13,8 +13,8 @@
 // PropVariantClear. Buffers COM returns are read only within their reported
 // sizes and before they are released.
 #![allow(unsafe_code)]
-// Device discovery is reachable now; playback, recording and calls use the
-// stream code from the following phase 2 slices.
+// Capture (decode, Communications) is for recording and calls, slices 4 and 5;
+// Heya-side conversion is chosen by the owner probe. Remove once they use it.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::{audio_devices::Device, voice_recorder::Error};

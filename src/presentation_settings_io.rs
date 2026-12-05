@@ -110,7 +110,7 @@ fn publish(ui: &AppWindow, result: Completed) {
             ui.set_audio_devices_loaded(true);
         }
         Completed::Devices(Err(_)) => ui.set_settings_status(
-            if cfg!(target_os = "macos") {
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
                 "Could not list audio devices. Check your connected devices and try Refresh devices."
             } else {
                 "Could not list audio devices. Check GStreamer and try Refresh devices."

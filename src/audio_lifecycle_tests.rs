@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn played_receipts_follow_confirmed_progress_and_local_privacy_not_loading_or_paused_seek() {
-    if !SUPPORTED {
+    if !PLAYBACK {
         return;
     }
     for (enabled, completed) in [(false, false), (true, false), (true, true)] {

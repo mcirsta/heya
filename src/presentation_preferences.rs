@@ -236,7 +236,7 @@ pub fn attach(
         if let Some(ui) = weak.upgrade()
             && !ui.get_audio_devices_loaded()
             && !ui.get_settings_io_busy()
-            && crate::audio::SUPPORTED
+            && crate::audio::PLAYBACK
             && operations
                 .try_send(crate::presentation_settings_io::Command::Devices {
                     demo: ui.get_demo_mode(),
@@ -528,18 +528,24 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
         ),
         (
             "Audio",
-            if crate::audio::SUPPORTED {
-                vec![
-                    audio_choice(ui, "audio_input", "Microphone", p, true),
-                    SettingRow {
-                        value: p.audio.input_volume as i32,
-                        ..row(
-                            "input_volume",
-                            "Recording volume",
-                            "Level applied to new voice recordings.",
-                            5,
-                        )
-                    },
+            if crate::audio::PLAYBACK {
+                let mut rows = Vec::new();
+                // Recording follows its own flag; on Windows it comes later.
+                if crate::audio::SUPPORTED {
+                    rows.extend([
+                        audio_choice(ui, "audio_input", "Microphone", p, true),
+                        SettingRow {
+                            value: p.audio.input_volume as i32,
+                            ..row(
+                                "input_volume",
+                                "Recording volume",
+                                "Level applied to new voice recordings.",
+                                5,
+                            )
+                        },
+                    ]);
+                }
+                rows.extend([
                     audio_choice(ui, "audio_output", "Speakers", p, false),
                     SettingRow {
                         value: p.audio.output_volume as i32,
@@ -559,7 +565,8 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                             4,
                         )
                     },
-                ]
+                ]);
+                rows
             } else {
                 vec![info(
                     "Audio disabled",

@@ -33,7 +33,7 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(mode: Mode, progress: watch::Sender<Progress>) -> Result<Self, Error> {
-        if !crate::audio::SUPPORTED {
+        if !crate::audio::SUPPORTED && !(crate::audio::PLAYBACK && matches!(mode, Mode::Devices)) {
             return Err(Error::Disabled);
         }
         let (control, commands) = watch::channel(Desired::Record);

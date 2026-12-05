@@ -2,6 +2,8 @@
 //! already builds) through `opus`, Ogg through `ogg`, and a RIFF WAV reader.
 //! Nothing here opens a device; playback and recording feed these from the
 //! audio helpers.
+
+// The encoder is for recording, slice 4; remove this once it is used.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::{
@@ -577,7 +579,6 @@ impl PcmSource for WavSource {
 
 /// A test tone voice note: `seconds` of 440 Hz at 48 kHz mono.
 #[cfg(test)]
-#[allow(dead_code)] // For the playback tests in the next slice.
 pub(crate) fn test_opus(seconds: u32) -> Vec<u8> {
     let mut encoder = Encoder::new().expect("libopus encoder");
     let samples: Vec<f32> = (0..seconds * RATE)

@@ -172,6 +172,10 @@ mod windows_native;
 #[cfg(windows)]
 mod windows_opus;
 #[cfg(windows)]
+mod windows_playback;
+#[cfg(windows)]
+mod windows_tempo;
+#[cfg(windows)]
 mod windows_wasapi;
 mod zip_store;
 

@@ -75,6 +75,7 @@ fn metadata_is_bounded_and_view_once_stays_unopened() {
 }
 
 #[cfg(any(
+    target_os = "windows",
     target_os = "macos",
     all(feature = "media-gstreamer", target_os = "linux")
 ))]
@@ -136,8 +137,13 @@ fn opus() -> Vec<u8> {
 fn opus() -> Vec<u8> {
     crate::macos_audio::test_opus(48000, 1, 4)
 }
+#[cfg(windows)]
+fn opus() -> Vec<u8> {
+    crate::windows_opus::test_opus(4)
+}
 
 #[cfg(any(
+    target_os = "windows",
     target_os = "macos",
     all(feature = "media-gstreamer", target_os = "linux")
 ))]
@@ -219,6 +225,7 @@ impl Source for Delayed {
     }
 }
 #[cfg(any(
+    target_os = "windows",
     target_os = "macos",
     all(feature = "media-gstreamer", target_os = "linux")
 ))]
