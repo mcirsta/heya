@@ -11,8 +11,11 @@ then uninstalls Heya again. It refuses to run outside CI (CI=true) unless
 -Force is given, and always refuses if Heya is already installed for this
 user. Opens no window and uses no account.
 
+.PARAMETER Arch
+x64 or arm64; defaults to the host's architecture.
+
 .PARAMETER Installer
-Defaults to dist\windows\x64\Heya-<version>-windows-x64-setup.exe.
+Defaults to dist\windows\<arch>\Heya-<version>-windows-<arch>-setup.exe.
 
 .PARAMETER Version
 The expected DisplayVersion; defaults to the package version in Cargo.toml.
@@ -22,6 +25,8 @@ Setup, uninstaller and helper output; defaults to dist\windows\install-check.
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet('x64', 'arm64')]
+    [string] $Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }),
     [string] $Installer,
     [string] $Version,
     [string] $LogDir,
@@ -42,7 +47,7 @@ if (-not $Version) {
     $Version = $Matches[1]
 }
 if (-not $Installer) {
-    $Installer = Join-Path $root "dist\windows\x64\Heya-$Version-windows-x64-setup.exe"
+    $Installer = Join-Path $root "dist\windows\$Arch\Heya-$Version-windows-$Arch-setup.exe"
 }
 if (-not $LogDir) {
     $LogDir = Join-Path $root 'dist\windows\install-check'
@@ -94,7 +99,12 @@ try {
     # 1. A silent per-user install.
     $code = Invoke-Setup $Installer (Join-Path $LogDir 'install.log')
     Assert-Check ($code -eq 0) "silent install exits 0 (exit code $code)"
-    $expected = @('heya.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'unins000.exe', 'unins000.dat')
+    # package-windows.ps1 requires vcruntime140_1.dll on x64 only. The
+    # installed heya.exe --help below proves every DLL it imports is present.
+    $expected = @('heya.exe', 'msvcp140.dll', 'vcruntime140.dll', 'unins000.exe', 'unins000.dat')
+    if (Test-Path -LiteralPath (Join-Path $root "dist\windows\$Arch\stage\vcruntime140_1.dll")) {
+        $expected += 'vcruntime140_1.dll'
+    }
     foreach ($file in $expected) {
         Assert-Check (Test-Path -LiteralPath (Join-Path $appDir $file) -PathType Leaf) "$file is in $appDir"
     }

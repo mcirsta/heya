@@ -1,8 +1,9 @@
 name: Windows package
 
-# Builds the per-user x64 installer, then installs, upgrades and uninstalls it
-# on the runner with synthetic data. Runs on demand, on main after the Linux
-# workflow passes for a push, and on pull requests that change the packaging.
+# Builds the per-user x64 and Arm64 installers, each natively on its own
+# architecture, then installs, upgrades and uninstalls each on the runner
+# with synthetic data. Runs on demand, on main after the Linux workflow
+# passes for a push, and on pull requests that change the packaging.
 # It never publishes a release, opens an account or uses a camera or microphone.
 on:
   pull_request:
@@ -30,13 +31,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  package-x64:
+  package:
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            cache: windows2025
+          - arch: arm64
+            runner: windows-11-arm
+            cache: windows11arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
       HEYA_BUILD_NUMBER: ${{ github.run_number }}
@@ -57,10 +68,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows2025-release-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows-package.yml') }}-${{ github.event.workflow_run.head_sha || github.sha }}
+          key: ${{ matrix.cache }}-release-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows-package.yml') }}-${{ github.event.workflow_run.head_sha || github.sha }}
           restore-keys: |
-            windows2025-release-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows-package.yml') }}-
-            windows2025-release-rust-1.99.1-
+            ${{ matrix.cache }}-release-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows-package.yml') }}-
+            ${{ matrix.cache }}-release-rust-1.99.1-
       - name: Build release
         run: cargo build --release --locked
       - name: Check the release executable
@@ -71,26 +82,26 @@ jobs:
       # uninstaller and the installer; $f stands for the file being signed.
       - name: Package a signed installer
         if: false
-        run: ./scripts/package-windows.ps1 -SignTool 'signtool.exe sign /fd SHA256 /td SHA256 /tr <timestamp URL> /sha1 <certificate thumbprint> $f'
+        run: ./scripts/package-windows.ps1 -SignTool 'signtool.exe sign /fd SHA256 /td SHA256 /tr <timestamp URL> /sha1 <certificate thumbprint> $f' -Arch ${{ matrix.arch }}
       - name: Package an unsigned installer
-        run: ./scripts/package-windows.ps1
+        run: ./scripts/package-windows.ps1 -Arch ${{ matrix.arch }}
       - name: Install, upgrade and uninstall the installer
         timeout-minutes: 20
-        run: ./scripts/check-windows-install.ps1
+        run: ./scripts/check-windows-install.ps1 -Arch ${{ matrix.arch }}
       - name: Keep install logs
         if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: windows-x64-install-logs
+          name: windows-${{ matrix.arch }}-install-logs
           path: dist/windows/install-check/
           if-no-files-found: ignore
           retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: windows-x64-testing
+          name: windows-${{ matrix.arch }}-testing
           path: |
-            dist/windows/x64/Heya-*-windows-x64-setup.exe
-            dist/windows/x64/Heya-*-windows-x64-setup.exe.sha256
+            dist/windows/${{ matrix.arch }}/Heya-*-windows-${{ matrix.arch }}-setup.exe
+            dist/windows/${{ matrix.arch }}/Heya-*-windows-${{ matrix.arch }}-setup.exe.sha256
           if-no-files-found: error
           retention-days: 14
       - name: Save build progress

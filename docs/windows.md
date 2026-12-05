@@ -653,12 +653,16 @@ marker files in both data folders. The installer and its checksum are kept
 for 14 days as `windows-x64-testing`; nothing is published. A signing step is
 in place and switched off.
 
+The first green run (run 47521804595, commit 5b85c3d) compiled the installer
+in 28 s, and every check above passed. Setup exited 1 while the mutex was
+held. The installer is 35 MB.
+
 This establishes that the x64 installer installs, upgrades and uninstalls
 silently for one user on Windows Server 2025. It does not establish the
 interactive wizard, SmartScreen on a downloaded unsigned installer, signing,
 a client Windows 10 machine without the Visual C++ runtime installed (the
-import check covers that only statically), notifications, a running Heya
-blocking Setup, or an Arm64 installer.
+import check covers that only statically), notifications, or a running Heya
+blocking Setup. The Arm64 installer is [phase 5](#phase-5-progress).
 
 ## Phase 5 progress
 
@@ -701,9 +705,16 @@ in 25 minutes:
 The runner's only display adapter is Microsoft Hyper-V Video, so Direct3D 12
 drew without a GPU. This establishes that Heya builds natively and passes the
 synthetic suite and demo start-up on Windows 11 Arm64. It does not establish
-real Arm GPU drivers, audio or camera hardware, Windows 10 on Arm, or an
-Arm64 installer. The installer is a later slice, built on the packaging
-workflow.
+real Arm GPU drivers, audio or camera hardware, or Windows 10 on Arm.
+
+Slice 2, the Arm64 installer. `.github/workflows/windows-package.yml` now
+runs on `windows-2025` and `windows-11-arm`. Each leg builds the release
+natively, packages it with `-Arch x64` or `-Arch arm64`, and runs the same
+install, upgrade and uninstall checks. The Arm64 installer
+(`ArchitecturesAllowed=arm64`) takes the Visual C++ runtime from the Arm64
+redist folder and shares the x64 installer's AppId, so either replaces the
+other. It is kept for 14 days as `windows-arm64-testing`. The x64 installer
+still installs on Windows 11 on Arm, where it runs under emulation.
 
 ## Changes made in this preparation
 
