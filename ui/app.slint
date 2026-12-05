@@ -435,6 +435,11 @@ export component AppWindow inherits Window {
     in property <int> qr-seconds;
     in property <bool> archive-ready;
     in property <bool> live-chat-view;
+    // A QR code was shown: the pairing screen stays until linking ends or the
+    // user works offline, also between codes and after a connection error.
+    in property <bool> linking;
+    // The user left linking for the saved chats; the status menu offers it again.
+    in property <bool> unlinked-offline;
     changed live-chat-view => { if !root.live-chat-view {root.audio-control(0,3,0);root.video-control(0,3,0);} }
     in property <bool> live-can-send;
     in-out property <int> live-revision;
@@ -465,6 +470,8 @@ export component AppWindow inherits Window {
     callback connect-account();
     callback disconnect-account();
     callback relink-account();
+    callback work-offline();
+    callback link-with-qr();
     callback logout-account();
     in property <[ChatRow]> chats;
     in property <[MessageRow]> messages;
@@ -734,7 +741,9 @@ export component AppWindow inherits Window {
                                 busy:root.own-busy || root.own-pending;demo:root.demo-mode;
                                 blocked:root.connection-blocked;waiting-key-store:root.connection-waiting-key-store;
                                 error:root.connection-error;warning:root.own-warning;
+                                can-link:root.unlinked-offline || root.connection-can-relink;
                                 choose(mode)=>{root.choose-own-status(mode);}
+                                link=>{root.link-with-qr();}
                                 edit=>{root.edit-status-message();}
                             }
 
@@ -1509,12 +1518,14 @@ export component AppWindow inherits Window {
                 blocked: root.connection-blocked;
                 can-relink: root.connection-can-relink;
                 saved-chats: root.archive-ready && root.chats.length > 0;
+                linking: root.linking;
                 qr: root.pairing-qr;
                 seconds: root.qr-seconds;
                 connect => { root.connect-account(); }
                 disconnect => { root.disconnect-account(); }
                 open-settings => { root.toggle-settings(); }
                 relink => { root.account-dialog = 1; }
+                work-offline => { root.work-offline(); }
             }
             if root.settings-open: settings-page := SettingsPage {
                 x: (root.demo-mode || root.live-chat-view) ? root.conversation-left : 0px;

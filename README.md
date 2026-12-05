@@ -164,7 +164,9 @@ as it connects; the old credentials cannot be used again. The same happens at
 the next connection after an unlink. Either way, Heya replaces only the protocol
 credentials and keeps the encrypted archive and its account binding. Scan with
 the same WhatsApp account, or choose **Work offline** to read your saved chats
-without connecting. An unconfirmed remote unlink is reported explicitly;
+without connecting. The code stays until you do one or the other: Heya fetches
+new codes as they expire and keeps the screen through connection errors. To
+show it again later, choose **Link with QR code…** in the connection status menu. An unconfirmed remote unlink is reported explicitly;
 reconnect or remove Heya from the phone's linked-device list.
 
 Heya names itself Heya (Linux), Heya (macOS) or Heya (Windows) when it links.

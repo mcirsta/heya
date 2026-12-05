@@ -1279,9 +1279,9 @@ mod tests {
         assert_eq!(*requested.borrow_and_update(), Request::Logout);
         assert_eq!(ui.get_connection_state(), 7);
 
-        // A revoked device pairs again without asking
-        // (protocol::relinks_automatically). With saved chats, the code
-        // explains why and cancelling it works offline.
+        // A revoked device pairs again without asking (protocol::retry_after).
+        // With saved chats, the code explains why. The pairing screen stays,
+        // between codes and after errors, until the user works offline.
         ui.set_archive_ready(true);
         ui.set_chats(ModelRc::new(VecModel::from(vec![
             crate::ui::ChatRow::default(),
@@ -1302,12 +1302,60 @@ mod tests {
             qr.absolute_position().y + qr.size().height <= note.absolute_position().y
                 && note.absolute_position().y + note.size().height <= action.absolute_position().y
         );
+        // An expired code, the next pairing round and a dropped connection
+        // keep the pairing screen.
+        for phase in [
+            Phase::Connecting,
+            Phase::Stopping,
+            Phase::Opening,
+            Phase::Connecting,
+            Phase::Failed(Failure::Protocol),
+        ] {
+            live_presentation::publish(ui, &Snapshot::new(phase));
+            assert!(!ui.get_live_chat_view(), "{phase:?} hid the pairing screen");
+        }
+        assert_eq!(
+            element(ui, "SessionView::action")
+                .accessible_label()
+                .unwrap(),
+            "Connect",
+            "after an error the primary action pairs again"
+        );
+        element(ui, "SessionView::offline").invoke_accessible_default_action();
+        assert!(
+            ui.get_live_chat_view(),
+            "Work offline shows the saved chats"
+        );
+        assert!(!ui.get_linking());
+        assert!(ui.get_unlinked_offline(), "the status menu offers linking");
+        assert!(!requested.has_changed().unwrap(), "nothing was running");
+
+        // "Link with QR code…" in the status menu brings the code back.
+        ui.invoke_link_with_qr();
+        assert_eq!(*requested.borrow_and_update(), Request::Connect);
+        assert!(ui.get_linking());
+        assert!(!ui.get_live_chat_view(), "the pairing screen opens at once");
+        live_presentation::publish(ui, &Snapshot::new(Phase::Connecting));
+        assert!(!ui.get_live_chat_view());
+        live_presentation::publish(ui, &pairing);
         live_presentation::publish(ui, &Snapshot::new(Phase::Pairing));
+        let action = element(ui, "SessionView::action");
         assert_eq!(action.accessible_label().unwrap(), "Work offline");
         action.invoke_accessible_default_action();
         assert_eq!(*requested.borrow_and_update(), Request::Disconnect);
         assert_eq!(ui.get_connection_state(), 7);
         assert!(ui.get_live_chat_view(), "saved chats return at once");
+        live_presentation::publish(ui, &Snapshot::new(Phase::Stopped));
+        assert!(ui.get_live_chat_view());
+
+        // Linking ends when the session connects.
+        ui.invoke_link_with_qr();
+        assert_eq!(*requested.borrow_and_update(), Request::Connect);
+        live_presentation::publish(ui, &pairing);
+        live_presentation::publish(ui, &Snapshot::new(Phase::Connected));
+        assert!(ui.get_live_chat_view());
+        assert!(!ui.get_linking() && !ui.get_unlinked_offline());
+
         ui.set_chats(ModelRc::default());
         ui.set_archive_ready(false);
         ui.set_live_chat_view(false);
@@ -1319,6 +1367,8 @@ mod tests {
             "Cancel connection",
             "without saved chats there is nothing to read offline"
         );
+        ui.set_linking(false);
+        ui.set_unlinked_offline(false);
         ui.global::<crate::Theme>().set_dark(true);
         ui.set_demo_mode(true);
     }

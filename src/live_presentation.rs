@@ -143,7 +143,17 @@ pub(crate) fn publish(ui: &AppWindow, snapshot: &Snapshot) {
         )
     ));
     ui.set_connection_state(state);
+    // Once a code is shown, the pairing screen stays between codes, while the
+    // backend fetches new ones and after errors, until linking succeeds or
+    // the user works offline.
+    if matches!(snapshot.phase, Phase::Qr | Phase::Pairing) {
+        ui.set_linking(true);
+    } else if snapshot.phase == Phase::Connected {
+        ui.set_linking(false);
+        ui.set_unlinked_offline(false);
+    }
     if ui.get_archive_ready()
+        && !ui.get_linking()
         && (snapshot.phase == Phase::Connected || ui.get_chats().row_count() > 0)
     {
         ui.set_live_chat_view(true);
@@ -193,6 +203,7 @@ pub(crate) fn bind(ui: &AppWindow, requests: watch::Sender<Request>) {
                 && ui.get_connection_can_relink()
             {
                 requests.send_replace(Request::Relink);
+                ui.set_linking(true);
                 ui.set_live_chat_view(false);
                 publish(&ui, &Snapshot::new(Phase::Opening));
             }
@@ -210,10 +221,48 @@ pub(crate) fn bind(ui: &AppWindow, requests: watch::Sender<Request>) {
             }
         }
     });
+    // The status menu's "Link with QR code…": a revoked session relinks;
+    // credentials replaced earlier only need pairing, which Connect starts.
+    ui.on_link_with_qr({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_connection_can_relink() {
+                ui.invoke_relink_account();
+            } else {
+                ui.invoke_connect_account();
+                if ui.get_connection_state() == 1 {
+                    ui.set_linking(true);
+                    ui.set_live_chat_view(false);
+                }
+            }
+        }
+    });
+    // Leaves the pairing screen for the saved chats. Only this choice, or
+    // Disconnect while linking, ends `linking` before linking does.
+    ui.on_work_offline({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if matches!(ui.get_connection_state(), 1..=6) {
+                ui.invoke_disconnect_account();
+            } else {
+                ui.set_linking(false);
+                ui.set_unlinked_offline(true);
+                if ui.get_archive_ready() && ui.get_chats().row_count() > 0 {
+                    ui.set_live_chat_view(true);
+                }
+            }
+        }
+    });
     let weak = ui.as_weak();
     ui.on_disconnect_account(move || {
         requests.send_replace(Request::Disconnect);
         if let Some(ui) = weak.upgrade() {
+            if ui.get_linking() {
+                ui.set_linking(false);
+                ui.set_unlinked_offline(true);
+            }
             publish(&ui, &Snapshot::new(Phase::Stopping));
         }
     });

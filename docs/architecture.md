@@ -106,6 +106,10 @@ finds that mark, relinks once without asking (`protocol::relinks_automatically`)
 because the rejected credentials cannot be used again. A deliberate unlink, a
 stop request or a second revocation does not. The pairing screen then offers
 **Work offline**, which cancels pairing and keeps the saved chats readable.
+Expired codes start a new pairing round (`Retry::Pair`) while the user still
+wants to connect, and the UI keeps the pairing screen (`linking`) between
+rounds and after errors until linking succeeds or the user works offline. The
+connection status menu then offers **Link with QR code…**.
 Relink uses the public transactional
 `SqliteDatabase::reset_device` API only after the old SDK store-release fence
 has completed. It leaves archive content, keys and phone identity intact; pairing

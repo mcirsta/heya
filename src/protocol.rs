@@ -181,18 +181,34 @@ fn requested(requests: &watch::Receiver<Request>) -> bool {
     requests.has_changed().is_ok() && requests.borrow().connects()
 }
 
-/// WhatsApp revoked this device, now or before this launch, while Heya was
-/// connecting or connected: link again at once, so the window shows a new QR
-/// code instead of an error. The revoked credentials are useless; the archive
-/// stays, and its account check still refuses a different account. Cancelling
-/// the code works offline. A deliberate unlink, a stop, or a failed relink
-/// never relinks.
-fn relinks_automatically(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    /// Replace the revoked credentials, then pair.
+    Relink,
+    /// Pair again with fresh codes.
+    Pair,
+}
+
+/// What a connection that ended with `result` does next while the user still
+/// wants to connect. WhatsApp revoked this device, now or before this launch:
+/// link again at once, so the window shows a new QR code instead of an
+/// error. The revoked credentials are useless; the archive stays, and its
+/// account check still refuses a different account. Pairing codes ran out:
+/// ask for new ones, so the code stays until the user works offline. A
+/// deliberate unlink, a stop, or a relink revoked again never retries.
+fn retry_after(
     result: Result<(), Failure>,
     relinked: bool,
     requests: &watch::Receiver<Request>,
-) -> bool {
-    result == Err(Failure::LoggedOut) && !relinked && requested(requests)
+) -> Option<Retry> {
+    if !requested(requests) {
+        return None;
+    }
+    match result {
+        Err(Failure::LoggedOut) if !relinked => Some(Retry::Relink),
+        Err(Failure::QrExpired) => Some(Retry::Pair),
+        _ => None,
+    }
 }
 
 /// The name in the phone's Linked Devices list. WhatsApp keeps the name sent
@@ -747,10 +763,10 @@ pub async fn run(
             continue;
         }
         let (files, archive) = prepared.as_ref().expect("prepared above");
-        let mut relink = relink;
+        let (mut relinked, mut reset) = (relink, relink);
         let result = loop {
             let prepare_connection = async {
-                if relink {
+                if reset {
                     reset_session(files.clone()).await?;
                     archive
                         .set_needs_link(false)
@@ -775,10 +791,10 @@ pub async fn run(
                 }
                 Err(error) => Err(error),
             };
-            if relinks_automatically(result, relink, &requests) {
-                relink = true;
-            } else {
-                break result;
+            match retry_after(result, relinked, &requests) {
+                Some(Retry::Relink) => (relinked, reset) = (true, true),
+                Some(Retry::Pair) => reset = false,
+                None => break result,
             }
         };
         match result {
@@ -810,31 +826,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_revoked_connection_relinks_once_on_its_own() {
+    fn revoked_links_relink_once_and_expired_codes_pair_again() {
         let (requests, receiver) = watch::channel(Request::Startup);
         let revoked = Err(Failure::LoggedOut);
-        for request in [Request::Startup, Request::Connect] {
+        let expired = Err(Failure::QrExpired);
+        for request in [Request::Startup, Request::Connect, Request::Relink] {
             requests.send_replace(request);
-            assert!(
-                relinks_automatically(revoked, false, &receiver),
+            assert_eq!(
+                retry_after(revoked, false, &receiver),
+                Some(Retry::Relink),
                 "{request:?}"
             );
-            assert!(
-                !relinks_automatically(revoked, true, &receiver),
+            assert_eq!(
+                retry_after(revoked, true, &receiver),
+                None,
                 "a relink that is revoked again stops with the error"
             );
+            for relinked in [false, true] {
+                assert_eq!(
+                    retry_after(expired, relinked, &receiver),
+                    Some(Retry::Pair),
+                    "the code stays until the user works offline"
+                );
+            }
         }
         for result in [
             Ok(()),
             Err(Failure::ArchiveIdentity),
             Err(Failure::LogoutUnconfirmed),
             Err(Failure::Protocol),
-            Err(Failure::QrExpired),
+            Err(Failure::Pairing),
         ] {
-            assert!(
-                !relinks_automatically(result, false, &receiver),
-                "{result:?}"
-            );
+            assert_eq!(retry_after(result, false, &receiver), None, "{result:?}");
         }
         for request in [
             Request::Logout,
@@ -843,17 +866,17 @@ mod tests {
             Request::OpenOffline,
         ] {
             requests.send_replace(request);
-            assert!(
-                !relinks_automatically(revoked, false, &receiver),
-                "{request:?}"
-            );
+            assert_eq!(retry_after(revoked, false, &receiver), None, "{request:?}");
+            assert_eq!(retry_after(expired, false, &receiver), None, "{request:?}");
         }
         requests.send_replace(Request::Startup);
         drop(requests);
-        assert!(
-            !relinks_automatically(revoked, false, &receiver),
+        assert_eq!(
+            retry_after(revoked, false, &receiver),
+            None,
             "closing Heya does not relink"
         );
+        assert_eq!(retry_after(expired, false, &receiver), None);
     }
 
     #[test]

@@ -51,11 +51,13 @@ export component SessionView inherits Rectangle {
     // Saved chats can be read without a connection, so cancelling pairing
     // works offline instead of leaving an empty window.
     in property <bool> saved-chats;
+    in property <bool> linking;
     in property <image> qr;
     in property <int> seconds;
     callback connect();
     callback disconnect();
     callback relink();
+    callback work-offline();
     private property <bool> active: root.state > 0 && root.state < 8;
     private property <color> window-color: Theme.window;
     background: @linear-gradient(180deg, root.window-color.mix(Theme.accent, 0.9), root.window-color);
@@ -191,9 +193,15 @@ export component SessionView inherits Rectangle {
                     horizontal-alignment: center;
                 }
                 action := SessionButton {
-                    label: root.can-relink ? @tr("Link again") : root.state == 7 ? @tr("Disconnecting…") : root.active ? (root.state == 5 ? @tr("Disconnect") : (root.state == 3 || root.state == 4) && root.saved-chats ? @tr("Work offline") : @tr("Cancel connection")) : @tr("Connect");
+                    label: root.can-relink ? @tr("Link again") : root.state == 7 ? @tr("Disconnecting…") : root.active ? (root.state == 5 ? @tr("Disconnect") : root.linking && root.saved-chats ? @tr("Work offline") : @tr("Cancel connection")) : @tr("Connect");
                     enabled: root.state != 7 && (!root.blocked || root.can-relink);
                     activated => { if root.can-relink { root.relink(); } else if root.active { root.disconnect(); } else { root.connect(); } }
+                }
+
+                // After a connection error while linking, the primary action retries.
+                if root.linking && root.saved-chats && !root.active: offline := SessionButton {
+                    label: @tr("Work offline");
+                    activated => { root.work-offline(); }
                 }
 
                 Text {

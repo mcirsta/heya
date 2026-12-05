@@ -15,6 +15,9 @@ export component OwnStatusButton inherits Rectangle {
     in property <bool> waiting-key-store;
     in property <string> error;
     in property <string> warning;
+    // This computer is not linked: offer a QR code to link it again.
+    in property <bool> can-link;
+    callback link();
     callback choose(int);
     callback edit();
     private property <bool> connected: root.demo || root.connection == 5;
@@ -45,7 +48,7 @@ export component OwnStatusButton inherits Rectangle {
             FocusScope {
                 key-pressed(event)=>{
                     if event.text==Key.Escape {popup.close();focus.focus();return accept;}
-                    if event.text==Key.DownArrow {root.selected=min(3,root.selected+1);return accept;}
+                    if event.text==Key.DownArrow {root.selected=min(root.can-link ? 4 : 3,root.selected+1);return accept;}
                     if event.text==Key.UpArrow {root.selected=max(0,root.selected - 1);return accept;}
                     return reject;
                 }
@@ -75,8 +78,15 @@ export component OwnStatusButton inherits Rectangle {
                         Image {x:10px;y:12px;width:18px;height:18px;source:@image-url("icons/square-pen.svg");colorize:Theme.secondary;}
                         Text {x:40px;width:parent.width - 48px;height:parent.height;text:@tr("Edit status message…");color:parent.enabled ? Theme.text : Theme.dim;vertical-alignment:center;font-size:14px;}
                     }
+                    if root.can-link:link-entry:=MenuControl {
+                        height:42px;label:@tr("Link with QR code…");selected:root.selected==4;enabled:!root.busy;
+                        focused=>{root.selected=4;}
+                        activated=>{popup.close();root.link();}
+                        Image {x:10px;y:12px;width:18px;height:18px;source:@image-url("icons/status-connecting.svg");colorize:Theme.accent;}
+                        Text {x:40px;width:parent.width - 48px;height:parent.height;text:@tr("Link with QR code…");color:parent.enabled ? Theme.text : Theme.dim;vertical-alignment:center;font-size:14px;}
+                    }
                     Text {
-                        text:root.demo ? @tr("Demo changes stay in this window.") : root.blocked ? @tr("Open Settings → Account to reconnect.") : @tr("Invisible keeps Heya connected. Other devices can still show you online.");
+                        text:root.demo ? @tr("Demo changes stay in this window.") : root.can-link ? @tr("This computer is not linked to WhatsApp. Link it with a QR code to connect.") : root.blocked ? @tr("Open Settings → Account to reconnect.") : @tr("Invisible keeps Heya connected. Other devices can still show you online.");
                         color:Theme.secondary;font-size:11px;wrap:word-wrap;
                     }
                 }
