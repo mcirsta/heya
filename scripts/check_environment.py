@@ -54,6 +54,9 @@ def inspect_windows_sdk():
 
 
 def windows_checks(media):
+    arm64 = platform.machine().upper() == "ARM64"
+    tools = ("Microsoft.VisualStudio.Component.VC.Tools.ARM64" if arm64
+             else "Microsoft.VisualStudio.Component.VC.Tools.x86.x64")
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
                    "Microsoft Visual Studio", "Installer", "vswhere.exe")
     # Like the vendored cmake crate: CMAKE, then PATH, then the CMake bundled
@@ -61,24 +64,31 @@ def windows_checks(media):
     cmake = os.environ.get("CMAKE") or shutil.which("cmake")
     if not cmake and vswhere.is_file():
         cmake = subprocess.run(
-            [str(vswhere), "-latest", "-products", "*", "-requires",
-             "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-find",
+            [str(vswhere), "-latest", "-products", "*", "-requires", tools, "-find",
              r"Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"],
             capture_output=True, text=True).stdout.strip()
+    host = "aarch64" if arm64 else "x86_64"
     checks = [
-        inspect_command("Rust MSVC host", ["rustc", "-vV"], expect=r"^host: .*-pc-windows-msvc$"),
+        inspect_command("Rust MSVC host", ["rustc", "-vV"], expect=rf"^host: {host}-pc-windows-msvc$"),
         # cc and openssl-src locate MSVC through Visual Studio, not PATH.
         inspect_command("MSVC C/C++ build tools",
-                        [str(vswhere), "-latest", "-products", "*", "-requires",
-                         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                        [str(vswhere), "-latest", "-products", "*", "-requires", tools,
                          "-property", "installationVersion"], minimum=(17, 0)),
         inspect_windows_sdk(),
         # SQLCipher uses Windows CNG here, so neither Perl nor OpenSSL is needed.
         inspect_command("CMake for the SDK's Opus codec", [cmake or "cmake", "--version"]),
     ]
+    if arm64:
+        # ring compiles its C and assembly with clang on Windows Arm64 only.
+        checks.append(inspect_command("Clang for ring on Arm64", ["clang", "--version"]))
     if media:
-        checks.append({"check": "Windows audio/video", "status": "FAIL",
-                       "detail": "Native playback/recording is not implemented; GStreamer is Linux-only"})
+        # WASAPI and Media Foundation ship with Windows; N editions need the
+        # Media Feature Pack, without which Heya reports media unavailable.
+        mfplat = Path(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "mfplat.dll")
+        checks.append({"check": "Windows audio/video (Media Foundation)",
+                       "status": "OK" if mfplat.is_file() else "FAIL",
+                       "detail": str(mfplat) if mfplat.is_file()
+                       else "mfplat.dll not found; install the Media Feature Pack on N editions"})
     return checks
 
 

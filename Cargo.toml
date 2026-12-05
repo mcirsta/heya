@@ -97,6 +97,11 @@ windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage_Str
 # The fontique API registers the bundled emoji font (font_emoji.rs).
 slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8", default-features = false, features = ["renderer-skia", "unstable-fontique-011"] }
 
+# Windows on Arm always has NEON. Building libopus without runtime CPU
+# detection avoids its MSVC probe, which emits 32-bit ARM opcodes.
+[target.'cfg(all(target_os = "windows", target_arch = "aarch64"))'.dependencies]
+opusic-sys = { version = "0.7.7", features = ["no-runtime-feature-detection"] }
+
 [dev-dependencies]
 flate2 = "1"
 # Independent reader for checking Heya's stored ZIP output in tests.

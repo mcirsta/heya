@@ -66,6 +66,15 @@ Perl, NASM and OpenSSL are not needed: SQLCipher uses Windows CNG on Windows
 .\rustup-init.exe -y --default-host x86_64-pc-windows-msvc
 ```
 
+On Windows on Arm, build natively with the Arm64 tools instead. The
+`windows-11-arm` CI leg builds this way.
+
+| Tool | Why | Source |
+| --- | --- | --- |
+| Rust with the `aarch64-pc-windows-msvc` host | Native Arm64 build | [rustup-init.exe for Arm64](https://win.rustup.rs/aarch64) |
+| Build Tools components *MSVC Arm64 build tools* (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`) and *C++ Clang compiler* (`Microsoft.VisualStudio.Component.VC.Llvm.Clang`) | Arm64 linker and libraries | [vs_BuildTools.exe](https://aka.ms/vs/17/release/vs_BuildTools.exe) |
+| LLVM for Windows on Arm (`LLVM-*-woa64.exe`, with *Add LLVM to the system PATH*) | `ring` compiles its C and assembly with `clang` on Arm64 only, and Visual Studio's own clang is not on `PATH` | [LLVM releases](https://github.com/llvm/llvm-project/releases) |
+
 The Build Tools' CMake is only on `PATH` inside a Developer PowerShell, but an
 ordinary shell needs no setup: the vendored `cmake` crate finds the copy bundled
 with the Visual Studio installation that provides the C compiler. Upstream only
@@ -80,8 +89,9 @@ On the first build, `skia-bindings` downloads prebuilt Skia binaries from
 GitHub, so network access is required. If no prebuilt binary exists for the
 selected feature set, it builds Skia from source, which also needs LLVM/Clang,
 Python and Ninja. Keeping Vulkan out of the Windows Skia build (below) keeps
-the feature set to Slint's usual Windows one. Whether a prebuilt binary exists
-for it has not been checked.
+the feature set to Slint's usual Windows one. The x64 build downloads the
+prebuilt `x86_64-pc-windows-msvc-d3d-ganesh-gl-jpegd-jpege-pdf` binary, and the
+same skia-binaries release has the `aarch64-pc-windows-msvc` one.
 
 ```powershell
 python scripts/check_environment.py
@@ -562,6 +572,39 @@ afterwards, and badge drawing and icon creation. Still to check, by the
 owner, in Heya: launch it twice, including from a minimized window, and see
 the first window come forward; check the badge with unread chats, at 100%
 and at a higher display scale.
+
+## Phase 5 progress
+
+Slice 1, the Arm64 CI leg. `.github/workflows/windows.yml` runs the same job
+on `windows-2025` (x64) and `windows-11-arm` (Windows 11 on Arm64): build,
+clippy, the synthetic tests and both demo start-ups. The Arm leg first checks
+that the runner and Rust's host are native Arm64 and that `clang` is present.
+Both legs now fail if the demo fell back from Direct3D 12 to Skia's CPU
+renderer, or if the startup trace reports another architecture. Before this,
+a Direct3D 12 failure still passed.
+
+Native dependencies on Arm64:
+
+- Skia: prebuilt binaries exist, so no LLVM, Python or Ninja.
+- ring: compiles its C and assembly with `clang` on Windows Arm64. The Arm
+  runner image includes LLVM.
+- SQLCipher: the CNG provider does not depend on the architecture.
+- libopus: `opusic-sys` 0.7.5 passed misnamed NEON options. libopus therefore
+  kept its runtime CPU detection, whose MSVC probe emits 32-bit ARM opcodes.
+  Heya now locks 0.7.7, which corrects the names and leaves the x86 options
+  unchanged. On Windows Arm64 only, Heya also enables
+  `no-runtime-feature-detection`, since NEON is always present there. On macOS
+  arm64 the corrected names now reach libopus, and the macOS voice tests cover
+  that.
+- Risk to watch: the vendored `cmake` crate passes `-Thost=x64` for Arm64
+  targets. If the Arm leg's libopus build fails on it, patch the crate to use
+  the native Arm64 host tools.
+
+A green Arm leg establishes that Heya builds natively and passes the synthetic
+suite and demo start-up on Windows 11 Arm64, with Direct3D 12 on WARP. It does
+not establish real Arm GPU drivers, audio or camera hardware, Windows 10 on
+Arm, or an Arm64 installer. The installer is a later slice, built on the
+packaging workflow.
 
 ## Changes made in this preparation
 

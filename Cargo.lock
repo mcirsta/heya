@@ -2507,6 +2507,7 @@ dependencies = [
  "libc",
  "ogg",
  "opus",
+ "opusic-sys",
  "png",
  "qrcodegen",
  "rusqlite",
@@ -4102,9 +4103,9 @@ dependencies = [
 
 [[package]]
 name = "opusic-sys"
-version = "0.7.5"
+version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9d1ecdf206421bc74343ab3bb2f30ad2abbfee41fa341f7181fecbaf957769a"
+checksum = "986d749e9dc12035f11bf3ecc83a2a696ff7534d4143be9469a4a0faa25b9fd1"
 dependencies = [
  "cmake",
 ]
