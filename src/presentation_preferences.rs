@@ -314,6 +314,8 @@ fn apply(ui: &AppWindow, preferences: &Preferences) {
     ui.set_auto_download_photos(preferences.auto_download_photos);
     ui.set_enter_sends(preferences.enter_sends);
     ui.set_show_shortcut_hint(preferences.show_shortcut_hint);
+    #[cfg(windows)]
+    crate::windows_tray::set_preferences(ui, preferences);
 }
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -662,11 +664,30 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                     },
                     ui.get_storage_encrypted(),
                 ),
-                pending(
-                    "Keep running when the window closes",
-                    "Continue in the tray; closing the window currently quits Heya.",
-                ),
-                pending("Start at login", "Start Heya in the tray when you sign in."),
+                if preferences::TRAY {
+                    toggle(
+                        "keep_running",
+                        "Keep running when the window closes",
+                        "Stay in the notification area to receive messages and notifications. Quit Heya from its icon there.",
+                        p.keep_running,
+                    )
+                } else {
+                    pending(
+                        "Keep running when the window closes",
+                        "Continue in the tray; closing the window currently quits Heya.",
+                    )
+                },
+                // The demo never changes how Windows starts programs.
+                if preferences::TRAY && !ui.get_demo_mode() {
+                    toggle(
+                        "start_at_login",
+                        "Start at login",
+                        "Start Heya when you sign in, in the notification area if it keeps running.",
+                        p.start_at_login,
+                    )
+                } else {
+                    pending("Start at login", "Start Heya in the tray when you sign in.")
+                },
                 pending(
                     "Proxy",
                     "Configure a proxy for the connection and media downloads.",

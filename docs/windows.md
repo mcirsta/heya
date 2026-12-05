@@ -43,6 +43,7 @@ a time. The Gap column lists what is still unverified or missing.
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window |
 | Taskbar badge | Unread chats as an overlay icon ([Phase 4 progress](#phase-4-progress)) | Not yet seen on a real taskbar |
 | Notifications | Toasts for new messages in chats you are not reading, with an option to hide names and text ([Phase 4 progress](#phase-4-progress)) | Not yet seen with the installed build |
+| Notification area | Icon with the unread count and connection state; keeps Heya running after its window closes; pauses notifications; starts at login ([Phase 4 progress](#phase-4-progress)) | Not yet seen on a real taskbar |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
 | Accessibility | Bridge disabled in the pinned Slint snapshot | Same as Linux and macOS |
 
@@ -640,6 +641,47 @@ scheme's command and its removal. Still to check, by the owner, with the
 installed build: a message in another chat shows a toast; clicking it opens
 that chat both while Heya runs and after it has closed; the privacy switch
 hides the text.
+
+**Notification-area slice** (`src/windows_tray.rs`, 5 December 2026).
+- Settings → System → **Keep running when the window closes** (off by
+  default) puts Heya's icon in the notification area. Closing the window then
+  hides it; Heya stays connected, keeps the archive current and still shows
+  toasts. An incoming call brings the window back so it can be answered. The
+  first time, a notification says Heya is still running. Without
+  the icon, for example while Explorer is not running, closing quits as
+  before. Other platforms keep both rows marked as not yet available.
+- The icon is Heya's, with the unread-chat count in its corner ("9+" above
+  9), cut out from the teal so it stays readable. It turns grey while Heya is
+  not connected. The tooltip gives the count and any connection problem
+  (connecting, offline, not linked), never names or message text. A click,
+  or Enter on the focused icon, brings the window back. If Explorer restarts,
+  the icon is added again.
+- Its menu: **Open Heya**; **Pause notifications** for 1 hour, for 8 hours,
+  or until turned back on; and **Quit Heya**, which runs the usual shutdown.
+  A timed pause lasts for this run only, and messages that arrive during it
+  are never announced. "Until I turn them back on" switches off the
+  Notifications setting, so it lasts. While paused or off, the menu says so
+  and offers **Resume notifications**.
+- **Start at login** (off by default; not in the demo) writes
+  `"<heya.exe>" --background` as the `org.heya.Heya` value under HKCU's
+  `Run` key, and removes it when switched off. Heya rewrites it at each start,
+  so it follows the program that last ran. A failure shows in Settings. With
+  Keep running on, `--background` starts with only the icon; the window
+  appears, and restores its saved placement, when opened from the icon, the
+  Start menu, a toast or a link. Otherwise it opens the window as usual. A
+  value disabled under Settings → Apps → Startup stays disabled.
+- Uninstalling removes the login item, through `heya.exe --heya-uninstall`.
+  The uninstaller refuses while Heya runs, including in the notification
+  area; quit it from the icon first.
+
+Tests: the connection states the icon distinguishes, tooltips, icons at
+small-icon sizes from 16 to 40 pixels with the count drawn and grey when not
+connected, the login item written with a quoted Unicode path and removed
+under a test key, and the settings being refused elsewhere. The installer
+check registers the login item before uninstalling and confirms its
+removal. Still to check, by the owner, in Heya: the icon, its menu and
+tooltip at 100% and a higher scale; closing and reopening the window; a
+pause; and signing in with Start at login on.
 
 **Packaging slice 1**, a per-user Inno Setup installer (`packaging/windows/heya.iss`,
 Inno Setup 6.3 or later).

@@ -80,6 +80,8 @@ fn digits(value: &str) -> Option<String> {
 /// Returns whether a direct chat preview was loaded.
 pub fn receive(ui: &AppWindow, raw: Option<String>, focus: bool) -> bool {
     if focus {
+        #[cfg(windows)]
+        crate::windows_tray::reveal(ui);
         ui.window().with_winit_window(|window| {
             window.set_minimized(false);
             window.focus_window();

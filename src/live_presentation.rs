@@ -143,6 +143,11 @@ pub(crate) fn publish(ui: &AppWindow, snapshot: &Snapshot) {
         )
     ));
     ui.set_connection_state(state);
+    #[cfg(windows)]
+    crate::windows_tray::set_connection(crate::windows_tray::Connection::from_state(
+        state,
+        ui.get_connection_can_relink(),
+    ));
     // Once a code is shown, the pairing screen stays between codes, while the
     // backend fetches new ones and after errors, until linking succeeds or
     // the user works offline.

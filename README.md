@@ -572,7 +572,9 @@ Closing the window quits Heya: queued drafts/settings are saved, audio work is
 cancelled, active file exports are cancelled, and the SDK flushes before the session lock is released. Published
 audio, download and upload sources are cleared before waiting for SDK ownership to end; retaining
 the audio channel value previously caused a 15-second cleanup timeout after closing.
-There is no background/tray mode. Cleanup failures now log a fixed stage or
+On Windows, "Keep running when the window closes" instead hides the window and
+leaves Heya in the notification area until Quit in its icon's menu
+(docs/windows.md); elsewhere there is no background mode. Cleanup failures now log a fixed stage or
 persistence flags without account identifiers.
 
 The main window remembers its normal size, maximized state and fullscreen state.

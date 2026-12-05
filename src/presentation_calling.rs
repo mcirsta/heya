@@ -140,6 +140,12 @@ pub fn publish(ui: &AppWindow, status: &Status) {
     let error = status.error.map_or("", |e| e.label());
     let report_error =
         status.error.is_some() && (before != status.phase || global.get_error() != error);
+    // A call that rings while Heya runs hidden in the notification area
+    // brings the window back, so it can be answered.
+    #[cfg(windows)]
+    if !status.offer.is_empty() && global.get_offer().is_empty() && !ui.window().is_visible() {
+        crate::whatsapp_link::receive(ui, None, true);
+    }
     global.set_chat(status.chat);
     global.set_offer(status.offer.as_str().into());
     global.set_available(status.available);

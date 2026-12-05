@@ -57,32 +57,42 @@ fn label(count: u32) -> String {
 
 /// A `side`-pixel PNG: the count in white on an accent circle.
 fn draw(count: u32, side: u32) -> Option<Vec<u8>> {
-    static INTER: &[u8] = include_bytes!("../ui/assets/InterVariable.ttf");
     let edge = i32::try_from(side).ok()?;
     let mut surface = surfaces::raster_n32_premul((edge, edge))?;
-    let canvas = surface.canvas();
-    canvas.clear(Color::TRANSPARENT);
-    let mut paint = Paint::default();
-    paint.set_anti_alias(true);
-    paint.set_color(BACKGROUND);
+    surface.canvas().clear(Color::TRANSPARENT);
     let middle = side as f32 / 2.;
-    canvas.draw_circle((middle, middle), middle, &paint);
-    let typeface = FontMgr::new().new_from_data(skia_safe::Data::new_copy(INTER), None)?;
-    let text = label(count);
-    let mut font = Font::from_typeface(typeface, side as f32 * 0.72);
-    font.set_embolden(true);
-    let (width, _) = font.measure_str(&text, None);
-    let room = side as f32 * 0.8;
-    if width > room {
-        font.set_size(font.size() * room / width);
-    }
-    let (width, bounds) = font.measure_str(&text, None);
-    paint.set_color(Color::WHITE);
-    let origin = (middle - width / 2., middle - bounds.center_y());
-    canvas.draw_str(&text, origin, &font, &paint);
+    draw_count(surface.canvas(), (middle, middle), middle, &label(count))?;
     let image = surface.image_snapshot();
     let pixels = image.encode(None, skia_safe::EncodedImageFormat::PNG, None)?;
     Some(pixels.as_bytes().to_vec())
+}
+
+/// `text` in bold white, fitted inside an accent circle. Shared with the
+/// notification-area icon (windows_tray.rs).
+pub(crate) fn draw_count(
+    canvas: &skia_safe::Canvas,
+    center: (f32, f32),
+    radius: f32,
+    text: &str,
+) -> Option<()> {
+    static INTER: &[u8] = include_bytes!("../ui/assets/InterVariable.ttf");
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true);
+    paint.set_color(BACKGROUND);
+    canvas.draw_circle(center, radius, &paint);
+    let typeface = FontMgr::new().new_from_data(skia_safe::Data::new_copy(INTER), None)?;
+    let mut font = Font::from_typeface(typeface, radius * 1.44);
+    font.set_embolden(true);
+    let (width, _) = font.measure_str(text, None);
+    let room = radius * 1.6;
+    if width > room {
+        font.set_size(font.size() * room / width);
+    }
+    let (width, bounds) = font.measure_str(text, None);
+    paint.set_color(Color::WHITE);
+    let origin = (center.0 - width / 2., center.1 - bounds.center_y());
+    canvas.draw_str(text, origin, &font, &paint);
+    Some(())
 }
 
 fn icon(count: u32) -> Option<HICON> {

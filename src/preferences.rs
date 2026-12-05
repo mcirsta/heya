@@ -5,6 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Whether this platform has Heya's notification-area icon, which keeping
+/// Heya running and starting it at login rely on.
+pub const TRAY: bool = cfg!(windows);
+
 pub const THEMES: &[&str] = &[
     "Follow system",
     "Light",
@@ -34,6 +38,12 @@ pub struct Preferences {
     pub send_receipts: bool,
     pub notifications: bool,
     pub notification_previews: bool,
+    /// Closing the window leaves Heya in the notification area.
+    pub keep_running: bool,
+    /// Start Heya when the user signs in.
+    pub start_at_login: bool,
+    /// The one-time hint that Heya still runs after its window closed.
+    pub tray_hint_shown: bool,
     pub audio: crate::audio_devices::Settings,
     pub download_directory: PathBuf,
 }
@@ -60,6 +70,9 @@ impl Default for Preferences {
             send_receipts: true,
             notifications: true,
             notification_previews: true,
+            keep_running: false,
+            start_at_login: false,
+            tray_hint_shown: false,
             audio: Default::default(),
             download_directory: default_download_directory(),
         }
@@ -121,6 +134,16 @@ impl Preferences {
                     &mut self.notifications
                 } else {
                     &mut self.notification_previews
+                };
+                *field = value == 1;
+            }
+            "keep_running" | "start_at_login" | "tray_hint_shown"
+                if TRAY && (0..=1).contains(&value) =>
+            {
+                let field = match key {
+                    "keep_running" => &mut self.keep_running,
+                    "start_at_login" => &mut self.start_at_login,
+                    _ => &mut self.tray_hint_shown,
                 };
                 *field = value == 1;
             }
@@ -246,6 +269,15 @@ mod tests {
         save(&path, &settings).unwrap();
         assert!(!load(&path).unwrap().connect_automatically);
         assert!(!settings.change("connect_automatically", 2));
+        // Keeping Heya running and starting it at login need its tray icon.
+        for key in ["keep_running", "start_at_login", "tray_hint_shown"] {
+            assert_eq!(settings.change(key, 1), TRAY);
+            assert!(!settings.change(key, 2));
+        }
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.keep_running, TRAY);
+        assert_eq!(loaded.start_at_login, TRAY);
         let previous = std::fs::read(&path).unwrap();
         settings.version = 2;
         assert!(save(&path, &settings).is_err());

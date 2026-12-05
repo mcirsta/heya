@@ -187,6 +187,8 @@ mod windows_taskbar;
 #[cfg(windows)]
 mod windows_tempo;
 #[cfg(windows)]
+mod windows_tray;
+#[cfg(windows)]
 mod windows_video;
 #[cfg(windows)]
 mod windows_wasapi;
@@ -213,6 +215,8 @@ struct Options {
     software_rendering: bool,
     startup_check: bool,
     change_storage: Option<storage::Mode>,
+    /// Started at login: stay in the notification area when Heya keeps running.
+    background: bool,
     link: Option<String>,
 }
 
@@ -232,6 +236,7 @@ fn options_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options
             }
             "--demo" => options.demo = true,
             "--offline" => options.offline = true,
+            "--background" if cfg!(windows) => options.background = true,
             "--light" => options.theme = Some("Light".into()),
             "--dark" => options.theme = Some("Dark".into()),
             "--ui-benchmark" => options.ui_benchmark = true,
@@ -342,6 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("--heya-uninstall") {
         windows_native::remove_pdf_container();
+        windows_tray::remove_login_item();
         std::process::exit(0);
     }
     if std::env::args().nth(1).as_deref() == Some("--heya-call-audio-worker") {
@@ -628,12 +634,47 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
         .ui_benchmark
         .then(|| presentation::benchmark::start(&ui, &runtime))
         .transpose()?;
-    #[cfg(not(target_os = "macos"))]
-    startup::gui_step(trace, "window_show", options.software_rendering, || {
-        ui.show()
-    })?;
-    window_state.shown(&ui);
-    startup::observe_window(&ui, trace);
+    // Started at login while Heya keeps running: only its notification-area
+    // icon appears until the user opens the window.
+    #[cfg(windows)]
+    let start_hidden = options.background && !options.demo && windows_tray::is_shown();
+    #[cfg(not(windows))]
+    let start_hidden = options.background;
+    #[cfg(windows)]
+    {
+        if !options.demo {
+            runtime.spawn(windows_tray::keep_login_item(
+                current_preferences.clone(),
+                ui.as_weak(),
+            ));
+        }
+        // Closing the window hides it while Heya keeps running; otherwise
+        // the event loop, which runs until told to quit, ends.
+        let weak = ui.as_weak();
+        ui.window().on_close_requested(move || {
+            if !weak
+                .upgrade()
+                .is_some_and(|ui| windows_tray::window_closed(&ui))
+            {
+                let _ = slint::quit_event_loop();
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    if start_hidden {
+        #[cfg(windows)]
+        {
+            let window_state = window_state.clone();
+            windows_tray::start_hidden(move |ui| window_state.shown(ui));
+        }
+    } else {
+        #[cfg(not(target_os = "macos"))]
+        startup::gui_step(trace, "window_show", options.software_rendering, || {
+            ui.show()
+        })?;
+        window_state.shown(&ui);
+        startup::observe_window(&ui, trace);
+    }
     whatsapp_link::receive(&ui, options.link, false);
     #[cfg(any(target_os = "linux", windows))]
     let link_task = link_receiver.map(|mut receiver| {
@@ -695,9 +736,15 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     trace.record("event_loop", "enter");
     let result = if termination.load(std::sync::atomic::Ordering::SeqCst) {
         Ok(())
+    } else if cfg!(windows) {
+        // A hidden window does not end the loop: the close handler or the
+        // tray icon's Quit does.
+        slint::run_event_loop_until_quit()
     } else {
         slint::run_event_loop()
     };
+    #[cfg(windows)]
+    windows_tray::remove();
     #[cfg(any(target_os = "linux", windows))]
     if let Some(task) = link_task {
         task.abort();

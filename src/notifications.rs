@@ -160,6 +160,22 @@ pub fn open_pending_chat(ui: &crate::AppWindow) {
     ui.invoke_select_chat(chat);
 }
 
+/// When a pause from the tray icon ends, in Unix seconds; zero when none was
+/// set. It lasts for this run only; turning notifications off lasts longer.
+static PAUSED_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Holds back notifications until `deadline`, in Unix seconds, or ends a
+/// pause with zero. Messages that arrive meanwhile are never announced.
+pub fn pause_until(deadline: i64) {
+    PAUSED_UNTIL.store(deadline, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The end of the current pause, if one is still running at `now`.
+pub fn paused_until(now: i64) -> Option<i64> {
+    let deadline = PAUSED_UNTIL.load(std::sync::atomic::Ordering::Relaxed);
+    (deadline > now).then_some(deadline)
+}
+
 /// Notifies for new messages while the live window is open. The tracker keeps
 /// counting while notifications are off, so turning them on announces only
 /// messages that arrive afterwards.
@@ -194,7 +210,7 @@ pub async fn run(
                 looking.then(|| ui.get_selected_id()),
                 previews,
             );
-        if !enabled {
+        if !enabled || paused_until(chrono::Utc::now().timestamp()).is_some() {
             return;
         }
         for arrival in arrivals {

@@ -105,6 +105,7 @@ Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueN
 [Run]
 Filename: "{app}\heya.exe"; Description: "Open Heya"; Flags: nowait postinstall skipifsilent
 
-; Removes the PDF helper's AppContainer registration (docs/windows.md).
+; Removes the PDF helper's AppContainer registration and the login item
+; (docs/windows.md).
 [UninstallRun]
 Filename: "{app}\heya.exe"; Parameters: "--heya-uninstall"; RunOnceId: "RemovePdfContainer"; Flags: runhidden waituntilterminated

@@ -34,10 +34,14 @@ pub async fn run(ui: slint::Weak<AppWindow>, snapshots: watch::Receiver<Snapshot
         crate::live_presentation::present_latest(ui.clone(), snapshots, |ui, snapshot| {
             if let Some(view) = &snapshot.view {
                 crate::windows_taskbar::set_badge(ui, view.unread_chats);
+                crate::windows_tray::set_unread(view.unread_chats);
             }
         })
         .await;
-        let _ = ui.upgrade_in_event_loop(|ui| crate::windows_taskbar::set_badge(&ui, 0));
+        let _ = ui.upgrade_in_event_loop(|ui| {
+            crate::windows_taskbar::set_badge(&ui, 0);
+            crate::windows_tray::set_unread(0);
+        });
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = (ui, snapshots);
