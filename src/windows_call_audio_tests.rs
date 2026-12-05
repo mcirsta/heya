@@ -96,7 +96,15 @@ fn heya_side_conversion_keeps_frame_counts() {
 
 #[test]
 fn calls_and_voice_messages_are_enabled_on_windows() {
-    const { assert!(crate::audio::SUPPORTED && crate::audio::RECORDING && crate::audio::PLAYBACK) };
+    const {
+        assert!(
+            crate::audio::SUPPORTED
+                && crate::audio::RECORDING
+                && crate::audio::PLAYBACK
+                && crate::call_video::SUPPORTED
+                && crate::video::SUPPORTED
+        )
+    };
 }
 
 /// Owner probe: opens the communications microphone and speaker for about ten

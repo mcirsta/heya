@@ -342,8 +342,8 @@ impl Controller {
             publish(updates, status);
             return true;
         }
-        // Where call audio works but camera video does not (Windows for now), a
-        // video call fails before any device opens.
+        // Where call audio works but camera video does not, a video call fails
+        // before any device opens.
         if video_mode
             && matches!(input, Input::Microphone)
             && crate::audio::SUPPORTED

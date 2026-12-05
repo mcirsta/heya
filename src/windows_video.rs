@@ -196,7 +196,7 @@ fn layout(current: &IMFMediaType, native: &IMFMediaType) -> Result<Layout, Error
 }
 
 /// An `MFVideoArea` within the frame, or the whole frame.
-fn aperture(area: Option<[u8; 16]>, width: u32, height: u32) -> (u32, u32, u32, u32) {
+pub(crate) fn aperture(area: Option<[u8; 16]>, width: u32, height: u32) -> (u32, u32, u32, u32) {
     let full = (0, 0, width, height);
     let Some(area) = area else { return full };
     let x = i64::from(i16::from_le_bytes([area[2], area[3]]));

@@ -16,6 +16,7 @@ pub const MAX_UNIT: usize = 2 * 1024 * 1024;
 /// Camera video calls; received-video playback is `video::SUPPORTED`.
 pub const SUPPORTED: bool = cfg!(any(
     target_os = "macos",
+    windows,
     all(target_os = "linux", feature = "media-gstreamer")
 ));
 const MAGIC: &[u8] = b"HEYA-CALL-VIDEO/1\n";
@@ -375,6 +376,7 @@ fn error_code(error: Error) -> u8 {
 #[cfg_attr(
     not(any(
         target_os = "macos",
+        windows,
         all(target_os = "linux", feature = "media-gstreamer")
     )),
     allow(dead_code)
@@ -612,8 +614,13 @@ fn platform(synthetic: bool) -> Result<Box<dyn Device>, Error> {
     {
         Ok(Box::new(crate::macos_call_video::Video::new(synthetic)?))
     }
+    #[cfg(windows)]
+    {
+        Ok(Box::new(crate::windows_call_video::Video::new(synthetic)?))
+    }
     #[cfg(not(any(
         target_os = "macos",
+        windows,
         all(target_os = "linux", feature = "media-gstreamer")
     )))]
     {

@@ -40,7 +40,7 @@ unverified.
 | Open/save/folder dialogs | `IFileOpenDialog`/`IFileSaveDialog` on an STA thread, modal to Heya ([Phase 1 progress](#phase-1-progress)) | Interactive check through Heya's window |
 | PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, calls | WASAPI playback, recording and call audio; Opus through libopus ([Phase 2 progress](#phase-2-progress)) | Owner hardware probes and live checks |
-| Video | Media Foundation playback and posters ([Phase 3 progress](#phase-3-progress)); video calls off | Owner checks; camera calls (phase 3, slice 2) |
+| Video | Media Foundation playback, posters and camera video calls ([Phase 3 progress](#phase-3-progress)) | Owner checks with a real camera and a phone |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | No-op | `ITaskbarList3` overlay icon |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
@@ -396,9 +396,9 @@ work on Windows.
 - `audio::SUPPORTED` is now true on Windows, so all three audio flags are
   equal on every platform. Call buttons are enabled, and ring and ringback
   tones play through slice 3 on the playback device (the console default,
-  not the communications default). Video calls stay off until phase 3: they
-  fail with "video unavailable" before any device opens, and incoming video
-  calls show that error instead of ringing.
+  not the communications default). Video calls stayed off until phase 3's
+  second slice: they failed with "video unavailable" before any device
+  opened, and incoming video calls showed that error instead of ringing.
 - The call helper opens the chosen microphone and speaker, or the
   communications defaults, as WASAPI shared streams of 16 kHz mono with
   200 ms buffers. Windows converts when it can and slice 1's converter
@@ -442,8 +442,8 @@ probe below exercises the devices. Still to run, by the owner:
 
 Phase 3 has two lean slices: received-video playback with posters, then
 camera video calls. `video::SUPPORTED` covers playback and posters;
-`call_video::SUPPORTED` covers camera calls and stays false on Windows until
-slice 2. On Linux and macOS the two flags are equal.
+`call_video::SUPPORTED` covers camera calls. Both are now true on Windows, and
+the two flags are equal on every platform.
 
 **Slice 1** (`src/windows_video.rs`). Received videos play on Windows, and
 posters are generated for videos without a usable thumbnail.
@@ -482,8 +482,54 @@ Heya:
 - a portrait phone video is upright, and speech stays in sync with lips;
 - a chosen output device and volume are used; unplugging it shows the
   playback error;
-- an HEVC video shows the format error, and video calls still say video is
-  unavailable.
+- an HEVC video shows the format error.
+
+**Slice 2** (`src/windows_call_video.rs`). Video calls work on Windows, in
+the existing call-video helper.
+- A `heya-call-camera` thread, one per camera-on period, opens the default
+  camera through Media Foundation's source reader. It picks the smallest
+  native mode at least 640 wide at 15 fps or more, uncompressed before MJPEG,
+  and has the reader convert it to NV12 within 640x480 at the same aspect.
+  Frames closer than 60 ms are dropped. Turning the camera off shuts the
+  source down, which releases the camera and its light, while the decoder
+  keeps showing the other side. The call's 90 kHz timeline continues across
+  camera off and on.
+- Microsoft's software H.264 encoder transform makes constrained baseline at
+  700 kbit/s in low-latency mode, one access unit per picture, with an IDR at
+  least every 15 frames and on request. SPS and PPS precede every IDR, after
+  the access unit delimiter the encoder writes first.
+- Microsoft's software H.264 decoder transform, in low-latency mode, turns
+  the other side's stream into NV12, cropped to the display aperture and
+  converted to RGBA (BT.601 limited range) within 960 pixels at most 15 times
+  a second. Missing parameter sets or a decoding failure ask the other side
+  for a keyframe; a resolution change is followed.
+- Errors: denied camera access (Settings > Privacy > Camera, including
+  desktop apps) is `Permission`; no camera is `NoCamera`; a camera that fails
+  or is unplugged is `Device`; no Media Foundation or no H.264 transforms is
+  `Codec`; `mf.dll` joins the delay-loaded libraries. A camera thread that
+  does not stop within 2 s is `Unresponsive`. Opening never blocks the
+  helper's loop, so the parent's watchdog keeps getting answers.
+- Hardware encoders and decoders are not used; at 640x480 and 15 fps the
+  software transforms are enough. Peers sending BT.709 video may look
+  slightly off in colour.
+
+Tests: colour conversion, scaling, row layout and bounds, parameter-set
+placement, camera mode choice and RTP time, then the real transforms without
+a camera: IDRs at the start, on request and every 15 frames, the baseline
+profile, decoded pictures matching the source, a P-frame before any IDR
+asking for a keyframe, a damaged IDR not failing the call, and 640x360 and
+1280x720 streams after a format change. The call-video helper's loopback test
+runs the transforms with a synthetic camera in CI. Still to run, by the
+owner:
+
+- `cargo test --locked -- --ignored --nocapture windows_camera_probe` opens
+  the default camera for five seconds and prints only the size, frame rate,
+  bit rate and decoded size, then releases the camera; check that its light
+  goes out. Run it again with camera access for desktop apps off
+  (`Permission`) and with the Camera app open.
+- In Heya, a deliberate video call with a phone: your preview, the phone
+  shows your video, the phone's video turns with the phone, turn the camera
+  off and on, and watch CPU use in Task Manager.
 
 ## Changes made in this preparation
 
