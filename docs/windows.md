@@ -700,7 +700,7 @@ shortcut, entry, link registration and the PDF helper's AppContainer (which
 the script registers first, as Heya's first preview does) but keeps marker
 files in both data folders. The installer and its checksum are kept
 for 14 days as `windows-x64-testing`; nothing is published. A signing step is
-in place and switched off.
+in place and stays switched off: builds are unsigned by decision.
 
 The first green run (run 47521804595, commit 5b85c3d) compiled the installer
 in 28 s and passed every check above except the link checks, which came
@@ -711,7 +711,7 @@ the task registers it, and uninstalling removes it.
 
 This establishes that the x64 installer installs, upgrades and uninstalls
 silently for one user on Windows Server 2025. It does not establish the
-interactive wizard, SmartScreen on a downloaded unsigned installer, signing,
+interactive wizard, SmartScreen on a downloaded unsigned installer,
 a client Windows 10 machine without the Visual C++ runtime installed (the
 import check covers that only statically), notifications, a running Heya
 blocking Setup, or a browser or another app actually opening a `whatsapp:`
@@ -1161,8 +1161,8 @@ phase 4's condition on both architectures. It meets phase 5's with the
 and installer pass there. Phase 3's synthetic clips play in CI. The other
 conditions need the owner on real hardware: the local demo, pairing and
 messaging, the audio and camera checks, and the installed build's
-notifications, badge and links. Signing and echo cancellation wait for the
-decisions below.
+notifications, badge and links. Echo cancellation waits for the owner's test
+call; builds stay unsigned (decision 3).
 
 Windows 11 on Arm can also run the x64 build under emulation. Windows 10 on
 Arm cannot: it emulates only 32-bit x86.
@@ -1185,8 +1185,8 @@ Arm cannot: it emulates only 32-bit x86.
 3. **Packaging: decided on 5 December 2026.** An Inno Setup installer,
    installed per user under `%LOCALAPPDATA%\Programs` without an
    administrator prompt. Notifications get their identity from the Start-menu
-   shortcut's AppUserModelID. Builds stay unsigned for now; the release
-   workflow keeps a signing step, switched off, for a later certificate.
+   shortcut's AppUserModelID. Builds are unsigned, decided on 5 December
+   2026; the switched-off signing step stays only in case that changes.
    On the same day: ARM64 (phase 5) is validated on a GitHub Windows Arm
    runner, and echo cancellation for calls waits for the owner's test call.
 4. **Native bindings.** The `windows` crate (already locked) is proposed,
