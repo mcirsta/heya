@@ -280,7 +280,9 @@ fn options_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options
                 return Ok(None);
             }
             link if link.split_once(':').is_some_and(|(scheme, _)| {
-                scheme.eq_ignore_ascii_case("whatsapp") || scheme.eq_ignore_ascii_case("https")
+                scheme.eq_ignore_ascii_case("whatsapp")
+                    || scheme.eq_ignore_ascii_case("https")
+                    || (cfg!(windows) && scheme.eq_ignore_ascii_case(notifications::SCHEME))
             }) && options.link.is_none() =>
             {
                 options.link = Some(arg)
@@ -846,5 +848,20 @@ mod option_tests {
             startup.startup_trace,
             Some(PathBuf::from("/tmp/startup.log"))
         );
+    }
+
+    #[test]
+    fn toast_links_are_accepted_bare_only_on_windows() {
+        let link = "org.heya.heya:chat/42";
+        let after = options_from(["--", link].map(String::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.link.as_deref(), Some(link));
+        let bare = options_from([link.to_owned()]);
+        if cfg!(windows) {
+            assert_eq!(bare.unwrap().unwrap().link.as_deref(), Some(link));
+        } else {
+            assert!(bare.is_err());
+        }
     }
 }

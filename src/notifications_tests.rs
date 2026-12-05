@@ -155,3 +155,119 @@ fn returning_chats_count_as_new_and_seconds_are_coarse() {
         1
     );
 }
+
+#[test]
+fn toast_links_name_exactly_one_chat() {
+    assert_eq!(chat_link(42), "org.heya.heya:chat/42");
+    assert_eq!(chat_from_link(&chat_link(42)), Some(42));
+    assert_eq!(chat_from_link(&chat_link(ChatId::MAX)), Some(ChatId::MAX));
+    assert_eq!(chat_from_link("ORG.Heya.Heya:chat/7"), Some(7));
+    for junk in [
+        "",
+        "chat/1",
+        "org.heya.heya:",
+        "org.heya.heya:chat/",
+        "org.heya.heya:chat/0",
+        "org.heya.heya:chat/007",
+        "org.heya.heya:chat/-1",
+        "org.heya.heya:chat/+1",
+        "org.heya.heya:chat/1/",
+        "org.heya.heya:chat/1?x=2",
+        "org.heya.heya:chat/1#x",
+        "org.heya.heya:chat/ 1",
+        "org.heya.heya:chat/2147483648",
+        "org.heya.heya:chat/\u{0661}",
+        "org.heya.heya://chat/1",
+        "org.heya.heya:Chat/1",
+        "org.heya.heyax:chat/1",
+        "whatsapp:chat/1",
+    ] {
+        assert_eq!(chat_from_link(junk), None, "{junk:?}");
+    }
+}
+
+/// A toast click while Heya starts waits until the chat list is shown, then
+/// opens its chat once, outside the Archived folder; in a running Heya it
+/// opens at once.
+pub(crate) fn check_ui() {
+    use crate::{
+        live_presentation,
+        messaging::{self, Command},
+    };
+    let ui = crate::AppWindow::new().unwrap();
+    ui.set_demo_mode(false);
+    let (tx, mut commands) = tokio::sync::mpsc::channel(4);
+    live_presentation::bind_messages(&ui, tx);
+    let publish = |archived_view: bool| {
+        live_presentation::publish_messages(
+            &ui,
+            &messaging::Snapshot {
+                revision: ui.get_live_revision(),
+                view: Some(std::sync::Arc::new(crate::archive::View {
+                    archived_view,
+                    ..Default::default()
+                })),
+                ..messaging::Snapshot::empty()
+            },
+        )
+    };
+
+    // Two clicks before the archive opens; the second replaces the first.
+    open_chat(&ui, 41);
+    #[cfg(windows)]
+    {
+        let link = Some("ORG.HEYA.HEYA:chat/42".to_owned());
+        assert!(!crate::whatsapp_link::receive(&ui, link, false));
+        // A malformed link is ignored without an error dialog.
+        let junk = Some("org.heya.heya:chat/0042".to_owned());
+        assert!(!crate::whatsapp_link::receive(&ui, junk, false));
+        assert_eq!(ui.get_error_message(), "");
+    }
+    #[cfg(not(windows))]
+    open_chat(&ui, 42);
+    assert!(commands.try_recv().is_err(), "nothing is open yet");
+
+    // The archive opens before the account connects: no chat list yet.
+    publish(true);
+    assert!(ui.get_archive_ready() && !ui.get_live_chat_view());
+    assert!(
+        commands.try_recv().is_err(),
+        "the chat list is not shown yet"
+    );
+
+    // Connected while the Archived folder is open.
+    ui.set_connection_state(5);
+    publish(true);
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        Command::Folder {
+            archived: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        Command::Select { id: 42, .. }
+    ));
+    publish(false);
+    assert!(commands.try_recv().is_err(), "a click opens its chat once");
+
+    // A running Heya opens the chat at once.
+    open_chat(&ui, 7);
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        Command::Select { id: 7, .. }
+    ));
+    assert!(commands.try_recv().is_err());
+
+    #[cfg(windows)]
+    {
+        ui.set_demo_mode(true);
+        let link = Some(chat_link(9));
+        assert!(!crate::whatsapp_link::receive(&ui, link, false));
+        assert!(
+            commands.try_recv().is_err(),
+            "synthetic chats ignore toasts"
+        );
+    }
+}

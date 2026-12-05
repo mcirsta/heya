@@ -5,12 +5,13 @@ user, and checks each step. For CI runners only.
 
 .DESCRIPTION
 This changes the machine it runs on: it installs Heya under
-%LOCALAPPDATA%\Programs\Heya, adds a Start-menu shortcut and an uninstall
-entry, registers Heya for whatsapp: links during the upgrade, writes
-synthetic marker files in Heya's data and settings folders, and then
-uninstalls Heya again. It refuses to run outside CI (CI=true) unless -Force
-is given, and always refuses if Heya is already installed for this user or
-whatsapp: links already have a handler. Opens no window and uses no account.
+%LOCALAPPDATA%\Programs\Heya, adds a Start-menu shortcut, an uninstall
+entry and Heya's org.heya.heya: scheme, registers Heya for whatsapp: links
+during the upgrade, writes synthetic marker files in Heya's data and settings
+folders, and then uninstalls Heya again. It refuses to run outside CI
+(CI=true) unless -Force is given, and always refuses if Heya is already
+installed for this user or either scheme already has a handler. Opens no
+window and uses no account.
 
 .PARAMETER Arch
 x64 or arm64; defaults to the host's architecture.
@@ -78,6 +79,11 @@ function Test-Registered {
 if (@($linkKeys | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0 -or (Test-Registered)) {
     throw 'This user already has a whatsapp: link handler or Heya link registration; this check would replace it'
 }
+# Heya's own scheme, which a click on a notification launches.
+$toastKey = 'HKCU:\Software\Classes\org.heya.heya'
+if (Test-Path -LiteralPath $toastKey) {
+    throw "$toastKey already exists; this check would replace it"
+}
 
 function Invoke-Setup([string] $Program, [string] $Log, [string[]] $Extra = @()) {
     $process = Start-Process -FilePath $Program -PassThru -ArgumentList (@(
@@ -140,6 +146,12 @@ try {
     $item = (New-Object -ComObject Shell.Application).NameSpace((Split-Path -Parent $shortcut)).ParseName('Heya.lnk')
     $aumid = $item.ExtendedProperty('System.AppUserModel.ID')
     Assert-Check ($aumid -ceq 'org.heya.Heya') "the shortcut's AppUserModelID is org.heya.Heya ($aumid)"
+    # Clicking a notification launches org.heya.heya:chat/ID, also once Heya
+    # has closed, so every install registers the scheme.
+    $command = (Get-ItemProperty -LiteralPath "$toastKey\shell\open\command").'(default)'
+    Assert-Check ($command -eq "`"$exe`" -- `"%1`"") "org.heya.heya: links run $command"
+    $protocol = Get-ItemProperty -LiteralPath $toastKey -Name 'URL Protocol' -ErrorAction SilentlyContinue
+    Assert-Check ($null -ne $protocol) 'org.heya.heya is registered as a URL protocol'
 
     # 4. The installed GUI-subsystem executable starts with the shipped runtime.
     $help = Join-Path $LogDir 'help.out'
@@ -199,6 +211,7 @@ try {
         Assert-Check (-not (Test-Path -LiteralPath $key)) "$key is removed"
     }
     Assert-Check (-not (Test-Registered)) 'the link handler registration is removed'
+    Assert-Check (-not (Test-Path -LiteralPath $toastKey)) "$toastKey is removed"
     foreach ($marker in $markers) {
         Assert-Check (Test-Path -LiteralPath $marker -PathType Leaf) "$marker is kept"
     }

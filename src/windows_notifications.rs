@@ -1,15 +1,19 @@
 //! Windows toasts for `notifications`, under the AppUserModelID that Heya's
 //! Start-menu shortcut carries. Without that shortcut (a development build),
 //! or with notifications turned off for Heya, Windows shows nothing.
-use crate::{domain::ChatId, notifications::Arrival};
+//!
+//! A click launches the chat's `org.heya.heya:` link (protocol activation)
+//! instead of calling back into this process. That works after Heya has
+//! closed too, which in-process activation cannot without a COM server, and
+//! needs the scheme the installer registers.
+use crate::notifications::{Arrival, chat_link};
 use std::cell::RefCell;
 use windows::{
     Data::Xml::Dom::XmlDocument,
-    Foundation::TypedEventHandler,
     UI::Notifications::{
         NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
     },
-    core::{HSTRING, IInspectable},
+    core::HSTRING,
 };
 
 thread_local!(static NOTIFIER: RefCell<Option<ToastNotifier>> = const { RefCell::new(None) });
@@ -33,8 +37,8 @@ fn escape(text: &str) -> String {
 
 fn content(arrival: &Arrival) -> String {
     format!(
-        r#"<toast launch="chat={}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
-        arrival.chat,
+        r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        escape(&chat_link(arrival.chat)),
         escape(&arrival.title),
         escape(&arrival.body)
     )
@@ -48,12 +52,9 @@ fn allowed(notifier: &ToastNotifier) -> Option<bool> {
         .map(|setting| setting == NotificationSetting::Enabled)
 }
 
-/// Shows one toast per chat, replacing that chat's previous one. Clicking it
-/// calls `open` on a Windows thread. Errors mean notifications are unavailable.
-pub fn show(
-    arrival: &Arrival,
-    open: impl Fn(ChatId) + Send + Sync + 'static,
-) -> windows::core::Result<()> {
+/// Shows one toast per chat, replacing that chat's previous one. Errors mean
+/// notifications are unavailable.
+pub fn show(arrival: &Arrival) -> windows::core::Result<()> {
     NOTIFIER.with_borrow_mut(|notifier| {
         if notifier.is_none() {
             *notifier = Some(ToastNotificationManager::CreateToastNotifierWithId(
@@ -70,13 +71,6 @@ pub fn show(
         document.LoadXml(&HSTRING::from(content(arrival)))?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
         toast.SetTag(&HSTRING::from(arrival.chat.to_string()))?;
-        let chat = arrival.chat;
-        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-            move |_, _| {
-                open(chat);
-                Ok(())
-            },
-        ))?;
         notifier.Show(&toast)
     })
 }
@@ -84,6 +78,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notifications::chat_from_link;
 
     #[test]
     fn toast_text_is_escaped_and_parses() {
@@ -98,5 +93,22 @@ mod tests {
         let document = XmlDocument::new().unwrap();
         document.LoadXml(&HSTRING::from(xml)).unwrap();
         ToastNotification::CreateToastNotification(&document).unwrap();
+        let toast = document.DocumentElement().unwrap();
+        assert_eq!(
+            toast
+                .GetAttribute(&HSTRING::from("activationType"))
+                .unwrap(),
+            "protocol"
+        );
+        let launch = toast.GetAttribute(&HSTRING::from("launch")).unwrap();
+        assert_eq!(launch, "org.heya.heya:chat/42");
+        // Windows launches the link through a Windows.Foundation.Uri; the
+        // string that reaches heya.exe must still name the chat.
+        let uri = windows::Foundation::Uri::CreateUri(&launch).unwrap();
+        assert_eq!(
+            chat_from_link(&uri.AbsoluteUri().unwrap().to_string()),
+            Some(42)
+        );
+        assert_eq!(chat_from_link(&uri.RawUri().unwrap().to_string()), Some(42));
     }
 }

@@ -42,7 +42,7 @@ a time. The Gap column lists what is still unverified or missing.
 | Video | Media Foundation playback, posters and camera video calls ([Phase 3 progress](#phase-3-progress)) | Owner checks with a real camera and a phone |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | Unread chats as an overlay icon ([Phase 4 progress](#phase-4-progress)) | Not yet seen on a real taskbar |
-| Notifications | Toasts for new messages in chats you are not reading, with an option to hide names and text ([Phase 4 progress](#phase-4-progress)) | Not yet seen with the installed build; a click after Heya has closed does nothing |
+| Notifications | Toasts for new messages in chats you are not reading, with an option to hide names and text ([Phase 4 progress](#phase-4-progress)) | Not yet seen with the installed build |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
 | Accessibility | Bridge disabled in the pinned Slint snapshot | Same as Linux and macOS |
 
@@ -610,16 +610,36 @@ and at a higher display scale.
 - Windows shows toasts only for an app whose Start-menu shortcut carries the
   AppUserModelID, which the installer creates. A development build without
   it may show nothing and report nothing. Heya notes the first failure to
-  show a toast on standard error, without its content. Clicking a toast
-  after Heya has closed does nothing yet. Clicking one while the Archived
-  folder is open returns to the chats list first.
+  show a toast on standard error, without its content. Clicking one while
+  the Archived folder is open returns to the chats list first.
+- Clicks after Heya has closed (5 December 2026). A toast now uses protocol
+  activation: a click launches `org.heya.heya:chat/<id>`, a scheme every
+  install registers in HKCU and uninstalling removes. Windows starts
+  `heya.exe -- <link>`. A running Heya takes the link over through the
+  single-instance pipe, as with `whatsapp:` links, and opens the chat at
+  once. Otherwise the new Heya keeps the chat pending until its chat list is
+  shown, which needs the archive open and no pairing in progress, and then
+  opens it once. A later click replaces a waiting one. In-process activation could
+  not do this: once Heya has exited, Windows needs a registered COM
+  activator to deliver the click. The ID is the archive's chat number, which
+  stays the same across restarts. The archive checks it as for any
+  selection: merged chats redirect, and a chat locked since then stays
+  closed. A malformed link is ignored, and synthetic chats ignore links.
+  Development builds have no registered scheme, and no toasts without the
+  installer's shortcut either.
 
 Tests: which messages notify (first view, newer messages, reads, history
 sync and backlog, unlocked chats, muted, archived and open chats), private
 mode, bounded single-line previews, and toast XML escaping parsed by Windows.
-Still to check, by the owner, with the installed build: a message in another
-chat shows a toast; clicking it opens that chat; the privacy switch hides the
-text.
+The toast also launches its chat's link, and that link still names the chat
+after a round trip through `Windows.Foundation.Uri`. Links name exactly one
+chat, and junk is refused. A UI check covers a click that waits through
+startup and replaces an earlier one, leaving the Archived folder first, and
+a running Heya opening the chat at once. The installer check confirms the
+scheme's command and its removal. Still to check, by the owner, with the
+installed build: a message in another chat shows a toast; clicking it opens
+that chat both while Heya runs and after it has closed; the privacy switch
+hides the text.
 
 **Packaging slice 1**, a per-user Inno Setup installer (`packaging/windows/heya.iss`,
 Inno Setup 6.3 or later).

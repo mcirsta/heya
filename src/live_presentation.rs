@@ -166,6 +166,7 @@ pub(crate) fn publish(ui: &AppWindow, snapshot: &Snapshot) {
                 slint::Image::from_rgba8(pixels)
             }),
     );
+    crate::notifications::open_pending_chat(ui);
 }
 
 pub(crate) fn bind(ui: &AppWindow, requests: watch::Sender<Request>) {
@@ -969,4 +970,5 @@ pub(crate) fn publish_messages(ui: &AppWindow, snapshot: &messaging::Snapshot) {
     if let Some(reply) = &snapshot.reply {
         messaging::trace_send("ui_view", reply.request);
     }
+    crate::notifications::open_pending_chat(ui);
 }

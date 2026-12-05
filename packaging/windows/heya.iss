@@ -81,6 +81,12 @@ Name: "{autoprograms}\Heya"; Filename: "{app}\heya.exe"; AppUserModelID: "org.he
 Name: "whatsapplinks"; Description: "Open WhatsApp links with Heya"; Flags: unchecked
 
 [Registry]
+; Clicking a notification launches org.heya.heya:chat/<id>, which opens that
+; chat in a running Heya or starts one, also after Heya has closed.
+Root: HKCU; Subkey: "Software\Classes\org.heya.heya"; ValueType: string; ValueName: ""; ValueData: "URL:Heya"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\org.heya.heya"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\org.heya.heya\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\heya.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\org.heya.heya\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\heya.exe"" -- ""%1"""
 ; The whatsapp: scheme opens heya.exe -- <link>; a running Heya takes it over.
 Root: HKCU; Subkey: "Software\Classes\whatsapp"; ValueType: string; ValueName: ""; ValueData: "URL:WhatsApp link"; Flags: uninsdeletekey; Tasks: whatsapplinks
 Root: HKCU; Subkey: "Software\Classes\whatsapp"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: whatsapplinks

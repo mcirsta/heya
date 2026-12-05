@@ -109,6 +109,57 @@ fn preview(text: &str) -> String {
 /// marked as not yet available.
 pub const SUPPORTED: bool = cfg!(windows);
 
+/// Heya's own URL scheme. Clicking a toast launches `org.heya.heya:chat/ID`,
+/// which reaches a running Heya through the usual single-instance handoff, or
+/// starts Heya after it has closed.
+pub const SCHEME: &str = "org.heya.heya";
+
+/// The link a toast for `chat` launches.
+pub fn chat_link(chat: ChatId) -> String {
+    format!("{SCHEME}:chat/{chat}")
+}
+
+/// The chat a toast's link names, or None for anything else. The scheme is
+/// compared without case, which URIs allow; the rest must match exactly.
+pub fn chat_from_link(raw: &str) -> Option<ChatId> {
+    let (scheme, rest) = raw.split_once(':')?;
+    let digits = rest.strip_prefix("chat/")?;
+    if !scheme.eq_ignore_ascii_case(SCHEME)
+        || digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+thread_local!(static PENDING_CHAT: std::cell::Cell<ChatId> = const { std::cell::Cell::new(0) });
+
+/// Opens `chat` as soon as saved chats are shown: at once in a running Heya,
+/// or once startup has opened the archive. A later click replaces an earlier
+/// one that is still waiting.
+pub fn open_chat(ui: &crate::AppWindow, chat: ChatId) {
+    PENDING_CHAT.set(chat);
+    open_pending_chat(ui);
+}
+
+/// Called whenever the chat list may have appeared. The archive checks the
+/// chat as for any selection: merged chats redirect, locked ones stay closed.
+pub fn open_pending_chat(ui: &crate::AppWindow) {
+    let chat = PENDING_CHAT.get();
+    if chat == 0 || !ui.get_archive_ready() || !ui.get_live_chat_view() {
+        return;
+    }
+    PENDING_CHAT.set(0);
+    // Toasts come only from unarchived chats, which the Archived folder
+    // cannot show.
+    if ui.get_archived_only() {
+        ui.invoke_change_chat_folder(false);
+    }
+    ui.invoke_select_chat(chat);
+}
+
 /// Notifies for new messages while the live window is open. The tracker keeps
 /// counting while notifications are off, so turning them on announces only
 /// messages that arrive afterwards.
@@ -126,7 +177,6 @@ pub async fn run(
         chrono::Utc::now().timestamp() - STARTUP_MARGIN_SECONDS,
     ));
     let reported = AtomicBool::new(false);
-    let weak = ui.clone();
     crate::live_presentation::present_latest(ui, snapshots, move |ui, snapshot| {
         let Some(view) = &snapshot.view else { return };
         let (enabled, previews) = {
@@ -148,19 +198,7 @@ pub async fn run(
             return;
         }
         for arrival in arrivals {
-            let weak = weak.clone();
-            let open = move |chat| {
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    // Toasts come only from unarchived chats, which the
-                    // Archived folder cannot show.
-                    if ui.get_archived_only() {
-                        ui.invoke_change_chat_folder(false);
-                    }
-                    ui.invoke_select_chat(chat);
-                    crate::whatsapp_link::receive(&ui, None, true);
-                });
-            };
-            if let Err(error) = crate::windows_notifications::show(&arrival, open)
+            if let Err(error) = crate::windows_notifications::show(&arrival)
                 && !reported.swap(true, Ordering::Relaxed)
             {
                 eprintln!("Heya notifications: could not show a notification: {error}");
@@ -181,4 +219,4 @@ pub async fn run(
 
 #[cfg(test)]
 #[path = "notifications_tests.rs"]
-mod tests;
+pub(crate) mod tests;

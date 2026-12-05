@@ -91,6 +91,20 @@ pub fn receive(ui: &AppWindow, raw: Option<String>, focus: bool) -> bool {
         });
     }
     if let Some(raw) = raw {
+        // A click on a Windows toast names one of Heya's chats, not a
+        // WhatsApp contact. A malformed one is ignored.
+        #[cfg(windows)]
+        if raw
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(crate::notifications::SCHEME))
+        {
+            if let Some(chat) = crate::notifications::chat_from_link(&raw)
+                && !ui.get_demo_mode()
+            {
+                crate::notifications::open_chat(ui, chat);
+            }
+            return false;
+        }
         if let Some(link) = parse(&raw) {
             ui.set_linked_chat_preview(crate::domain::single_line_summary(&link.text).into());
             ui.set_linked_chat_text(link.text.into());
