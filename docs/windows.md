@@ -696,8 +696,9 @@ nothing in HKLM, the shortcut's target and AppUserModelID), the installed
 holds `org.heya.Heya.running` and the upgrade succeeds once it is released,
 that the default install registers no link handler while the upgrade with
 `/TASKS=whatsapplinks` does, and a silent uninstall that removes the program,
-shortcut, entry and link registration but keeps marker files in both data
-folders. The installer and its checksum are kept
+shortcut, entry, link registration and the PDF helper's AppContainer (which
+the script registers first, as Heya's first preview does) but keeps marker
+files in both data folders. The installer and its checksum are kept
 for 14 days as `windows-x64-testing`; nothing is published. A signing step is
 in place and switched off.
 

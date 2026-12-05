@@ -84,6 +84,16 @@ $toastKey = 'HKCU:\Software\Classes\org.heya.heya'
 if (Test-Path -LiteralPath $toastKey) {
     throw "$toastKey already exists; this check would replace it"
 }
+# The PDF helper's AppContainer, which Heya registers on its first preview.
+$containerFolder = Join-Path $env:LOCALAPPDATA 'Packages\heya.pdfpreview'
+$containerMappings = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
+function Test-PdfContainer {
+    (Test-Path -LiteralPath $containerFolder) -or @(Get-ChildItem -LiteralPath $containerMappings -ErrorAction SilentlyContinue |
+        Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).Moniker -eq 'heya.pdfpreview' }).Count -gt 0
+}
+if (Test-PdfContainer) {
+    throw "Heya's PDF AppContainer is already registered for this user; this check would remove it"
+}
 
 function Invoke-Setup([string] $Program, [string] $Log, [string[]] $Extra = @()) {
     $process = Start-Process -FilePath $Program -PassThru -ArgumentList (@(
@@ -110,6 +120,7 @@ function Test-Installed {
 }
 
 $createdRoots = @($dataRoots | Where-Object { -not (Test-Path -LiteralPath $_) })
+$containerCreated = $false
 try {
     # 1. A silent per-user install.
     $code = Invoke-Setup $Installer (Join-Path $LogDir 'install.log')
@@ -190,7 +201,18 @@ try {
     $association = (Get-ItemProperty -LiteralPath 'HKCU:\Software\org.heya.Heya\Capabilities\URLAssociations').whatsapp
     Assert-Check ($association -eq 'org.heya.Heya.whatsapp' -and (Test-Registered)) "Heya is listed as a whatsapp: handler ($association)"
 
-    # 7. Uninstalling removes the app, shortcut and entry but keeps user data.
+    # 7. Uninstalling removes the app, shortcut, entry and PDF AppContainer but
+    # keeps user data. The container is registered as Heya registers it.
+    Add-Type -Namespace HeyaCheck -Name UserEnv -MemberDefinition @'
+[DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+public static extern int CreateAppContainerProfile(string name, string display, string description, IntPtr capabilities, int count, out IntPtr sid);
+[DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+public static extern int DeleteAppContainerProfile(string name);
+'@
+    $sid = [IntPtr]::Zero
+    $result = [HeyaCheck.UserEnv]::CreateAppContainerProfile('Heya.PdfPreview', 'Heya PDF previews', 'Install check', [IntPtr]::Zero, 0, [ref] $sid)
+    $containerCreated = $result -eq 0
+    Assert-Check ($result -eq 0 -and (Test-PdfContainer)) "the PDF AppContainer is registered before uninstalling (HRESULT $result)"
     $markers = foreach ($dir in $dataDirs) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $marker = Join-Path $dir 'heya-install-check.synthetic'
@@ -212,10 +234,14 @@ try {
     }
     Assert-Check (-not (Test-Registered)) 'the link handler registration is removed'
     Assert-Check (-not (Test-Path -LiteralPath $toastKey)) "$toastKey is removed"
+    Assert-Check (-not (Test-PdfContainer)) 'the PDF AppContainer registration and folder are removed'
     foreach ($marker in $markers) {
         Assert-Check (Test-Path -LiteralPath $marker -PathType Leaf) "$marker is kept"
     }
 } finally {
+    if ($containerCreated -and (Test-PdfContainer)) {
+        $null = [HeyaCheck.UserEnv]::DeleteAppContainerProfile('Heya.PdfPreview')
+    }
     foreach ($dir in $dataDirs) {
         Remove-Item -LiteralPath (Join-Path $dir 'heya-install-check.synthetic') -ErrorAction SilentlyContinue
     }
