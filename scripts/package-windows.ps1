@@ -88,10 +88,13 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
     throw 'vswhere.exe is missing; install Visual Studio Build Tools with the C++ workload'
 }
-$vs = & $vswhere -latest -products '*' -property installationPath | Select-Object -First 1
-if ($LASTEXITCODE -ne 0 -or -not $vs) {
+# Collect all output: stopping the pipeline early (Select-Object -First) would
+# leave $LASTEXITCODE unset, which strict mode rejects in pwsh.
+$vs = @(& $vswhere -latest -products '*' -property installationPath)
+if ($LASTEXITCODE -ne 0 -or $vs.Count -eq 0 -or -not $vs[0]) {
     throw 'vswhere found no Visual Studio installation'
 }
+$vs = $vs[0]
 $redist = Join-Path $vs 'VC\Redist\MSVC'
 $runtime = Get-ChildItem -LiteralPath $redist -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -as [version] } |
