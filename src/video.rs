@@ -13,6 +13,7 @@ pub const EDGE: u32 = 960;
 pub const MAX_SECONDS: f64 = 6. * 3600.;
 pub const SUPPORTED: bool = cfg!(any(
     target_os = "macos",
+    windows,
     all(target_os = "linux", feature = "media-gstreamer")
 ));
 

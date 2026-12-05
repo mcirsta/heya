@@ -120,11 +120,22 @@ async fn real_playback() {
     let bytes =
         std::fs::read(std::env::var_os("HEYA_TEST_VIDEO_FILE").expect("synthetic test file"))
             .unwrap();
+    let aspect = std::env::var("HEYA_TEST_VIDEO_ASPECT")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(16. / 9.);
+    let partial = std::env::var("HEYA_TEST_VIDEO_PARTIAL").as_deref() == Ok("1");
+    check_real_playback(bytes, aspect, partial).await;
+}
+
+/// Poster, prefix poster, bounded frames, aspect, pause, paused seek, mute and
+/// the end, through the real helper process.
+async fn check_real_playback(bytes: Vec<u8>, aspect: f64, partial: bool) {
     let poster = super::poster(bytes.clone())
         .await
         .expect("finite poster decoder");
     assert!(poster.width <= 480 && poster.height <= 480);
-    if std::env::var("HEYA_TEST_VIDEO_PARTIAL").as_deref() == Ok("1") {
+    if partial {
         let count = (bytes.len() / 4).max(128 * 1024).div_ceil(16) * 16;
         let prefix = bytes[..count.min(bytes.len())].to_vec();
         let poster = super::poster(prefix)
@@ -140,10 +151,6 @@ async fn real_playback() {
     .await;
     let pixels = playing.frame.unwrap();
     assert!(pixels.width <= video::EDGE && pixels.height <= video::EDGE);
-    let aspect = std::env::var("HEYA_TEST_VIDEO_ASPECT")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(16. / 9.);
     assert!(
         (pixels.width as f64 / pixels.height as f64 - aspect).abs() < 0.01,
         "frame scaling preserves the source aspect ratio: {}x{}",
@@ -182,6 +189,25 @@ async fn real_playback() {
     println!(
         "Native video: decoded bounded RGBA frames, paused, sought, muted and reached EOS; decoder process exited."
     );
+}
+
+/// Clips made with Windows' own encoders, played silently: no speakers needed.
+/// Its MPEG-4 writer cannot place the index first here, so the prefix poster
+/// is checked only by the ffmpeg clips on Linux.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_synthetic_clips_play() {
+    use crate::windows_video::tests::{Clip, synthetic_mp4};
+    let clip = |width, height, audio| Clip {
+        width,
+        height,
+        seconds: 5,
+        audio,
+    };
+    let landscape = tokio::task::spawn_blocking(move || synthetic_mp4(clip(1280, 720, true)));
+    check_real_playback(landscape.await.unwrap(), 16. / 9., false).await;
+    let portrait = tokio::task::spawn_blocking(move || synthetic_mp4(clip(360, 640, false)));
+    check_real_playback(portrait.await.unwrap(), 9. / 16., false).await;
 }
 
 #[tokio::test]

@@ -40,7 +40,7 @@ unverified.
 | Open/save/folder dialogs | `IFileOpenDialog`/`IFileSaveDialog` on an STA thread, modal to Heya ([Phase 1 progress](#phase-1-progress)) | Interactive check through Heya's window |
 | PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
 | Audio, voice, calls | WASAPI playback, recording and call audio; Opus through libopus ([Phase 2 progress](#phase-2-progress)) | Owner hardware probes and live checks |
-| Video | `NotBuilt`; video calls off | Media Foundation (phase 3) |
+| Video | Media Foundation playback and posters ([Phase 3 progress](#phase-3-progress)); video calls off | Owner checks; camera calls (phase 3, slice 2) |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | No-op | `ITaskbarList3` overlay icon |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
@@ -438,6 +438,53 @@ probe below exercises the devices. Still to run, by the owner:
     mid-call; the call should end with an error;
   - check the incoming and outgoing tones, and a Bluetooth headset.
 
+## Phase 3 progress
+
+Phase 3 has two lean slices: received-video playback with posters, then
+camera video calls. `video::SUPPORTED` covers playback and posters;
+`call_video::SUPPORTED` covers camera calls and stays false on Windows until
+slice 2. On Linux and macOS the two flags are equal.
+
+**Slice 1** (`src/windows_video.rs`). Received videos play on Windows, and
+posters are generated for videos without a usable thumbnail.
+- The video helper loads the video into one in-memory stream and opens two
+  Media Foundation source readers on it. The video reader decodes to RGB32,
+  which Heya crops to the display aperture (coded 1088-line frames show
+  1080), corrects for pixel aspect ratio, fits within 960 pixels and turns
+  upright. The audio reader decodes to float PCM, which plays through
+  phase 2's WASAPI device on the chosen output at the chosen volume.
+- The audio device's position is the clock. Silent playback, a missing or
+  undecodable audio track, or audio that ends before the video uses the wall
+  clock instead. Frames are emitted at most 25 times a second; late frames
+  are skipped before conversion. A seek, also while paused, shows the frame
+  at the target. Mute drops audio queued at the old volume.
+- Posters are the first non-black frame in the first 5 seconds, at most 480
+  pixels.
+- Errors: no Media Foundation (Windows N editions without the Media Feature
+  Pack) is `NotBuilt`; `mfplat.dll` and `mfreadwrite.dll` are delay-loaded so
+  Heya still starts there. A format Windows cannot decode (HEVC or VP9 on
+  LTSC) is `Codec`.
+- Rotation follows `MF_MT_VIDEO_ROTATION`, read as clockwise quarter turns.
+  No synthetic test establishes that direction; a phone video does.
+
+Tests generate their H.264 and AAC clips at run time with Windows' own
+encoders, so the repository holds no media files. They cover cropping,
+scaling, row layout, frame pacing, decoding, seeking (also after the end),
+audio seeks that land on the requested sample, and malformed input. The shared helper-process test
+plays two clips silently: poster, frame bounds, aspect, pause, paused seek,
+mute and the end. Windows' MPEG-4 writer cannot put the index first on this
+machine (finalizing fails with access denied), so the poster from a partial
+download is checked only by the Linux ffmpeg clips. CI needs Media
+Foundation's encoders on the runner image. Still to check, by the owner, in
+Heya:
+
+- a received video's poster, then play, pause, seek, mute and the end;
+- a portrait phone video is upright, and speech stays in sync with lips;
+- a chosen output device and volume are used; unplugging it shows the
+  playback error;
+- an HEVC video shows the format error, and video calls still say video is
+  unavailable.
+
 ## Changes made in this preparation
 
 All of these leave Linux and macOS builds unchanged.
@@ -815,9 +862,13 @@ Windows 10 on Arm cannot: it emulates only 32-bit x86.
    3 November 2026: color emoji need version 1607, because Skia draws the
    bundled font's PNG glyphs through `IDWriteFontFace4`. Earlier releases
    would draw them blank; the rest of Heya does not depend on 1607.
-3. **Packaging.** MSIX gives package identity for notifications and clean
-   uninstall. MSI or Inno Setup avoids sideloading policy but needs an
-   AppUserModelID shortcut. Code signing affects SmartScreen either way.
+3. **Packaging: decided on 5 December 2026.** An Inno Setup installer,
+   installed per user under `%LOCALAPPDATA%\Programs` without an
+   administrator prompt. Notifications get their identity from the Start-menu
+   shortcut's AppUserModelID. Builds stay unsigned for now; the release
+   workflow keeps a signing step, switched off, for a later certificate.
+   On the same day: ARM64 (phase 5) is validated on a GitHub Windows Arm
+   runner, and echo cancellation for calls waits for the owner's test call.
 4. **Native bindings.** The `windows` crate (already locked) is proposed,
    with `#![allow(unsafe_code)]` limited to a `windows*` module as in
    `macos.rs`. New native dependencies change `Cargo.lock`; update it with

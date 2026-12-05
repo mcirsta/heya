@@ -167,7 +167,7 @@ fn play_inner(
 
 /// Decoded, stretched audio and where it stands in the source. Needs no
 /// device, so the accounting is tested directly.
-struct Feed {
+pub(crate) struct Feed {
     source: Box<dyn PcmSource>,
     tempo: Tempo,
     speed: f64,
@@ -183,7 +183,7 @@ struct Feed {
     decoded: Vec<f32>,
 }
 impl Feed {
-    fn new(source: Box<dyn PcmSource>) -> Self {
+    pub(crate) fn new(source: Box<dyn PcmSource>) -> Self {
         let tempo = Tempo::new(usize::from(source.channels()), source.rate());
         Self {
             source,
@@ -259,7 +259,7 @@ impl Feed {
 }
 
 /// A WASAPI render stream fed from a `Feed`.
-struct Device<'com> {
+pub(crate) struct Device<'com> {
     stream: Stream<'com>,
     render: IAudioRenderClient,
     feed: Feed,
@@ -272,7 +272,7 @@ struct Device<'com> {
     padding: (u32, Instant),
 }
 impl<'com> Device<'com> {
-    fn open(com: &'com Com, id: &str, feed: Feed, gain: f32) -> Result<Self, Error> {
+    pub(crate) fn open(com: &'com Com, id: &str, feed: Feed, gain: f32) -> Result<Self, Error> {
         let format = Format {
             rate: feed.source.rate(),
             channels: feed.source.channels(),
@@ -306,7 +306,7 @@ impl<'com> Device<'com> {
     }
     /// Drops queued audio and restarts at `seconds`, so no audio at the old
     /// speed or position stays buffered.
-    fn reposition(&mut self, seconds: f64, speed: f64) -> Result<(), Error> {
+    pub(crate) fn reposition(&mut self, seconds: f64, speed: f64) -> Result<(), Error> {
         unsafe {
             self.stream.client.Stop().map_err(Self::fail)?;
             self.stream.client.Reset().map_err(Self::fail)?;
@@ -322,7 +322,7 @@ impl<'com> Device<'com> {
         }
         Ok(())
     }
-    fn set_playing(&mut self, playing: bool) -> Result<(), Error> {
+    pub(crate) fn set_playing(&mut self, playing: bool) -> Result<(), Error> {
         if playing != self.playing {
             unsafe {
                 if playing {
@@ -341,7 +341,7 @@ impl<'com> Device<'com> {
         usize::from(self.stream.device.channels)
     }
     /// Tops the device buffer up; true once everything has been played.
-    fn refill(&mut self) -> Result<bool, Error> {
+    pub(crate) fn refill(&mut self) -> Result<bool, Error> {
         let padding = unsafe { self.stream.client.GetCurrentPadding() }.map_err(Self::fail)?;
         let free = (self.stream.frames - padding) as usize;
         let channels = self.device_channels();
@@ -382,12 +382,18 @@ impl<'com> Device<'com> {
         Ok(self.playing && finished && (padding == 0 || self.padding.1.elapsed() > STALL))
     }
     /// Source seconds heard right now, from the device.
-    fn live_position(&mut self) -> Result<f64, Error> {
+    pub(crate) fn live_position(&mut self) -> Result<f64, Error> {
         self.padding.0 = unsafe { self.stream.client.GetCurrentPadding() }.map_err(Self::fail)?;
         Ok(self.position())
     }
+    pub(crate) fn gain(&self) -> f32 {
+        self.gain
+    }
+    pub(crate) fn set_gain(&mut self, gain: f32) {
+        self.gain = gain;
+    }
     /// Source seconds heard at the last refill.
-    fn position(&self) -> f64 {
+    pub(crate) fn position(&self) -> f64 {
         let device = self.padding.0 as f64 + (self.queued.len() / self.device_channels()) as f64;
         let ratio = f64::from(self.stream.format.rate) / f64::from(self.stream.device.rate);
         self.feed.position((device * ratio).round() as u64)

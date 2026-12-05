@@ -419,8 +419,13 @@ fn platform(
     {
         crate::macos_video::play(bytes, header, control, output)
     }
+    #[cfg(windows)]
+    {
+        crate::windows_video::play(bytes, header, control, output)
+    }
     #[cfg(not(any(
         target_os = "macos",
+        windows,
         all(target_os = "linux", feature = "media-gstreamer")
     )))]
     {

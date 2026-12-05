@@ -9,6 +9,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             windows_resources::emit();
+            // Media Foundation is missing on Windows N editions without the Media
+            // Feature Pack; delay-loading keeps Heya starting there, and the video
+            // helper reports it unavailable.
+            println!("cargo:rustc-link-arg=/DELAYLOAD:mfplat.dll");
+            println!("cargo:rustc-link-arg=/DELAYLOAD:mfreadwrite.dll");
+            println!("cargo:rustc-link-lib=delayimp");
         } else {
             println!("cargo:warning=Windows resources are embedded only for MSVC targets");
         }

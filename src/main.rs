@@ -180,6 +180,8 @@ mod windows_recording;
 #[cfg(windows)]
 mod windows_tempo;
 #[cfg(windows)]
+mod windows_video;
+#[cfg(windows)]
 mod windows_wasapi;
 mod zip_store;
 

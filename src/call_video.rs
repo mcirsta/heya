@@ -13,6 +13,11 @@ use tokio::{
 
 pub const EDGE: u32 = 960;
 pub const MAX_UNIT: usize = 2 * 1024 * 1024;
+/// Camera video calls; received-video playback is `video::SUPPORTED`.
+pub const SUPPORTED: bool = cfg!(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "media-gstreamer")
+));
 const MAGIC: &[u8] = b"HEYA-CALL-VIDEO/1\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Error {
@@ -91,7 +96,7 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(input: Input, frames: watch::Sender<Frames>) -> Result<(Self, Ports), Error> {
-        if matches!(input, Input::Microphone) && !crate::video::SUPPORTED {
+        if matches!(input, Input::Microphone) && !SUPPORTED {
             return Err(Error::Disabled);
         }
         frames.send_replace(Frames {
@@ -577,6 +582,7 @@ fn emit(out: &mut impl Write, tag: u8, pixels: Pixels) -> Result<(), Error> {
 }
 #[cfg(any(
     target_os = "macos",
+    windows,
     all(target_os = "linux", feature = "media-gstreamer")
 ))]
 pub fn rotate(pixels: Pixels, orientation: u8) -> Pixels {
