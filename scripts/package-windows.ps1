@@ -22,7 +22,8 @@ HEYA_BUILD_NUMBER, else 0.
 
 .PARAMETER Exe
 heya.exe to package, relative to the repository unless absolute; defaults
-to target\release\heya.exe.
+to target\release\heya.exe. Package right after cargo build --release:
+cargo test --release rebuilds that file with test-only features.
 
 .PARAMETER StageOnly
 Stage the files and list them without compiling an installer.

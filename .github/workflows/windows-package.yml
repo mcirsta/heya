@@ -74,8 +74,6 @@ jobs:
             ${{ matrix.cache }}-release-rust-1.99.1-
       - name: Build release
         run: cargo build --release --locked
-      - name: Check the release executable
-        run: cargo test --release --locked --test windows_executable
       # Signing is not set up yet, so this step never runs. With a certificate
       # on the runner, enable it and disable the unsigned step below. ISCC then
       # compiles with /DSign and /Sheya=<command>, and signs heya.exe, the
@@ -85,6 +83,12 @@ jobs:
         run: ./scripts/package-windows.ps1 -SignTool 'signtool.exe sign /fd SHA256 /td SHA256 /tr <timestamp URL> /sha1 <certificate thumbprint> $f' -Arch ${{ matrix.arch }}
       - name: Package an unsigned installer
         run: ./scripts/package-windows.ps1 -Arch ${{ matrix.arch }}
+      # Runs after packaging: building the test enables dev-dependency features
+      # and replaces target\release\heya.exe, so it checks the staged copy.
+      - name: Check the packaged executable
+        env:
+          HEYA_CHECK_EXE: ${{ github.workspace }}\dist\windows\${{ matrix.arch }}\stage\heya.exe
+        run: cargo test --release --locked --test windows_executable
       - name: Install, upgrade and uninstall the installer
         timeout-minutes: 20
         run: ./scripts/check-windows-install.ps1 -Arch ${{ matrix.arch }}

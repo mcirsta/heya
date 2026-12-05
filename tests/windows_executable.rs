@@ -6,7 +6,11 @@
 
 use std::process::Command;
 
-const EXE: &str = env!("CARGO_BIN_EXE_heya");
+/// The heya.exe Cargo built for this test, or HEYA_CHECK_EXE: the copy a package
+/// ships. Build the test in the same profile as that copy (`--release`).
+fn exe() -> String {
+    std::env::var("HEYA_CHECK_EXE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_heya").to_owned())
+}
 /// The Visual C++ runtime DLLs scripts/package-windows.ps1 installs beside
 /// heya.exe; the vc_redist installer would need administrator rights.
 const SHIPPED_RUNTIME: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
@@ -90,7 +94,7 @@ fn inspect(pe: &[u8]) -> (u16, Vec<u32>) {
 
 #[test]
 fn heya_exe_embeds_manifest_icon_and_version() {
-    let pe = std::fs::read(EXE).unwrap();
+    let pe = std::fs::read(exe()).unwrap();
     let (subsystem, types) = inspect(&pe);
     // 2 = Windows GUI, 3 = console.
     let gui = !cfg!(debug_assertions);
@@ -117,7 +121,7 @@ fn heya_exe_embeds_manifest_icon_and_version() {
 /// macOS counterpart is the otool check in scripts/build-macos.sh.
 #[test]
 fn heya_exe_imports_only_system_and_shipped_dlls() {
-    let pe = std::fs::read(EXE).unwrap();
+    let pe = std::fs::read(exe()).unwrap();
     let (imports, delayed) = imports(&pe);
     assert!(
         imports
@@ -152,10 +156,10 @@ fn heya_exe_imports_only_system_and_shipped_dlls() {
 
 #[test]
 fn help_and_option_errors_reach_redirected_output() {
-    let help = Command::new(EXE).arg("--help").output().unwrap();
+    let help = Command::new(exe()).arg("--help").output().unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: heya"));
-    let bad = Command::new(EXE)
+    let bad = Command::new(exe())
         .arg("--synthetic-bad-option")
         .output()
         .unwrap();
@@ -177,7 +181,7 @@ fn release_helpers_end_the_startup_cursor_at_once() {
         return;
     }
     // Blocks reading the PDF from stdin until the pipe closes.
-    let mut helper = Command::new(EXE)
+    let mut helper = Command::new(exe())
         .args(["--heya-pdf-worker", "count"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
