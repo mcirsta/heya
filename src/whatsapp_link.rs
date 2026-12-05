@@ -9,6 +9,9 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 #[path = "whatsapp_link_macos.rs"]
 pub mod macos;
+#[cfg(windows)]
+#[path = "whatsapp_link_windows.rs"]
+pub mod win32;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ChatLink {
@@ -80,7 +83,7 @@ pub fn receive(ui: &AppWindow, raw: Option<String>, focus: bool) -> bool {
         ui.window().with_winit_window(|window| {
             window.set_minimized(false);
             window.focus_window();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if !window.has_focus() {
                 use slint::winit_031::winit::window::UserAttentionType;
                 window.request_user_attention(Some(UserAttentionType::Informational));

@@ -180,6 +180,8 @@ mod windows_playback;
 #[cfg(windows)]
 mod windows_recording;
 #[cfg(windows)]
+mod windows_taskbar;
+#[cfg(windows)]
 mod windows_tempo;
 #[cfg(windows)]
 mod windows_video;
@@ -345,6 +347,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--heya-media-worker") {
         media_process::child_main(&std::env::args().nth(2).unwrap_or_default());
     }
+    #[cfg(windows)]
+    windows_native::mark_running();
     // Help and the demo automation modes print to the terminal that started them.
     #[cfg(windows)]
     if std::env::args().skip(1).any(|arg| {
@@ -434,15 +438,21 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
             },
         )?;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let (link_service, link_receiver) = if options.demo {
         (None, None)
     } else {
+        #[cfg(target_os = "linux")]
         use whatsapp_link::linux::{Start, start};
+        #[cfg(windows)]
+        use whatsapp_link::win32::{Start, start};
         let (incoming, receiver) = tokio::sync::mpsc::channel(8);
-        match runtime.block_on(start(options.link.as_deref(), move |link| {
-            incoming.try_send(link).is_ok()
-        })) {
+        let deliver = move |link| incoming.try_send(link).is_ok();
+        #[cfg(target_os = "linux")]
+        let started = runtime.block_on(start(options.link.as_deref(), deliver));
+        #[cfg(windows)]
+        let started = start(options.link.as_deref(), deliver);
+        match started {
             Start::Primary(service) => (service, Some(receiver)),
             Start::Forwarded => return Ok(()),
             Start::Rejected => {
@@ -615,7 +625,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     window_state.shown(&ui);
     startup::observe_window(&ui, trace);
     whatsapp_link::receive(&ui, options.link, false);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let link_task = link_receiver.map(|mut receiver| {
         let weak = ui.as_weak();
         runtime.spawn(async move {
@@ -678,7 +688,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     } else {
         slint::run_event_loop()
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(task) = link_task {
         task.abort();
     }
@@ -723,7 +733,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
             eprintln!("Heya's background service did not stop within 20 seconds; shutdown was interrupted.");
         }
     });
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     drop(link_service);
     runtime.shutdown_timeout(Duration::from_secs(2));
     trace.record(

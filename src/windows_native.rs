@@ -516,3 +516,23 @@ pub fn end_startup_feedback() {
         MsgWaitForMultipleObjects(None, false, 0, QS_ALLINPUT);
     }
 }
+
+/// The identity Heya's window shares with its Start-menu shortcut, so pinning
+/// and notifications attach to the installed app.
+pub const APP_ID: &str = "org.heya.Heya";
+
+/// Marks a GUI process: the AppUserModelID for its windows, and a named mutex
+/// the installer checks to ask that Heya be closed first. Both last until exit.
+pub fn mark_running() {
+    use windows::{
+        Win32::{
+            System::Threading::CreateMutexW, UI::Shell::SetCurrentProcessExplicitAppUserModelID,
+        },
+        core::HSTRING,
+    };
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID));
+        // Never closed: the process owns it until it exits.
+        let _ = CreateMutexW(None, false, &HSTRING::from("org.heya.Heya.running"));
+    }
+}

@@ -42,7 +42,7 @@ unverified.
 | Audio, voice, calls | WASAPI playback, recording and call audio; Opus through libopus ([Phase 2 progress](#phase-2-progress)) | Owner hardware probes and live checks |
 | Video | Media Foundation playback, posters and camera video calls ([Phase 3 progress](#phase-3-progress)) | Owner checks with a real camera and a phone |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
-| Taskbar badge | No-op | `ITaskbarList3` overlay icon |
+| Taskbar badge | Unread chats as an overlay icon ([Phase 4 progress](#phase-4-progress)) | Not yet seen on a real taskbar |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
 | Accessibility | Bridge disabled in the pinned Slint snapshot | Same as Linux and macOS |
 
@@ -530,6 +530,38 @@ owner:
 - In Heya, a deliberate video call with a phone: your preview, the phone
   shows your video, the phone's video turns with the phone, turn the camera
   off and on, and watch CPU use in Task Manager.
+
+## Phase 4 progress
+
+**Runtime slice** (`src/whatsapp_link_windows.rs`, `src/windows_taskbar.rs`).
+- Relaunching Heya, or opening a WhatsApp link with it, brings the running
+  window forward instead of opening a second one that finds the session in
+  use. It works as on Linux, with a named pipe per logon session
+  (`\\.\pipe\org.heya.Heya.<session>`) in place of the session bus. The
+  first Heya serves the pipe from a small thread. A later launch sends it an
+  activation or its link, lets it take the foreground, and exits. A window
+  that cannot accept the launch makes the new one fail with "could not accept
+  this launch", as on Linux. The pipe refuses remote clients, other users
+  cannot write to it, and messages are capped at the link limit. Closing Heya
+  removes the pipe before shutdown finishes, so a storage-mode restart or the
+  next launch becomes the primary. Demo and automation runs take no part.
+- Every Heya window process sets the AppUserModelID `org.heya.Heya`, which
+  the installer's Start-menu shortcut shares. It also holds the named mutex
+  `org.heya.Heya.running`, which the installer checks before replacing
+  files.
+- The unread-chat count appears as an overlay icon on the taskbar button: a
+  white number on Heya's green, "99+" above 99. It is drawn with Skia using
+  the bundled Inter font at the small-icon size, and the description reads
+  out the count. The badge clears when the count reaches zero and when the
+  window closes. A failed update is retried at the next change. If Explorer
+  restarts, the badge is lost until the count changes.
+
+Tests: pipe messages, forwarding of activations and links, refusal by a busy
+window and of oversized links, prompt removal on stop with a new primary
+afterwards, and badge drawing and icon creation. Still to check, by the
+owner, in Heya: launch it twice, including from a minimized window, and see
+the first window come forward; check the badge with unread chats, at 100%
+and at a higher display scale.
 
 ## Changes made in this preparation
 
