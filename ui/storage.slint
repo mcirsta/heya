@@ -1,4 +1,4 @@
-import { Theme } from "theme.slint";
+import { Theme, Metrics } from "theme.slint";
 import { SoftButton, Switch } from "settings.slint";
 import { SessionButton } from "session.slint";
 import { ScrollView } from "std-widgets.slint";
@@ -54,7 +54,7 @@ export component StorageDialog inherits Rectangle {
                     }
                     notice := Text {
                         text: root.error != "" ? root.error : root.busy ? @tr("Your saved data is being converted safely.") : root.first-run ? (root.encrypted ? @tr("Encryption protects your saved chats and sign-in details using the OS key store.") : @tr("Unencrypted data needs no key store, but anyone with access to Heya’s data folder can read it.")) : root.encrypted ? @tr("Heya will restart and encrypt your saved chats and sign-in details using the OS key store.") : @tr("Heya will restart and store your chats and sign-in details without encryption.");
-                        color: Theme.secondary; font-size: 14.5px; wrap: word-wrap;
+                        color: Theme.secondary; font-size: Metrics.body; wrap: word-wrap;
                         accessible-role: text; accessible-label: self.text;
                     }
                     if root.first-run && !root.busy && root.error == "": Rectangle {

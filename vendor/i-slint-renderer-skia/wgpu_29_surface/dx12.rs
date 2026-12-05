@@ -38,7 +38,7 @@ unsafe fn wrap_dx12_texture(
         skia_safe::gpu::SurfaceOrigin::TopLeft,
         color_type,
         color_space,
-        None,
+        crate::text_surface_props().as_ref(),
     )
 }
 

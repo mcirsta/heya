@@ -1127,6 +1127,10 @@ impl GlyphRenderer for SkiaItemRenderer<'_> {
         };
         let mut font = skia_safe::Font::from_typeface(type_face, font_size.get());
         font.set_subpixel(true);
+        // Subpixel coverage where the surface has a ClearType stripe order
+        // (lib.rs); Skia keeps grayscale elsewhere and for color glyphs.
+        #[cfg(target_os = "windows")]
+        font.set_edging(skia_safe::font::Edging::SubpixelAntiAlias);
         // The typeface itself is cached (keyed on blob + variation settings, not synthesis), so
         // faux styling has to be applied to this per-draw-call `Font` instead: skewing or
         // emboldening the cached typeface would leak into every other run drawn with it.

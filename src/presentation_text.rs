@@ -62,6 +62,11 @@ pub(crate) fn check_ui() {
     use i_slint_backend_testing::ElementHandle;
     use slint::{ComponentHandle, Model};
     let ui = AppWindow::new().unwrap();
+    // Large emoji divide by the factor the shaper enlarges emoji in text by.
+    assert_eq!(
+        ui.global::<crate::ui::Metrics>().get_emoji_scale(),
+        i_slint_core::textlayout::sharedparley::parley::INLINE_EMOJI_SCALE
+    );
     ui.set_demo_mode(true);
     ui.set_show_conversation(true);
     let mut demo = fixtures::demo();

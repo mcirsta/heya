@@ -143,7 +143,10 @@ export component MessageBubble inherits Rectangle {
     in property <bool> can-reply: true;
     in property <length> viewport-top;
     in property <length> viewport-bottom;
-    private property <length> body-size: root.message.large-emoji ? Metrics.body * 2.4 : Metrics.body;
+    // Large emoji stay 2.4 times the body size, in lines of that size's
+    // height, where Windows already enlarges emoji in text.
+    private property <length> body-size: root.message.large-emoji ? Metrics.body * 2.4 / Metrics.emoji-scale : Metrics.body;
+    private property <float> body-line-factor: root.message.large-emoji ? Metrics.emoji-scale : 1;
     private property <bool> has-preview: root.message.preview-url != "";
     private property <length> quote-height: root.message.quote-text!="" ? 50px : 0px;
     private property <length> forwarded-height: root.message.forwarded ? 18px : 0px;
@@ -256,12 +259,14 @@ export component MessageBubble inherits Rectangle {
             // full text a second time just to discover an unwrapped width.
             text: root.message.long-text ? "" : root.message.text;
             font-size: root.body-size;
+            line-height-factor: root.body-line-factor;
         }
 
         line-probe := Text {
             visible: false;
             text: "Hy";
             font-size: root.body-size;
+            line-height-factor: root.body-line-factor;
         }
         if root.message.forwarded: Text {
             x:10px;y:4px;width:parent.width - 20px;height:18px;
@@ -370,6 +375,7 @@ export component MessageBubble inherits Rectangle {
             text: root.message.text;
             color: root.message.has-links ? transparent : Theme.text;
             font-size: root.body-size;
+            line-height-factor: root.body-line-factor;
             read-only: true;
             wrap: word-wrap;
             single-line: false;

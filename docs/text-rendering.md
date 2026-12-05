@@ -11,8 +11,10 @@ not a general improvement to Skia's rendering accuracy.
 The setting applies when creating Linux OpenGL, Vulkan and software surfaces,
 and to CPU snapshots. Skia's child surfaces inherit the parent properties,
 including cached item/layer surfaces. There is no extra drawing pass, glyph
-processing, cache, timer, worker or desktop-settings watcher. Other platforms
-still receive `None`, preserving their original Skia defaults.
+processing, cache, timer, worker or desktop-settings watcher. macOS still
+receives `None`, preserving its original Skia defaults. Windows keeps those
+defaults but adds the ClearType stripe order when the system enables it
+([docs/windows.md](windows.md#text)).
 
 ## Isolation
 

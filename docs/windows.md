@@ -470,10 +470,10 @@ All of these leave Linux and macOS builds unchanged.
    of up to 16 MiB only to discard it. Windows has since gained its own
    confined renderer (phase 1); the `Unavailable` path remains for other
    platforms.
-4. **Default font** (`src/preferences.rs`). Inter is not bundled; Linux
-   installs it as a package. Windows now defaults to **System** (Segoe UI),
-   as macOS does, instead of a font missing on a stock install. Users can
-   still choose Inter.
+4. **Default font** (`src/preferences.rs`). Linux installs Inter as a package.
+   Stock Windows has no Inter, so Windows first defaulted to **System**
+   (Segoe UI), as macOS does. Windows now bundles Inter and defaults to it
+   ([Text](#text)). Users can still choose either.
 5. **Environment check** (`scripts/check_environment.py`). Adds Windows checks
    for the MSVC host, Build Tools, Windows SDK and CMake. This machine has no
    Python yet, so the script itself has not been run on Windows.
@@ -490,7 +490,7 @@ Proposed Windows implementations, following the macOS table:
 | Service | Proposal |
 | --- | --- |
 | Rendering | Skia D3D12 through wgpu; Skia CPU fallback |
-| Fonts | Segoe UI (**System**); bundled Noto Color Emoji ([Emoji](#emoji)) |
+| Fonts | Bundled Inter by default, or Segoe UI (**System**) ([Text](#text)); bundled Noto Color Emoji ([Emoji](#emoji)) |
 | Emoji coverage | The shared shaping probe in `font_emoji.rs`, run against the bundled font |
 | Archive key | Credential Manager generic credential through keyring `windows-native`; the existing byte API avoids its UTF-16 password transcoding. Any process of the same user can read it, and there is no unlock prompt |
 | Dialogs | `IFileOpenDialog`/`IFileSaveDialog` through the `windows` crate (0.62 is already in `Cargo.lock` through Slint), on a dedicated STA thread, owned by the Slint HWND (implemented). Cancellation posts Cancel to the dialog thread's windows instead of calling `IFileDialog::Close`, which only works from the dialog's own event callbacks. This matches the macOS adapter's asynchronous, cancellable contract. `rfd` is an alternative but lacks cancellation |
@@ -618,6 +618,51 @@ A restrictive Seatbelt profile or an XPC service, plus resource limits, should
 be added. On Windows, an AppContainer would add the missing read and network
 restrictions. On Linux, a seccomp filter would narrow the kernel surface.
 
+## Text
+
+Windows text now follows WhatsApp for Windows more closely than the toolkit
+defaults. WhatsApp Desktop 2.2641.101.0 draws its chat as WhatsApp Web in
+WebView2, with 15 px text and 20 px emoji. Each change below is Windows-only;
+Linux and macOS keep their sizes, fonts, emoji and text rendering.
+
+- **Size.** Body text is 15 px instead of 14.5 px (`Metrics.body` in
+  `ui/theme.slint`): messages, the composer, chat-list titles, contact info and
+  the sign-in and storage screens.
+- **Font.** The Windows build embeds Inter 4.1's upright variable font
+  (`ui/assets/InterVariable.ttf`, 880 KB;
+  [notices](../THIRD_PARTY_NOTICES.md#inter-on-windows)). `font_emoji.rs`
+  registers it as "Inter" alongside Noto Color Emoji. Inter is the default, as
+  on Linux; Settings → Appearance → Font still offers System (Segoe UI).
+  Weights come from the font's weight axis. The one italic label
+  ("Forwarded") uses Skia's synthesized slant rather than a second 890 KB file.
+- **Emoji.** Emoji that text falls back to (in messages, previews, titles,
+  reactions and the composer) draw 4/3 the text size: 20 px in 15 px text
+  ([docs/color-emoji.md](color-emoji.md#windows-inline-emoji-size)). Lines keep
+  the text's height and baseline. The enlarged glyphs are centred on the box
+  they would otherwise fill, so they can reach slightly into the space between
+  lines. The picker and the message menu's reactions name the emoji font and
+  keep their size. Messages of one to three emoji keep their 2.4× size, because
+  the UI divides their font size by the same factor (`Metrics.emoji-scale`).
+- **ClearType.** When Windows' font smoothing is set to ClearType, Skia draws
+  subpixel text in the system's stripe order (RGB or BGR) on the Direct3D 12
+  and CPU surfaces (`patches/slint-skia-cleartype.patch`). With standard
+  smoothing, or none, text stays grayscale. The setting is read whenever a
+  surface is created, so a change applies from the next frame. Contrast and
+  gamma remain Skia's defaults; ClearType Text Tuner values are not read.
+  Skia's DirectWrite scaler draws text of about 56 physical px or more in
+  grayscale. Emoji are always in color.
+
+| Test (Windows) | Establishes |
+| --- | --- |
+| `bundled_inter_serves_the_theme_family` | "Inter" resolves to the bundled font at weights 400 and 600 through its weight axis, and synthesizes italic |
+| `inline_emoji_draw_larger_on_the_text_line_grid` | At 15 and 36 px, emoji in Inter text are 4/3 larger with 4/3 advances, centred, on the text's line height and baseline grid, including wrapped lines; an explicit emoji family keeps its size |
+| `text_follows_the_system_cleartype_setting` | On Skia's CPU surface, from 16 to 32 physical px, black stems tint in the system's stripe order when ClearType is on, and stay grayscale when it is off |
+| `presentation_text::check_ui` (all platforms) | The UI's `Metrics.emoji-scale` equals the shaper's factor |
+
+Not yet checked: a native window on Direct3D 12 (the CPU surface shares the
+text code, but not the GPU glyph atlas), how Inter, the emoji size and
+ClearType look on the owner's display, and BGR or vertical-stripe displays.
+
 ## Emoji
 
 Windows 10's Segoe UI Emoji has no flags, lacks recent emoji such as the
@@ -648,13 +693,13 @@ it; later glyphs take well under a millisecond.
 | `bundled_font_leads_the_windows_emoji_family` | The bundled font comes first in the emoji family, once, with Segoe UI Emoji kept behind it |
 | `retains_complete_sequences_and_rejects_missing_or_split_glyphs` | The picker offers flags, skin tones, ZWJ and Emoji 14 sequences, and rejects split or missing glyphs |
 | `emoji_fallback_does_not_replace_numbers_or_text_presentation` | With Segoe UI text, emoji, flags and keycaps use the bundled font; digits, `#`, `*` and text-style symbols do not |
-| `bundled_color_emoji_draws_in_color_inside_its_text_box` | On Skia's CPU surface at 1× and 2×, a picker emoji draws in color, about one em high and centred in its box; a flag in message text draws in color and sits on the text baseline |
+| `bundled_color_emoji_draws_in_color_inside_its_text_box` | On Skia's CPU surface at 1× and 2×, a picker emoji draws in color, about one em high and centred in its box; a flag in message text draws in color, 4/3 the height of the same flag in the emoji family, centred on the text ([Text](#text)) |
 
 The UI tests also lay out with the bundled font. Not yet checked: a native
 window on Direct3D 12, other display scales, and Windows releases other than
-21H2. Known gap, unchanged by the bundled font: a symbol with a text-style
-selector, such as ❤ followed by U+FE0E, stays in the text font, and Segoe UI
-has no ❤, so it draws as a missing glyph.
+21H2. Known gap with the System font: a symbol with a text-style selector,
+such as ❤ followed by U+FE0E, stays in the text font, and Segoe UI has no ❤,
+so it draws as a missing glyph. Inter, the default, has it.
 
 ## Known issues to address during bring-up
 

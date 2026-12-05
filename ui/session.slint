@@ -1,4 +1,4 @@
-import { Theme } from "theme.slint";
+import { Theme, Metrics } from "theme.slint";
 import { IconButton } from "components.slint";
 import { ScrollView } from "std-widgets.slint";
 
@@ -106,7 +106,7 @@ export component SessionView inherits Rectangle {
                 Text {
                     text: @tr("Your conversations, at home on your desktop.");
                     color: Theme.secondary;
-                    font-size: 14.5px;
+                    font-size: Metrics.body;
                     wrap: word-wrap;
                     horizontal-alignment: center;
                 }
@@ -153,7 +153,7 @@ export component SessionView inherits Rectangle {
                     Text {
                         text: @tr("Open WhatsApp on your phone. Go to Linked devices, choose Link a device, then scan this code.");
                         color: Theme.secondary;
-                        font-size: 14.5px;
+                        font-size: Metrics.body;
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
@@ -161,21 +161,21 @@ export component SessionView inherits Rectangle {
                 if root.state == 9: Text {
                     text: root.error;
                     color: Theme.secondary;
-                    font-size: 14.5px;
+                    font-size: Metrics.body;
                     wrap: word-wrap;
                     horizontal-alignment: center;
                 }
                 if root.state == 0 || root.state == 8: Text {
                     text: @tr("Connect to resume a saved session or link your phone.");
                     color: Theme.secondary;
-                    font-size: 14.5px;
+                    font-size: Metrics.body;
                     wrap: word-wrap;
                     horizontal-alignment: center;
                 }
                 if root.state == 5: Text {
                     text: @tr("Your linked session is ready. Disconnecting keeps it saved for your next connection.");
                     color: Theme.secondary;
-                    font-size: 14.5px;
+                    font-size: Metrics.body;
                     wrap: word-wrap;
                     horizontal-alignment: center;
                 }

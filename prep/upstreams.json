@@ -239,6 +239,14 @@
           "upstream_url": "https://github.com/slint-ui/slint/pull/14307",
           "upstream_base": "7c8d0e523f50353af6161987a9b341882f94e7ba",
           "upstream_commit": "b66b3dee526434fd1c9e6f1b01ef249db65eb3da"
+        },
+        {
+          "path": "patches/slint-skia-cleartype.patch",
+          "sha256": "e9b9ad6958eb76413446ad96a58059e73f4e62fa50220604c1381abdca944bf1",
+          "crate": "i-slint-renderer-skia",
+          "vendored_path": "vendor/i-slint-renderer-skia",
+          "status": "local, not submitted",
+          "reason": "Windows: subpixel (ClearType) text when the system setting enables it, in its stripe order, on the CPU and Direct3D 12 surfaces"
         }
       ]
     },
@@ -263,6 +271,22 @@
         }
       }
     },
+    "inter": {
+      "repository": "https://github.com/rsms/inter",
+      "revision": "e3a3d4c57d5ecc01453a575621882a384c1995a3",
+      "tag": "v4.1",
+      "release_asset": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
+      "release_asset_sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
+      "role": "Default text font embedded in Windows builds only; Linux uses the system package, macOS its system font",
+      "license": "OFL-1.1",
+      "files": {
+        "ui/assets/InterVariable.ttf": {
+          "source": "InterVariable.ttf (release asset)",
+          "sha256": "4989b125924991b90d05b2d16e0e388c48f7d5bb8b30539bbf9c755278d0ccaf",
+          "modified": false
+        }
+      }
+    },
     "parley": {
       "repository": "https://github.com/linebender/parley",
       "package_version": "0.11.1",
@@ -277,6 +301,15 @@
           "vendored_path": "vendor/parley",
           "status": "local, not submitted",
           "reason": "Prefer platform emoji family for emoji clusters while retaining text presentation and ordinary keycap bases; scope Apple's UI emoji face and baseline correction to macOS"
+        },
+        {
+          "path": "patches/parley-inline-emoji-size.patch",
+          "sha256": "a7463dc16f0a634328ae5fbca4e35d9078cad1ae90784adac7c02767e3102458",
+          "crate": "parley",
+          "vendored_path": "vendor/parley",
+          "applies_after": "patches/parley-color-emoji.patch",
+          "status": "local, not submitted",
+          "reason": "Windows: draw emoji that text families fall back to 4/3 larger, centered, keeping the text's line metrics; explicit emoji families and other platforms unchanged"
         }
       ]
     },

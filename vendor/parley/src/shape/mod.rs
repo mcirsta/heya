@@ -474,7 +474,7 @@ fn shape_item<'a, B: Brush>(
             ShapeOptions::new()
                 .plan(Some(shaper_plan))
                 .features(&scx.features)
-                .point_size(Some(item.size)),
+                .point_size(Some(item.size * font.scale)),
         );
 
         // Extract relevant CharInfo slice for this segment
@@ -488,6 +488,7 @@ fn shape_item<'a, B: Brush>(
         layout.data.push_run(
             FontData::new(font.font.blob.clone(), font.font.index),
             item.size,
+            font.scale,
             font.attrs,
             font.font.synthesis,
             &glyph_buffer,
@@ -649,6 +650,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
                     selected_font = Some(SelectedFont {
                         font: font.clone(),
                         attrs: self.attrs,
+                        scale: 1.0,
                     });
                     fontique::QueryStatus::Stop
                 }
@@ -656,6 +658,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
                     selected_font = Some(SelectedFont {
                         font: font.clone(),
                         attrs: self.attrs,
+                        scale: 1.0,
                     });
                     fontique::QueryStatus::Continue
                 }
@@ -664,12 +667,24 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
                         selected_font = Some(SelectedFont {
                             font: font.clone(),
                             attrs: self.attrs,
+                            scale: 1.0,
                         });
                     }
                     fontique::QueryStatus::Continue
                 }
             }
         });
+        // Emoji reached by falling back from the requested text families draw
+        // larger on Windows; see `INLINE_EMOJI_SCALE`.
+        if is_emoji && crate::INLINE_EMOJI_SCALE != 1.0 {
+            if let Some(selected) = &mut selected_font {
+                let style = &self.styles[style_index as usize];
+                let requested = self.rcx.stack(style.font_family).unwrap_or(&[]);
+                if !requested.contains(&selected.font.family.0) {
+                    selected.scale = crate::INLINE_EMOJI_SCALE;
+                }
+            }
+        }
         selected_font
     }
 }
@@ -677,10 +692,14 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
 struct SelectedFont {
     font: QueryFont,
     attrs: fontique::Attributes,
+    /// Glyph size relative to the run's font size.
+    scale: f32,
 }
 
 impl PartialEq for SelectedFont {
     fn eq(&self, other: &Self) -> bool {
-        self.font.family == other.font.family && self.font.synthesis == other.font.synthesis
+        self.font.family == other.font.family
+            && self.font.synthesis == other.font.synthesis
+            && self.scale == other.scale
     }
 }

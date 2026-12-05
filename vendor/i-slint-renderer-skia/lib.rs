@@ -79,10 +79,50 @@ fn text_surface_props() -> Option<skia_safe::SurfaceProps> {
             1.0,
         ))
     }
-    #[cfg(not(target_os = "linux"))]
+    // Windows draws subpixel (ClearType) text when the user has it on, in the
+    // system's stripe order; itemrenderer.rs asks for subpixel edging.
+    #[cfg(target_os = "windows")]
+    {
+        cleartype_geometry()
+            .map(|geometry| skia_safe::SurfaceProps::new(Default::default(), geometry))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
+}
+
+/// The stripe order of ClearType's subpixel text, or `None` when font
+/// smoothing is off or grayscale. Read for every new surface, so a change in
+/// the system setting applies from the next frame.
+#[cfg(target_os = "windows")]
+fn cleartype_geometry() -> Option<skia_safe::PixelGeometry> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FE_FONTSMOOTHINGCLEARTYPE, FE_FONTSMOOTHINGORIENTATIONBGR, SPI_GETFONTSMOOTHING,
+        SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_ACTION,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let get = |action: SYSTEM_PARAMETERS_INFO_ACTION| {
+        let mut value = 0u32;
+        // SAFETY: each action writes one BOOL or UINT, both 32 bits.
+        unsafe {
+            SystemParametersInfoW(
+                action,
+                0,
+                Some((&raw mut value).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .ok()
+        .map(|()| value)
+    };
+    if get(SPI_GETFONTSMOOTHING)? == 0 || get(SPI_GETFONTSMOOTHINGTYPE)? != FE_FONTSMOOTHINGCLEARTYPE {
+        return None;
+    }
+    Some(match get(SPI_GETFONTSMOOTHINGORIENTATION) {
+        Some(FE_FONTSMOOTHINGORIENTATIONBGR) => skia_safe::PixelGeometry::BGRH,
+        _ => skia_safe::PixelGeometry::RGBH,
+    })
 }
 
 /// Returns the color space for Slint colors, decoded image pixels and raster buffers.

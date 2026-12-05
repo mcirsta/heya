@@ -121,8 +121,8 @@ pub(crate) struct RunData {
     pub(crate) font_index: usize,
     /// Font size.
     pub(crate) font_size: f32,
-    /// Apple bitmap emoji's offset below the Roman baseline.
-    #[cfg(target_os = "macos")]
+    /// How far glyphs sit below the line's baseline: Apple bitmap emoji's
+    /// Roman-baseline correction, or centering for a scaled run.
     pub(crate) emoji_baseline_offset: f32,
     /// Font attributes, needed for accessibility.
     pub(crate) font_attrs: fontique::Attributes,
@@ -385,6 +385,8 @@ impl<B: Brush> LayoutData<B> {
         &mut self,
         font: FontData,
         font_size: f32,
+        // Glyph size relative to `font_size`, which sets the line metrics.
+        scale: f32,
         font_attrs: fontique::Attributes,
         synthesis: fontique::Synthesis,
         glyph_buffer: &harfrust::GlyphBuffer,
@@ -418,8 +420,12 @@ impl<B: Brush> LayoutData<B> {
         };
         let units_per_em = metrics.units_per_em as f32;
 
+        let glyph_size = font_size * scale;
+        // Center scaled glyphs on the box they would fill at `font_size`.
+        #[allow(unused_mut)]
+        let mut emoji_baseline_offset = (scale - 1.0) * (metrics.ascent + metrics.descent) / 2.0;
         #[cfg(target_os = "macos")]
-        let emoji_baseline_offset = {
+        {
             use alloc::string::ToString;
             use skrifa::MetadataProvider;
             let font = &self.fonts[font_index];
@@ -432,11 +438,9 @@ impl<B: Brush> LayoutData<B> {
             // Match Apple's Roman-baseline placement without moving text,
             // changing advances, or touching other platforms' emoji fonts.
             if apple_emoji {
-                font_size / 8.0
-            } else {
-                0.0
+                emoji_baseline_offset += font_size / 8.0;
             }
-        };
+        }
 
         let metrics = {
             let (underline_offset, underline_size) = if let Some(underline) = metrics.underline {
@@ -482,8 +486,7 @@ impl<B: Brush> LayoutData<B> {
 
         let mut run = RunData {
             font_index,
-            font_size,
-            #[cfg(target_os = "macos")]
+            font_size: glyph_size,
             emoji_baseline_offset,
             font_attrs,
             synthesis,
@@ -506,7 +509,7 @@ impl<B: Brush> LayoutData<B> {
             return;
         }
         let glyph_positions = glyph_buffer.glyph_positions();
-        let scale_factor = font_size / units_per_em;
+        let scale_factor = glyph_size / units_per_em;
         let cluster_range_start = self.clusters.len();
         let is_rtl = bidi_level & 1 == 1;
         if !is_rtl {

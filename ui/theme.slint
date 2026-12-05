@@ -12,7 +12,10 @@ export global Metrics {
     out property <length> row: 68px;
     out property <length> search: 34px;
     out property <length> chip: 28px;
-    out property <length> body: 14.5px;
+    // Windows matches the 15 px body text of WhatsApp for Windows.
+    out property <length> body: Platform.os == OperatingSystemType.windows ? 15px : 14.5px;
+    // Windows draws emoji in text this much larger (parley::INLINE_EMOJI_SCALE).
+    out property <float> emoji-scale: Platform.os == OperatingSystemType.windows ? 4 / 3 : 1;
     out property <length> gutter: 18px;
     out property <length> bubble-cap: 560px;
     out property <length> composer-control: 36px;

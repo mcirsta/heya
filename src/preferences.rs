@@ -41,8 +41,9 @@ impl Default for Preferences {
         Self {
             version: 1,
             theme: "Light".into(),
-            // Inter is not bundled; Linux installs it, Windows/macOS use their UI font.
-            font: if cfg!(any(target_os = "macos", target_os = "windows")) {
+            // Linux installs Inter and Windows bundles it (font_emoji.rs); macOS
+            // uses its system interface font.
+            font: if cfg!(target_os = "macos") {
                 "System"
             } else {
                 "Inter"

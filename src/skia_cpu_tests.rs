@@ -180,7 +180,7 @@ fn bounded_opacity_layers_preserve_overflow_transforms_and_clipping() {
 slint::slint! {
     export component EmojiScene inherits Window {
         in property <string> emoji-font;
-        width: 320px; height: 120px; background: white;
+        width: 460px; height: 120px; background: white;
         // The picker names the emoji family; message text reaches it through
         // the generic emoji fallback.
         Text {
@@ -192,11 +192,53 @@ slint::slint! {
             x: 120px; y: 20px; width: 180px; height: 80px;
             text: "Hi 🇷🇴"; font-size: 48px; color: black; vertical-alignment: center;
         }
+        // The same flag at its unscaled size, for comparison.
+        Text {
+            x: 320px; y: 20px; width: 120px; height: 80px;
+            text: "🇷🇴"; font-family: root.emoji-font; font-size: 48px; color: black;
+            vertical-alignment: center;
+        }
     }
+
+    export component StemScene inherits Window {
+        in property <length> size: 16px;
+        width: 120px; height: 60px; background: white;
+        Text { x: 20px; y: 10px; text: "l l"; font-size: root.size; color: black; }
+    }
+}
+
+/// Renders `scene` on Skia's CPU surface at `scale` and returns its BGRA
+/// pixels with their physical width and height.
+#[cfg(windows)]
+fn render_at(
+    adapter: &CpuWindow,
+    pixels: &RefCell<Vec<u8>>,
+    window: &Window,
+    logical: (f32, f32),
+    scale: f32,
+) -> (Vec<[u8; 4]>, usize, usize) {
+    let (width, height) = (logical.0 * scale, logical.1 * scale);
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    adapter
+        .size
+        .set(PhysicalSize::new(width as u32, height as u32));
+    window.dispatch_event(WindowEvent::Resized {
+        size: slint::LogicalSize::new(logical.0, logical.1),
+    });
+    assert!(matches!(
+        adapter.renderer.render().unwrap(),
+        i_slint_core::renderer::DrawOutcome::Success
+    ));
+    let pixels = pixels.borrow();
+    let (colors, _) = pixels.as_chunks::<4>();
+    (colors.to_vec(), width as usize, height as usize)
 }
 
 /// Windows draws the bundled Noto Color Emoji through Skia's DirectWrite font
 /// manager, which must render its PNG bitmap glyphs in color at text size.
+/// Emoji in message text draw 4/3 larger, centred on the text.
 #[cfg(windows)]
 #[test]
 fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
@@ -206,32 +248,20 @@ fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
     ui.set_emoji_font(crate::font_emoji::FAMILY.into());
     ui.show().unwrap();
     for scale in [1., 2., 1.] {
-        let (width, height) = (320. * scale, 120. * scale);
-        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: scale,
-        });
-        adapter
-            .size
-            .set(PhysicalSize::new(width as u32, height as u32));
-        ui.window().dispatch_event(WindowEvent::Resized {
-            size: slint::LogicalSize::new(320., 120.),
-        });
-        assert!(matches!(
-            adapter.renderer.render().unwrap(),
-            i_slint_core::renderer::DrawOutcome::Success
-        ));
-        let pixels = pixels.borrow();
-        let (colors, _) = pixels.as_chunks::<4>();
-        // Logical bounds (left, top, right, bottom) of colored or any non-white
-        // pixels between two logical x positions.
-        let bounds = |from: f32, to: f32, colored: bool| {
+        let (colors, width, height) =
+            render_at(&adapter, &pixels, ui.window(), (460., 120.), scale);
+        let colored = |[blue, green, red, _]: [u8; 4]| {
+            blue.max(green).max(red) - blue.min(green).min(red) > 80
+        };
+        // Logical bounds (left, top, right, bottom) of colored or any
+        // non-white pixels between two logical x positions.
+        let bounds = |from: f32, to: f32, only_colored: bool| {
             let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            for y in 0..height as usize {
+            for y in 0..height {
                 for x in (from * scale) as usize..(to * scale) as usize {
-                    let pixel @ [blue, green, red, _] = colors[y * width as usize + x];
-                    let chroma = blue.max(green).max(red) - blue.min(green).min(red);
-                    if if colored {
-                        chroma > 80
+                    let pixel = colors[y * width + x];
+                    if if only_colored {
+                        colored(pixel)
                     } else {
                         pixel != [255; 4]
                     } {
@@ -252,18 +282,125 @@ fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
         );
         assert!(((left + right) / 2. - 60.).abs() <= 3.);
         assert!(((top + bottom) / 2. - 60.).abs() <= 3.);
-        // In message text, the flag is one color glyph after "Hi", sitting on
-        // the text baseline: spanning the H and at most 0.2 em below it. The
-        // H's left stem gives its cap height and baseline.
+        // In message text the flag is the last run of inked columns after
+        // "Hi" (ClearType may tint the letters, so color alone cannot find
+        // it). It is mostly color, 4/3 the height of the flag in the emoji
+        // family, and centred on the H, whose left stem gives its cap height
+        // and baseline.
+        let inked = |x: usize| (0..height).any(|y| colors[y * width + x] != [255; 4]);
+        let from = (110. * scale) as usize;
+        let end = (from..(320. * scale) as usize)
+            .rev()
+            .find(|&x| inked(x))
+            .unwrap()
+            + 1;
+        let flag_start = (from..end).rev().find(|&x| !inked(x)).unwrap() + 1;
+        let (left, top, right, bottom) =
+            bounds(flag_start as f32 / scale, end as f32 / scale, false);
+        let pixels = (flag_start..end)
+            .flat_map(|x| (0..height).map(move |y| y * width + x))
+            .filter(|&i| colors[i] != [255; 4]);
+        let ink = pixels.clone().count();
+        let tinted = pixels.filter(|&i| colored(colors[i])).count();
+        assert!(
+            tinted * 2 > ink,
+            "{scale}: {tinted} of {ink} flag pixels in color"
+        );
         let (h_left, h_top, _, h_bottom) = bounds(110., 140., false);
         assert!(h_left >= 120., "{scale}: {h_left}");
-        let (left, top, right, bottom) = bounds(110., 320., true);
-        assert!(left > 160. && right <= 300. && top >= 20. && bottom <= 100.);
-        assert!(top <= h_top + 1. && bottom >= h_bottom);
+        assert!(left > 160. && right <= 310. && top >= 20. && bottom <= 100.);
+        let (_, unscaled_top, _, unscaled_bottom) = bounds(320., 460., true);
+        let ratio = (bottom - top) / (unscaled_bottom - unscaled_top);
+        assert!((ratio - 4. / 3.).abs() < 0.08, "{scale}: {ratio}");
+        let offset = (top + bottom) / 2. - (h_top + h_bottom) / 2.;
         assert!(
-            bottom - h_bottom <= 48. * 0.2,
-            "{scale}: {h_bottom} {bottom}"
+            offset.abs() <= 48. * 0.1,
+            "{scale}: flag centre {offset} from the H's"
         );
+    }
+    ui.hide().unwrap();
+}
+
+/// The system's ClearType setting, read independently of the renderer:
+/// `Some(true)` for BGR stripes, `Some(false)` for RGB, `None` when off.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn cleartype_bgr() -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FE_FONTSMOOTHINGCLEARTYPE, FE_FONTSMOOTHINGORIENTATIONBGR, SPI_GETFONTSMOOTHING,
+        SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_ACTION,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let get = |action: SYSTEM_PARAMETERS_INFO_ACTION| {
+        let mut value = 0u32;
+        // SAFETY: each action writes one 32-bit BOOL or UINT.
+        unsafe {
+            SystemParametersInfoW(
+                action,
+                0,
+                Some((&raw mut value).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .unwrap();
+        value
+    };
+    (get(SPI_GETFONTSMOOTHING) != 0 && get(SPI_GETFONTSMOOTHINGTYPE) == FE_FONTSMOOTHINGCLEARTYPE)
+        .then(|| get(SPI_GETFONTSMOOTHINGORIENTATION) == FE_FONTSMOOTHINGORIENTATIONBGR)
+}
+
+/// Text follows the system's ClearType setting: with ClearType on, a black
+/// stem's left and right edges tint in the order of the display's stripes;
+/// with it off, text stays grayscale.
+#[cfg(windows)]
+#[test]
+fn text_follows_the_system_cleartype_setting() {
+    let (adapter, pixels) = platform();
+    let ui = StemScene::new().unwrap();
+    ui.show().unwrap();
+    let cleartype = cleartype_bgr();
+    // Physical sizes from 16 to 32 px, including 15 px text at 150 %. Skia's
+    // DirectWrite scaler draws text from about 56 physical px in grayscale.
+    for (size, scale) in [(16., 1.), (15., 1.5), (16., 2.)] {
+        ui.set_size(size);
+        let (colors, width, height) = render_at(&adapter, &pixels, ui.window(), (120., 60.), scale);
+        // Red minus blue, summed over each stem's left and right halves on
+        // rows through the stems.
+        let (mut left, mut right, mut chroma) = (0i64, 0i64, 0u8);
+        for y in (height * 2 / 5)..(height * 3 / 5) {
+            let row = &colors[y * width..(y + 1) * width];
+            let mut x = 0;
+            while x < width {
+                if row[x] == [255; 4] {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < width && row[x] != [255; 4] {
+                    x += 1;
+                }
+                let middle = (start + x) as f32 / 2.;
+                for (i, [blue, green, red, _]) in row.iter().enumerate().take(x).skip(start) {
+                    chroma = chroma.max(red.max(green).max(blue) - red.min(green).min(blue));
+                    let tint = i64::from(*red) - i64::from(*blue);
+                    if (i as f32 + 0.5) < middle {
+                        left += tint;
+                    } else {
+                        right += tint;
+                    }
+                }
+            }
+        }
+        match cleartype {
+            None => assert!(chroma <= 2, "{scale}: grayscale text has chroma {chroma}"),
+            Some(bgr) => {
+                // RGB stripes: a stem's left edge leaves red lit and blue
+                // covered, its right edge the reverse.
+                let (left, right) = if bgr { (-left, -right) } else { (left, right) };
+                assert!(chroma > 40, "{scale}: ClearType text has chroma {chroma}");
+                assert!(left > 0 && right < 0, "{scale}: tints {left} {right}");
+            }
+        }
     }
     ui.hide().unwrap();
 }

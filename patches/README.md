@@ -124,6 +124,13 @@ presentation. Source checksum, patch hash, tests and removal/upstreaming notes
 are in [docs/color-emoji.md](../docs/color-emoji.md) and `prep/upstreams.json`.
 This patch is local and has not been submitted upstream.
 
+[parley-inline-emoji-size.patch](parley-inline-emoji-size.patch) applies on top
+of it. On Windows only, emoji that text falls back to are shaped and drawn 4/3
+larger, centred, while their lines keep the text's metrics; an explicitly
+requested emoji family keeps its size. Other platforms keep a factor of 1. See
+[docs/color-emoji.md](../docs/color-emoji.md#windows-inline-emoji-size). Local,
+not submitted.
+
 ## Linux text surface policy
 
 [slint-skia-text-coverage.patch](slint-skia-text-coverage.patch) applies only to
@@ -132,6 +139,17 @@ grayscale coverage; other platforms keep their original defaults. This adds no
 Skia features or rendering passes. Base checksum, reproduction, isolation and
 validation are in [docs/text-rendering.md](../docs/text-rendering.md); the patch
 hash is in `prep/upstreams.json`. Local only, not submitted upstream.
+
+## Windows ClearType text
+
+[slint-skia-cleartype.patch](slint-skia-cleartype.patch) applies after the two
+other renderer patches. On Windows, when font smoothing is set to ClearType,
+the Direct3D 12 and CPU surfaces get the system's subpixel stripe order and
+glyph runs ask for subpixel edging. Color glyphs stay in color, and Skia draws
+very large text in grayscale. Other platforms are unchanged. Its manifest
+change adds the `Win32_UI_WindowsAndMessaging` feature of the `windows` crate
+the renderer already uses. See [docs/windows.md](../docs/windows.md#text).
+Local, not submitted.
 
 ## Native clipboard URI lists
 

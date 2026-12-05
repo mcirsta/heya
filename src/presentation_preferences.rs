@@ -468,7 +468,11 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                 choice(
                     "font",
                     "Font",
-                    "System uses the toolkit's default interface font. Inter uses the installed Inter family.",
+                    if cfg!(windows) {
+                        "System uses Segoe UI, the Windows interface font. Inter uses the copy bundled with Heya."
+                    } else {
+                        "System uses the toolkit's default interface font. Inter uses the installed Inter family."
+                    },
                     &["System", "Inter"],
                     &p.font,
                 ),

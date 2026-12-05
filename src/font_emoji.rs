@@ -38,11 +38,38 @@ pub fn register_bundled_font(collection: &mut fontique::Collection) {
     );
 }
 
-/// Registers the bundled font in Slint's process-wide collection. Call on the
-/// UI thread once the platform is selected.
+/// Inter, Heya's default text font, under the family name the theme uses
+/// ("Inter"; the file names itself "Inter Variable"). Windows has no Inter, so
+/// the Windows build carries the upright variable font; italic is synthesized.
+#[cfg(windows)]
+fn bundled_inter() -> fontique::Blob<u8> {
+    static FONT: OnceLock<fontique::Blob<u8>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let data: &'static [u8] = include_bytes!("../ui/assets/InterVariable.ttf");
+        fontique::Blob::new(std::sync::Arc::new(data))
+    })
+    .clone()
+}
+
+#[cfg(windows)]
+fn register_inter(collection: &mut fontique::Collection) {
+    collection.register_fonts(
+        bundled_inter(),
+        Some(fontique::FontInfoOverride {
+            family_name: Some("Inter"),
+            ..Default::default()
+        }),
+    );
+}
+
+/// Registers the bundled fonts (Noto Color Emoji and Inter) in Slint's
+/// process-wide collection. Call once, on the UI thread, once the platform is
+/// selected and before any text is laid out.
 #[cfg(windows)]
 pub fn register_with_slint() {
-    register_bundled_font(&mut slint::fontique_011::shared_collection());
+    let mut collection = slint::fontique_011::shared_collection();
+    register_bundled_font(&mut collection);
+    register_inter(&mut collection);
 }
 
 static EMOJI_SUPPORT: OnceLock<Option<HashSet<&'static str>>> = OnceLock::new();
@@ -191,5 +218,142 @@ mod tests {
             fontique::QueryStatus::Stop
         });
         assert_eq!(first, Some(super::bundled_font().id()));
+    }
+
+    /// Windows draws emoji that Inter text falls back to 4/3 larger, centered
+    /// on the box they would fill at text size. Lines keep the text's height
+    /// and baseline grid; an explicitly requested emoji family keeps its size.
+    #[cfg(windows)]
+    #[test]
+    fn inline_emoji_draw_larger_on_the_text_line_grid() {
+        use super::{fontique, parley};
+        use parley::style::{FontFamily, FontFamilyName, LineHeight};
+        use std::borrow::Cow;
+        let scale = parley::INLINE_EMOJI_SCALE;
+        assert_eq!(scale, 4. / 3.);
+        let mut fonts = parley::FontContext::new();
+        super::register_bundled_font(&mut fonts.collection);
+        super::register_inter(&mut fonts.collection);
+        let noto = super::bundled_font().id();
+        let mut context = parley::LayoutContext::<()>::new();
+        // Slint's stack for a named family, and its fixed line-height ratio.
+        let text_families = [
+            FontFamilyName::named("Inter"),
+            FontFamilyName::Generic(fontique::GenericFamily::SystemUi),
+            FontFamilyName::Generic(fontique::GenericFamily::SansSerif),
+        ];
+        let emoji_family = [FontFamilyName::named(super::FAMILY)];
+        let mut shape = |text: &str, families: &[FontFamilyName], size: f32, ratio, width| {
+            let mut builder = context.ranged_builder(&mut fonts, text, 1., false);
+            builder.push_default(parley::StyleProperty::FontSize(size));
+            builder.push_default(FontFamily::List(Cow::Owned(families.to_vec())));
+            if let Some(ratio) = ratio {
+                builder.push_default(LineHeight::FontSizeRelative(ratio));
+            }
+            let mut layout = builder.build(text);
+            layout.break_all_lines(width);
+            layout
+        };
+        let mut inline_runs = 0;
+        for size in [15., 36.] {
+            let reference = shape("First line", &text_families, size, None, None);
+            let grid = *reference.lines().next().unwrap().metrics();
+            let ratio = Some(grid.line_height / size);
+            let explicit = shape("😀", &emoji_family, size, ratio, None);
+            let explicit = explicit.lines().next().unwrap().items().next().unwrap();
+            let parley::PositionedLayoutItem::GlyphRun(explicit) = explicit else {
+                panic!("explicit emoji must shape");
+            };
+            assert_eq!(explicit.run().font_size(), size);
+            let emoji_advance = explicit.advance();
+            let wrap = Some(grid.advance + size * 0.4);
+            for (text, width) in [
+                ("Hi 😀 there", None),
+                ("First line\n😀\nFollowing 😀 line", None),
+                ("😀\n😀", None),
+                ("First line 😀 followed by text", wrap),
+            ] {
+                let layout = shape(text, &text_families, size, ratio, width);
+                for (index, line) in layout.lines().enumerate() {
+                    let metrics = line.metrics();
+                    let expected = grid.baseline + index as f32 * grid.line_height;
+                    // A line of only emoji (and trailing spaces) takes Noto's
+                    // ascent, 0.04 em below Inter's, as unscaled and on Linux.
+                    let emoji_only = metrics.ascent < grid.ascent - 0.01;
+                    let tolerance = if emoji_only { 0.03 * size } else { 0.06 };
+                    assert!(
+                        (metrics.line_height - grid.line_height).abs() < 0.01
+                            && (metrics.baseline - expected).abs() < tolerance,
+                        "line {index} of {text:?} at {size}: {metrics:?} vs {grid:?}"
+                    );
+                    for item in line.items() {
+                        let parley::PositionedLayoutItem::GlyphRun(glyphs) = item else {
+                            continue;
+                        };
+                        let run = glyphs.run();
+                        if run.font().data.id() != noto {
+                            assert_eq!(run.font_size(), size, "{text:?}");
+                            continue;
+                        }
+                        inline_runs += 1;
+                        assert!((run.font_size() - size * scale).abs() < 0.001);
+                        assert!((glyphs.advance() - emoji_advance * scale).abs() < 0.01);
+                        // Run metrics stay at text size; glyphs move down so
+                        // the enlarged box shares their center.
+                        let center = (run.metrics().ascent - run.metrics().descent) / 2.;
+                        for (raw, positioned) in glyphs.glyphs().zip(glyphs.positioned_glyphs()) {
+                            let below = positioned.y - raw.y - glyphs.baseline();
+                            assert!(
+                                (below - (scale - 1.) * center).abs() < 0.01,
+                                "{text:?} at {size}: {below}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(inline_runs, 2 * 6);
+    }
+
+    /// The theme's "Inter" must reach the bundled variable font at every
+    /// weight it uses, through the weight axis rather than faux bold, and
+    /// synthesize the italic face it lacks.
+    #[cfg(windows)]
+    #[test]
+    fn bundled_inter_serves_the_theme_family() {
+        use super::{fontique, parley};
+        let mut fonts = parley::FontContext::new();
+        super::register_inter(&mut fonts.collection);
+        for (weight, style) in [
+            (400.0, fontique::FontStyle::Normal),
+            (600.0, fontique::FontStyle::Normal),
+            (400.0, fontique::FontStyle::Italic),
+        ] {
+            let mut query = fonts.collection.query(&mut fonts.source_cache);
+            query.set_families([fontique::QueryFamily::Named("Inter")]);
+            query.set_attributes(fontique::Attributes::new(
+                fontique::FontWidth::NORMAL,
+                style,
+                fontique::FontWeight::new(weight),
+            ));
+            let mut found = None;
+            query.matches_with(|font| {
+                found = Some((font.blob.id(), font.synthesis));
+                fontique::QueryStatus::Stop
+            });
+            let (blob, synthesis) = found.expect("Inter must resolve");
+            assert_eq!(blob, super::bundled_inter().id());
+            assert!(!synthesis.embolden());
+            let axis = synthesis
+                .variation_settings()
+                .iter()
+                .find(|(tag, _)| *tag == *b"wght")
+                .map(|(_, value)| *value);
+            assert!(axis.unwrap_or(400.0) == weight, "weight {weight}: {axis:?}");
+            assert_eq!(
+                synthesis.skew().is_some(),
+                style == fontique::FontStyle::Italic
+            );
+        }
     }
 }

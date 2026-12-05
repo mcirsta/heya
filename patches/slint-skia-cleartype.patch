@@ -1,0 +1,102 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -76,7 +76,7 @@
+ bytemuck = { version = "1.13.1" }
+ 
+ [target.'cfg(target_family = "windows")'.dependencies]
+-windows = { version = "0.62", features = ["Win32", "Win32_Graphics", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D", "Win32_Foundation", "Win32_Graphics_Dxgi_Common"] }
++windows = { version = "0.62", features = ["Win32", "Win32_Graphics", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D", "Win32_Foundation", "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging"] }
+ windows-core = { version = "0.62.0", optional = true }
+ skia-safe = { version = "0.153.3", features = ["d3d"] }
+ wgpu-29 = { package = "wgpu", version = "29.0.4", default-features = false, optional = true, features = ["dx12"] }
+--- a/lib.rs
++++ b/lib.rs
+@@ -79,12 +79,52 @@
+             1.0,
+         ))
+     }
+-    #[cfg(not(target_os = "linux"))]
++    // Windows draws subpixel (ClearType) text when the user has it on, in the
++    // system's stripe order; itemrenderer.rs asks for subpixel edging.
++    #[cfg(target_os = "windows")]
++    {
++        cleartype_geometry()
++            .map(|geometry| skia_safe::SurfaceProps::new(Default::default(), geometry))
++    }
++    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+     {
+         None
+     }
+ }
+ 
++/// The stripe order of ClearType's subpixel text, or `None` when font
++/// smoothing is off or grayscale. Read for every new surface, so a change in
++/// the system setting applies from the next frame.
++#[cfg(target_os = "windows")]
++fn cleartype_geometry() -> Option<skia_safe::PixelGeometry> {
++    use windows::Win32::UI::WindowsAndMessaging::{
++        FE_FONTSMOOTHINGCLEARTYPE, FE_FONTSMOOTHINGORIENTATIONBGR, SPI_GETFONTSMOOTHING,
++        SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_ACTION,
++        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
++    };
++    let get = |action: SYSTEM_PARAMETERS_INFO_ACTION| {
++        let mut value = 0u32;
++        // SAFETY: each action writes one BOOL or UINT, both 32 bits.
++        unsafe {
++            SystemParametersInfoW(
++                action,
++                0,
++                Some((&raw mut value).cast()),
++                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
++            )
++        }
++        .ok()
++        .map(|()| value)
++    };
++    if get(SPI_GETFONTSMOOTHING)? == 0 || get(SPI_GETFONTSMOOTHINGTYPE)? != FE_FONTSMOOTHINGCLEARTYPE {
++        return None;
++    }
++    Some(match get(SPI_GETFONTSMOOTHINGORIENTATION) {
++        Some(FE_FONTSMOOTHINGORIENTATIONBGR) => skia_safe::PixelGeometry::BGRH,
++        _ => skia_safe::PixelGeometry::RGBH,
++    })
++}
++
+ /// Returns the color space for Slint colors, decoded image pixels and raster buffers.
+ ///
+ /// The components of a `slint::Color` are gamma encoded sRGB, not linear.
+--- a/itemrenderer.rs
++++ b/itemrenderer.rs
+@@ -1127,6 +1127,10 @@
+         };
+         let mut font = skia_safe::Font::from_typeface(type_face, font_size.get());
+         font.set_subpixel(true);
++        // Subpixel coverage where the surface has a ClearType stripe order
++        // (lib.rs); Skia keeps grayscale elsewhere and for color glyphs.
++        #[cfg(target_os = "windows")]
++        font.set_edging(skia_safe::font::Edging::SubpixelAntiAlias);
+         // The typeface itself is cached (keyed on blob + variation settings, not synthesis), so
+         // faux styling has to be applied to this per-draw-call `Font` instead: skewing or
+         // emboldening the cached typeface would leak into every other run drawn with it.
+--- a/wgpu_29_surface/dx12.rs
++++ b/wgpu_29_surface/dx12.rs
+@@ -38,7 +38,7 @@
+         skia_safe::gpu::SurfaceOrigin::TopLeft,
+         color_type,
+         color_space,
+-        None,
++        crate::text_surface_props().as_ref(),
+     )
+ }
+ 
+--- a/wgpu_30_surface/dx12.rs
++++ b/wgpu_30_surface/dx12.rs
+@@ -38,7 +38,7 @@
+         skia_safe::gpu::SurfaceOrigin::TopLeft,
+         color_type,
+         color_space,
+-        None,
++        crate::text_surface_props().as_ref(),
+     )
+ }
+ 

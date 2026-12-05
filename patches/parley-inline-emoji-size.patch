@@ -1,0 +1,167 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -152,3 +152,9 @@
+     since = "0.6.0"
+ )]
+ pub type Font = FontData;
++
++/// How much larger than its text Windows draws an emoji that a text family
++/// falls back to (WhatsApp for Windows: 20 px emoji in 15 px text). Lines keep
++/// the text size's metrics. An explicitly requested emoji family, and every
++/// other platform, use 1.
++pub const INLINE_EMOJI_SCALE: f32 = if cfg!(windows) { 4.0 / 3.0 } else { 1.0 };
+--- a/src/shape/mod.rs
++++ b/src/shape/mod.rs
+@@ -474,7 +474,7 @@
+             ShapeOptions::new()
+                 .plan(Some(shaper_plan))
+                 .features(&scx.features)
+-                .point_size(Some(item.size)),
++                .point_size(Some(item.size * font.scale)),
+         );
+ 
+         // Extract relevant CharInfo slice for this segment
+@@ -488,6 +488,7 @@
+         layout.data.push_run(
+             FontData::new(font.font.blob.clone(), font.font.index),
+             item.size,
++            font.scale,
+             font.attrs,
+             font.font.synthesis,
+             &glyph_buffer,
+@@ -649,6 +650,7 @@
+                     selected_font = Some(SelectedFont {
+                         font: font.clone(),
+                         attrs: self.attrs,
++                        scale: 1.0,
+                     });
+                     fontique::QueryStatus::Stop
+                 }
+@@ -656,6 +658,7 @@
+                     selected_font = Some(SelectedFont {
+                         font: font.clone(),
+                         attrs: self.attrs,
++                        scale: 1.0,
+                     });
+                     fontique::QueryStatus::Continue
+                 }
+@@ -664,12 +667,24 @@
+                         selected_font = Some(SelectedFont {
+                             font: font.clone(),
+                             attrs: self.attrs,
++                            scale: 1.0,
+                         });
+                     }
+                     fontique::QueryStatus::Continue
+                 }
+             }
+         });
++        // Emoji reached by falling back from the requested text families draw
++        // larger on Windows; see `INLINE_EMOJI_SCALE`.
++        if is_emoji && crate::INLINE_EMOJI_SCALE != 1.0 {
++            if let Some(selected) = &mut selected_font {
++                let style = &self.styles[style_index as usize];
++                let requested = self.rcx.stack(style.font_family).unwrap_or(&[]);
++                if !requested.contains(&selected.font.family.0) {
++                    selected.scale = crate::INLINE_EMOJI_SCALE;
++                }
++            }
++        }
+         selected_font
+     }
+ }
+@@ -677,10 +692,14 @@
+ struct SelectedFont {
+     font: QueryFont,
+     attrs: fontique::Attributes,
++    /// Glyph size relative to the run's font size.
++    scale: f32,
+ }
+ 
+ impl PartialEq for SelectedFont {
+     fn eq(&self, other: &Self) -> bool {
+-        self.font.family == other.font.family && self.font.synthesis == other.font.synthesis
++        self.font.family == other.font.family
++            && self.font.synthesis == other.font.synthesis
++            && self.scale == other.scale
+     }
+ }
+--- a/src/layout/data.rs
++++ b/src/layout/data.rs
+@@ -121,8 +121,8 @@
+     pub(crate) font_index: usize,
+     /// Font size.
+     pub(crate) font_size: f32,
+-    /// Apple bitmap emoji's offset below the Roman baseline.
+-    #[cfg(target_os = "macos")]
++    /// How far glyphs sit below the line's baseline: Apple bitmap emoji's
++    /// Roman-baseline correction, or centering for a scaled run.
+     pub(crate) emoji_baseline_offset: f32,
+     /// Font attributes, needed for accessibility.
+     pub(crate) font_attrs: fontique::Attributes,
+@@ -385,6 +385,8 @@
+         &mut self,
+         font: FontData,
+         font_size: f32,
++        // Glyph size relative to `font_size`, which sets the line metrics.
++        scale: f32,
+         font_attrs: fontique::Attributes,
+         synthesis: fontique::Synthesis,
+         glyph_buffer: &harfrust::GlyphBuffer,
+@@ -418,8 +420,12 @@
+         };
+         let units_per_em = metrics.units_per_em as f32;
+ 
++        let glyph_size = font_size * scale;
++        // Center scaled glyphs on the box they would fill at `font_size`.
++        #[allow(unused_mut)]
++        let mut emoji_baseline_offset = (scale - 1.0) * (metrics.ascent + metrics.descent) / 2.0;
+         #[cfg(target_os = "macos")]
+-        let emoji_baseline_offset = {
++        {
+             use alloc::string::ToString;
+             use skrifa::MetadataProvider;
+             let font = &self.fonts[font_index];
+@@ -432,11 +438,9 @@
+             // Match Apple's Roman-baseline placement without moving text,
+             // changing advances, or touching other platforms' emoji fonts.
+             if apple_emoji {
+-                font_size / 8.0
+-            } else {
+-                0.0
++                emoji_baseline_offset += font_size / 8.0;
+             }
+-        };
++        }
+ 
+         let metrics = {
+             let (underline_offset, underline_size) = if let Some(underline) = metrics.underline {
+@@ -482,8 +486,7 @@
+ 
+         let mut run = RunData {
+             font_index,
+-            font_size,
+-            #[cfg(target_os = "macos")]
++            font_size: glyph_size,
+             emoji_baseline_offset,
+             font_attrs,
+             synthesis,
+@@ -506,7 +509,7 @@
+             return;
+         }
+         let glyph_positions = glyph_buffer.glyph_positions();
+-        let scale_factor = font_size / units_per_em;
++        let scale_factor = glyph_size / units_per_em;
+         let cluster_range_start = self.clusters.len();
+         let is_rtl = bidi_level & 1 == 1;
+         if !is_rtl {
+--- a/src/layout/line.rs
++++ b/src/layout/line.rs
+@@ -235,7 +235,6 @@
+     pub fn positioned_glyphs(&'a self) -> impl Iterator<Item = Glyph> + 'a + Clone {
+         let mut offset = self.offset;
+         let baseline = self.baseline;
+-        #[cfg(target_os = "macos")]
+         let baseline = baseline + self.run.data.emoji_baseline_offset;
+         self.glyphs().map(move |mut g| {
+             g.x += offset;

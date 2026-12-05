@@ -56,7 +56,7 @@ import { NewChatDialog } from "new-chat.slint";
 import { CompactChat } from "compact-chat.slint";
 import { AccountDialog } from "connection.slint";
 import { OwnStatusButton, StatusMessageDialog, ActionErrorDialog } from "own-status.slint";
-export { Theme, MessageRow, MessageActionRow, AlbumPhotoRow, TimelineRow, SettingRow, SettingSection, AudioDeviceRow }
+export { Theme, Metrics, MessageRow, MessageActionRow, AlbumPhotoRow, TimelineRow, SettingRow, SettingSection, AudioDeviceRow }
 export { ThemeColors } from "theme.slint";
 
 export struct ChatRow {
@@ -955,7 +955,7 @@ export component AppWindow inherits Window {
                                         width: max(0px, stamp.x - self.x - 8px);
                                         text: chat.title;
                                         color: Theme.text;
-                                        font-size: 14.5px;
+                                        font-size: Metrics.body;
                                         font-weight: (chat.unread > 0 || chat.marked-unread) ? 600 : 500;
                                         overflow: elide;
                                     }
