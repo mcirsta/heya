@@ -224,7 +224,7 @@ impl Controller {
                     if changed.is_err(){provider=None;continue;}
                     let offer=incoming.borrow_and_update().clone();
                     if let Some(offer)=offer {
-                    self.status=Status{chat:offer.target.chat,offer:offer.id,available:self.status.available,phase:1,title:offer.target.title,video:offer.video,error:(!self.status.available).then_some(Error::Audio(AudioError::Disabled)),..Default::default()};
+                    self.status=Status{chat:offer.target.chat,offer:offer.id,available:self.status.available,phase:1,title:offer.target.title,video:offer.video,error:if !self.status.available {Some(Error::Audio(AudioError::Disabled))} else if offer.video && matches!(self.input,Input::Microphone) && !crate::video::SUPPORTED {Some(Error::Video(call_video::Error::Disabled))} else {None},..Default::default()};
                     } else if self.status.phase==1 {call_tones::stop(&mut ringtone).await;self.status.phase=6;self.status.error=None;}
                     publish(&self.updates,&self.status);
                     None
@@ -339,6 +339,18 @@ impl Controller {
         publish(updates, status);
         if *stopped.borrow_and_update() {
             status.phase = if offer.is_some() { 6 } else { 0 };
+            publish(updates, status);
+            return true;
+        }
+        // Where call audio works but video does not (Windows until phase 3), a
+        // video call fails before any device opens.
+        if video_mode
+            && matches!(input, Input::Microphone)
+            && crate::audio::SUPPORTED
+            && !crate::video::SUPPORTED
+        {
+            status.phase = if offer.is_some() { 1 } else { 0 };
+            status.error = Some(Error::Video(call_video::Error::Disabled));
             publish(updates, status);
             return true;
         }

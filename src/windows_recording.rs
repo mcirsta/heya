@@ -105,23 +105,22 @@ fn packet(
 }
 
 /// A started capture stream.
-struct Microphone<'com> {
+pub(crate) struct Microphone<'com> {
     stream: Stream<'com>,
     capture: IAudioCaptureClient,
     converter: Option<Converter>,
     running: bool,
 }
 impl<'com> Microphone<'com> {
-    fn open(com: &'com Com, settings: &Settings) -> Result<Self, Error> {
-        let stream = windows_wasapi::open(
-            com,
-            true,
-            &settings.input.id,
-            Role::Console,
-            MONO_48K,
-            BUFFER,
-            Conversion::Windows,
-        )?;
+    pub(crate) fn open(
+        com: &'com Com,
+        id: &str,
+        role: Role,
+        format: Format,
+        buffer: Duration,
+    ) -> Result<Self, Error> {
+        let stream =
+            windows_wasapi::open(com, true, id, role, format, buffer, Conversion::Windows)?;
         let capture = unsafe { stream.client.GetService() }.map_err(Self::fail)?;
         let converter =
             (!stream.windows_converts).then(|| Converter::new(stream.device, stream.format));
@@ -152,8 +151,13 @@ impl<'com> Microphone<'com> {
         }
         Ok(())
     }
-    /// The next packet as 48 kHz mono, or None when none is waiting.
-    fn read(&mut self) -> Result<Option<Vec<f32>>, Error> {
+    /// Whether Windows converts to Heya's format.
+    #[cfg(test)]
+    pub(crate) fn converts(&self) -> bool {
+        self.stream.windows_converts
+    }
+    /// The next packet in the requested format, or None when none is waiting.
+    pub(crate) fn read(&mut self) -> Result<Option<Vec<f32>>, Error> {
         if unsafe { self.capture.GetNextPacketSize() }.map_err(Self::fail)? == 0 {
             return Ok(None);
         }
@@ -204,7 +208,7 @@ pub(crate) fn capture(
     };
     let mut microphone = com
         .as_ref()
-        .map(|com| Microphone::open(com, &settings))
+        .map(|com| Microphone::open(com, &settings.input.id, Role::Console, MONO_48K, BUFFER))
         .transpose()?;
     let (mut paused, mut finishing) = (false, false);
     let mut published = Instant::now();

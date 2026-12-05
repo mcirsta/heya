@@ -39,7 +39,8 @@ unverified.
 | File permissions | Unix `0600`/`0700` steps skipped; files inherit the profile ACL | Consider an explicit owner-only DACL, mainly for unencrypted storage |
 | Open/save/folder dialogs | `IFileOpenDialog`/`IFileSaveDialog` on an STA thread, modal to Heya ([Phase 1 progress](#phase-1-progress)) | Interactive check through Heya's window |
 | PDF previews, outgoing thumbnails, viewer | Built-in Windows PDF engine on WARP in a confined helper ([below](#pdf-previews)) | AppContainer for read/network isolation; real-world PDFs |
-| Audio, voice, video, calls | `Disabled` / `NotBuilt` | Native media adapters |
+| Audio, voice, calls | WASAPI playback, recording and call audio; Opus through libopus ([Phase 2 progress](#phase-2-progress)) | Owner hardware probes and live checks |
+| Video | `NotBuilt`; video calls off | Media Foundation (phase 3) |
 | Emoji | Bundled Noto Color Emoji for message text and the picker, including flags ([below](#emoji)) | Not yet seen in a native window; ❤ with a text-style selector draws as a missing glyph |
 | Taskbar badge | No-op | `ITaskbarList3` overlay icon |
 | Startup diagnostics | Written automatically to `%LOCALAPPDATA%\heya\Heya\logs`, as on macOS | None known |
@@ -248,7 +249,7 @@ Store codec is needed (LTSC has none).
 | 2 | Codecs: libopus encoder writing Ogg, Ogg Opus decoder, WAV reader; macOS untouched | Done |
 | 3 | Received voice-note playback with pitch-preserving speed (0.5 to 2 times), the output device setting and a playback flag | Done, probes pending |
 | 4 | Recording, review and sending voice messages, with a recording flag | Done, probes pending |
-| 5 | Call audio: duplex WASAPI and the communications category; echo cancellation only if the owner hears echo | |
+| 5 | Call audio: duplex WASAPI and the communications category; echo cancellation only if the owner hears echo | Done, probes pending |
 
 The plan was trimmed on 5 December 2026 from ten slices to five: the flag
 split and speed control are part of playback, owner checklists are part of
@@ -389,6 +390,53 @@ on Windows. Still to run, by the owner:
 - In Heya: record, pause, resume and finish; review, discard, record again
   and send to a test chat; set recording volume to 50%; unplug a chosen USB
   microphone before and during recording.
+
+**Slice 5** (5 December 2026, `src/windows_call_audio.rs`). Audio calls
+work on Windows.
+- `audio::SUPPORTED` is now true on Windows, so all three audio flags are
+  equal on every platform. Call buttons are enabled, and ring and ringback
+  tones play through slice 3 on the playback device (the console default,
+  not the communications default). Video calls stay off until phase 3: they
+  fail with "video unavailable" before any device opens, and incoming video
+  calls show that error instead of ringing.
+- The call helper opens the chosen microphone and speaker, or the
+  communications defaults, as WASAPI shared streams of 16 kHz mono with
+  200 ms buffers. Windows converts when it can and slice 1's converter
+  otherwise. The microphone opens first, so denied access or a missing
+  microphone is what gets reported. Capture is drained on the helper's 10 ms
+  loop into 60 ms SDK frames, keeping at most the newest 200 ms.
+  Playback primes 40 ms of silence when the queue is empty and drops frames
+  while more than 100 ms is queued, which bounds latency at about 160 ms. A
+  speaker queue that stays non-empty and unchanged for 2 s, checked as frames
+  from the other side arrive, ends the call with a playback error.
+- Both streams use the communications category, so drivers that offer
+  voice processing (echo cancellation, noise suppression) can apply it, and
+  opt out of ducking, so other apps keep their volume. Both are best effort.
+  Heya adds no echo cancellation of its own. If the other person hears echo
+  from laptop speakers, Windows' Voice Capture DSP is the next step.
+- Mute happens inside the SDK. The microphone keeps running, and its
+  indicator stays on, as on Linux and macOS.
+
+Tests: PCM gain and clamping, frame assembly and the 200 ms cap, the
+playback queue rules at 16, 44.1 and 48 kHz, the stall timer, converter frame
+counts, and the call tone tests, which no longer skip on Windows. The shared
+call and calling tests use synthetic input and never open WASAPI; only the
+probe below exercises the devices. Still to run, by the owner:
+
+- `cargo test --locked -- --ignored --nocapture wasapi_call_probe` opens the
+  communications microphone and speaker for about ten seconds and plays a
+  quiet tone, never the microphone. It prints frames per second (target
+  16.7), the microphone's peak level and the speaker queue range. Run it
+  three times: normally, with microphone access for desktop apps off, and
+  with music playing in another app, to check that the music keeps its
+  volume.
+- In Heya, a deliberate call to a test contact:
+  - hear and be heard, then mute and unmute;
+  - try speakers and a headset, and ask the other person whether they hear
+    echo;
+  - choose a non-default microphone and speaker, then unplug a USB headset
+    mid-call; the call should end with an error;
+  - check the incoming and outgoing tones, and a Bluetooth headset.
 
 ## Changes made in this preparation
 

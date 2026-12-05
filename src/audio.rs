@@ -15,11 +15,8 @@ pub const PLAYBACK: bool = cfg!(any(
 ));
 /// Voice recording, review and sending.
 pub const RECORDING: bool = PLAYBACK;
-/// Call audio; on Linux and macOS the same as `PLAYBACK`.
-pub const SUPPORTED: bool = cfg!(any(
-    target_os = "macos",
-    all(feature = "media-gstreamer", target_os = "linux")
-));
+/// Call audio.
+pub const SUPPORTED: bool = PLAYBACK;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     NotBuilt,

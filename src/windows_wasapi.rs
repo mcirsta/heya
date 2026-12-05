@@ -13,8 +13,7 @@
 // PropVariantClear. Buffers COM returns are read only within their reported
 // sizes and before they are released.
 #![allow(unsafe_code)]
-// The communications role is for calls, slice 5, and Heya-side conversion
-// is chosen by the owner probe. Remove once they are used.
+// Heya-side conversion by choice is for the owner probe. Remove once it is used.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::{audio_devices::Device, voice_recorder::Error};
@@ -26,9 +25,10 @@ use windows::{
         Media::Audio::{
             AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-            MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
-            eCapture, eCommunications, eConsole, eRender,
+            AudioCategory_Communications, AudioClientProperties, DEVICE_STATE_ACTIVE, EDataFlow,
+            ERole, IAudioClient, IAudioClient2, IAudioSessionControl2, IAudioSessionManager2,
+            IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+            WAVEFORMATEXTENSIBLE_0, eCapture, eCommunications, eConsole, eRender,
         },
         System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -36,7 +36,7 @@ use windows::{
             StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
         },
     },
-    core::{GUID, HRESULT, PWSTR},
+    core::{GUID, HRESULT, Interface, PWSTR},
 };
 
 #[cfg(test)]
@@ -397,8 +397,17 @@ pub fn open_detailed<'com>(
     conversion: Conversion,
 ) -> Result<Stream<'com>, (Error, Option<HRESULT>)> {
     let device = endpoint(com, input, id, role)?;
+    if role == Role::Communications {
+        keep_others_volume(&device);
+    }
     let fail = |e: windows::core::Error| (error_for(e.code(), input), Some(e.code()));
-    let activate = || unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }.map_err(fail);
+    let activate = || {
+        let client = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }.map_err(fail)?;
+        if role == Role::Communications {
+            communications(&client);
+        }
+        Ok(client)
+    };
     let duration = i64::try_from(buffer.as_nanos() / 100).unwrap_or(i64::MAX);
     let stream = |client: IAudioClient, device: Format, windows_converts: bool| {
         let frames = unsafe { client.GetBufferSize() }.map_err(fail)?;
@@ -452,6 +461,32 @@ pub fn open_detailed<'com>(
     };
     unsafe { CoTaskMemFree(Some(mix.cast_const().cast())) };
     stream(client, initialized?, false)
+}
+
+/// Opts Heya's audio session out of ducking, before any client of it is
+/// activated, so other apps keep their volume during calls. Best effort.
+fn keep_others_volume(device: &IMMDevice) {
+    let manager = unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) };
+    if let Ok(session) =
+        manager.and_then(|manager| unsafe { manager.GetAudioSessionControl(None, 0) })
+        && let Ok(session) = session.cast::<IAudioSessionControl2>()
+    {
+        let _ = unsafe { session.SetDuckingPreference(true) };
+    }
+}
+
+/// Marks a fresh client as call audio, before Initialize, so Windows can apply
+/// its voice processing (echo cancellation, where the driver offers it).
+/// Best effort: Windows plays the stream either way.
+fn communications(client: &IAudioClient) {
+    let properties = AudioClientProperties {
+        cbSize: size_of::<AudioClientProperties>() as u32,
+        eCategory: AudioCategory_Communications,
+        ..Default::default()
+    };
+    if let Ok(client) = client.cast::<IAudioClient2>() {
+        let _ = unsafe { client.SetClientProperties(&raw const properties) };
+    }
 }
 
 /// Remixes and resamples interleaved f32 frames between two layouts, for

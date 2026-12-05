@@ -387,8 +387,13 @@ fn platform(settings: Settings) -> Result<Box<dyn Device>, Error> {
     {
         Ok(Box::new(crate::macos_call_audio::Audio::new(settings)?))
     }
+    #[cfg(windows)]
+    {
+        Ok(Box::new(crate::windows_call_audio::Audio::new(settings)?))
+    }
     #[cfg(not(any(
         target_os = "macos",
+        windows,
         all(target_os = "linux", feature = "media-gstreamer")
     )))]
     {
