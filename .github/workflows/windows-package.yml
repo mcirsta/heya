@@ -1,0 +1,104 @@
+name: Windows package
+
+# Builds the per-user x64 installer, then installs, upgrades and uninstalls it
+# on the runner with synthetic data. Runs on demand, on main after the Linux
+# workflow passes for a push, and on pull requests that change the packaging.
+# It never publishes a release, opens an account or uses a camera or microphone.
+on:
+  pull_request:
+    paths:
+      - packaging/windows/**
+      - scripts/package-windows.ps1
+      - scripts/check-windows-install.ps1
+      - .github/workflows/windows-package.yml
+      - build.rs
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Linux]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-x64:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      HEYA_BUILD_NUMBER: ${{ github.run_number }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows2025-release-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows-package.yml') }}-${{ github.event.workflow_run.head_sha || github.sha }}
+          restore-keys: |
+            windows2025-release-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/windows-package.yml') }}-
+            windows2025-release-rust-1.99.1-
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Check the release executable
+        run: cargo test --release --locked --test windows_executable
+      # Signing is not set up yet, so this step never runs. With a certificate
+      # on the runner, enable it and disable the unsigned step below. ISCC then
+      # compiles with /DSign and /Sheya=<command>, and signs heya.exe, the
+      # uninstaller and the installer; $f stands for the file being signed.
+      - name: Package a signed installer
+        if: false
+        run: ./scripts/package-windows.ps1 -SignTool 'signtool.exe sign /fd SHA256 /td SHA256 /tr <timestamp URL> /sha1 <certificate thumbprint> $f'
+      - name: Package an unsigned installer
+        run: ./scripts/package-windows.ps1
+      - name: Install, upgrade and uninstall the installer
+        timeout-minutes: 20
+        run: ./scripts/check-windows-install.ps1
+      - name: Keep install logs
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x64-install-logs
+          path: dist/windows/install-check/
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x64-testing
+          path: |
+            dist/windows/x64/Heya-*-windows-x64-setup.exe
+            dist/windows/x64/Heya-*-windows-x64-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Save build progress
+        if: always() && !cancelled() && steps.cargo-cache.outputs.cache-primary-key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

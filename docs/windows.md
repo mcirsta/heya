@@ -573,6 +573,59 @@ owner, in Heya: launch it twice, including from a minimized window, and see
 the first window come forward; check the badge with unread chats, at 100%
 and at a higher display scale.
 
+**Packaging slice 1**, a per-user Inno Setup installer (`packaging/windows/heya.iss`,
+Inno Setup 6.3 or later).
+
+- Installs `heya.exe` under `%LOCALAPPDATA%\Programs\Heya` without an
+  administrator prompt. Beside it go `msvcp140.dll`, `vcruntime140.dll` and
+  `vcruntime140_1.dll` from Visual Studio's redist folder (a clean Windows 10
+  lacks them, and `vc_redist` needs an administrator), and `licenses\` from
+  `third_party/licenses`.
+- A Start-menu shortcut with AppUserModelID `org.heya.Heya`, and an uninstall
+  entry in HKCU (`org.heya.Heya_is1`) showing the Cargo version. The
+  installer's file version adds `HEYA_BUILD_NUMBER` as its fourth number.
+- `AppMutex=org.heya.Heya.running`: Setup and the uninstaller refuse to run
+  while that mutex exists, which is while a Heya window process runs (runtime
+  slice above).
+- Uninstalling keeps `%LOCALAPPDATA%\heya\Heya`, `%APPDATA%\heya\Heya\config`
+  and the Credential Manager item `org.heya.Heya`/`master-v1`.
+- Unsigned. `/DArch=arm64` builds an Arm64 installer with the same AppId; the
+  x64 installer also runs on Windows 11 on Arm under emulation. The
+  `whatsapp:` link handler is not registered yet.
+
+To build it locally, install [Inno Setup 6](https://jrsoftware.org/isdl.php)
+(the per-user install is found too, or set `ISCC` to `ISCC.exe`), then run
+`cargo build --release --locked` and
+`powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` (or
+`pwsh scripts\package-windows.ps1`). It writes
+`dist\windows\x64\Heya-<version>-windows-x64-setup.exe` and a `.sha256`
+file. `-StageOnly` only stages and lists the files, without Inno Setup.
+
+`tests/windows_executable.rs` now also checks the executable's imports, in
+every profile: each DLL is an API set, a System32 DLL other than the Visual
+C++ runtime, or one of the three shipped runtime DLLs. Delay-loaded DLLs
+(Media Foundation) may be absent, but must not be runtime DLLs.
+
+`.github/workflows/windows-package.yml` runs on `windows-2025`: a release
+build, the release-only executable checks, packaging, then
+`scripts/check-windows-install.ps1`. That script refuses to run outside CI
+without `-Force`, and refuses if Heya is already installed. It checks a
+silent install (exit code, files, the HKCU entry and its `DisplayVersion`,
+nothing in HKLM, the shortcut's target and AppUserModelID), the installed
+`heya.exe --help` and PDF helper, that Setup fails while the script itself
+holds `org.heya.Heya.running` and the upgrade succeeds once it is released,
+and a silent uninstall that removes the program, shortcut and entry but keeps
+marker files in both data folders. The installer and its checksum are kept
+for 14 days as `windows-x64-testing`; nothing is published. A signing step is
+in place and switched off.
+
+This establishes that the x64 installer installs, upgrades and uninstalls
+silently for one user on Windows Server 2025. It does not establish the
+interactive wizard, SmartScreen on a downloaded unsigned installer, signing,
+a client Windows 10 machine without the Visual C++ runtime installed (the
+import check covers that only statically), notifications, a running Heya
+blocking Setup, or an Arm64 installer.
+
 ## Phase 5 progress
 
 Slice 1, the Arm64 CI leg. `.github/workflows/windows.yml` runs the same job
