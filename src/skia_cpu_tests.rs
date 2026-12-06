@@ -321,6 +321,63 @@ fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
     ui.hide().unwrap();
 }
 
+#[cfg(windows)]
+slint::slint! {
+    export component ClipScene inherits Window {
+        in property <length> pad;
+        in property <length> size;
+        width: 340px; height: 80px; background: white;
+        // The whole glyph: far more room than it needs.
+        TextInput {
+            x: 20px; y: 10px; width: 90px; height: self.preferred-height + 40px; vertical-alignment: center;
+            text: "Hi 😀"; font-size: root.size; color: black; font-family: "Inter"; read-only: true; line-height-factor: 1;
+        }
+        // Text items clip to their box.
+        TextInput {
+            x: 120px; y: 30px; width: 90px; height: self.preferred-height;
+            text: "Hi 😀"; font-size: root.size; color: black; font-family: "Inter"; read-only: true; line-height-factor: 1;
+        }
+        // As message text is laid out (ui/message.slint).
+        TextInput {
+            x: 220px; y: 30px - root.pad; width: 90px;
+            height: self.preferred-height + 2 * root.pad; vertical-alignment: center;
+            text: "Hi 😀"; font-size: root.size; color: black; font-family: "Inter"; read-only: true; line-height-factor: 1;
+        }
+    }
+}
+
+/// Emoji in message text draw 4/3 larger and reach past their line. A
+/// TextInput clips them at its box; the room message text adds shows them
+/// whole, in the same place.
+#[cfg(windows)]
+#[test]
+fn message_text_shows_enlarged_emoji_whole() {
+    let (adapter, pixels) = platform();
+    crate::font_emoji::register_with_slint();
+    let ui = ClipScene::new().unwrap();
+    ui.set_pad(crate::presentation_text::EMOJI_OVERFLOW);
+    ui.set_size(15.);
+    ui.show().unwrap();
+    for scale in [1., 1.25, 1.5, 2.] {
+        let (colors, width, height) = render_at(&adapter, &pixels, ui.window(), (340., 80.), scale);
+        // Top and bottom of the ink between two logical x positions.
+        let ink = |from: f32, to: f32| {
+            let rows = (0..height).filter(|y| {
+                ((from * scale) as usize..(to * scale) as usize)
+                    .any(|x| colors[y * width + x] != [255; 4])
+            });
+            (rows.clone().min().unwrap(), rows.max().unwrap())
+        };
+        let (whole, clipped, padded) = (ink(0., 110.), ink(110., 210.), ink(210., 340.));
+        assert_eq!(padded, whole, "at {scale}");
+        assert!(
+            clipped.1 - clipped.0 < whole.1 - whole.0,
+            "{clipped:?} in {whole:?} at {scale}"
+        );
+    }
+    ui.hide().unwrap();
+}
+
 /// The system's ClearType setting, read independently of the renderer:
 /// `Some(true)` for BGR stripes, `Some(false)` for RGB, `None` when off.
 #[cfg(windows)]

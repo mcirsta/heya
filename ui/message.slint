@@ -360,7 +360,7 @@ export component MessageBubble inherits Rectangle {
         }
         if root.message.has-links: link-body := StyledText {
             visible: body.visible;
-            x: body.x; y: body.y; width: body.width; height: body.height;
+            x: body.x; y: body.y; width: body.width; height: body.height; vertical-alignment: center;
             text: root.message.linked-text;
             default-font-size: root.body-size; default-color: Theme.text; link-color: Theme.link;
         }
@@ -369,9 +369,12 @@ export component MessageBubble inherits Rectangle {
         body := TextInput {
             visible: !root.photo-only && !root.video-only && !root.sticker-only && !root.document-only && !root.message.has-audio && !root.location-only && !root.message.has-poll && root.message.contact-count==0;
             x: 10px;
-            y: 6px + root.sender-height + root.metadata-height + root.preview-height + root.photo-space + root.document-space + root.location-space;
+            y: 6px + root.sender-height + root.metadata-height + root.preview-height + root.photo-space + root.document-space + root.location-space - Metrics.emoji-overflow;
             width: parent.width - 20px - (root.inline-time ? root.footer-width + 8px : 0px);
-            height: self.preferred-height;
+            // Centred with room above and below: Windows' larger emoji reach past
+            // their line, and text items clip to their box.
+            height: self.preferred-height + 2 * Metrics.emoji-overflow;
+            vertical-alignment: center;
             text: root.message.text;
             color: root.message.has-links ? transparent : Theme.text;
             font-size: root.body-size;

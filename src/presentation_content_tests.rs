@@ -724,7 +724,7 @@ fn check_live_locations() {
                 if let Some(body) = body.filter(|body| body.size().height > 0.) {
                     contains(&bubble, &body);
                     assert!(
-                        body.absolute_position().y
+                        body.absolute_position().y + crate::presentation_text::EMOJI_OVERFLOW
                             >= availability.absolute_position().y
                                 + availability.size().height
                                 + 5.5,
@@ -732,6 +732,7 @@ fn check_live_locations() {
                     );
                     assert!(
                         body.absolute_position().y + body.size().height
+                            - crate::presentation_text::EMOJI_OVERFLOW
                             <= stamp.absolute_position().y + 0.5
                     );
                 }

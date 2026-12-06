@@ -55,6 +55,11 @@ pub fn large_emoji(text: &str) -> bool {
     count != 0
 }
 
+/// Logical pixels that emoji in body text reach past their line where they
+/// draw larger; `Metrics.emoji-overflow` in the UI.
+#[cfg(test)]
+pub(crate) const EMOJI_OVERFLOW: f32 = if cfg!(windows) { 3. } else { 0. };
+
 // Called by the single shared Slint test thread.
 #[cfg(test)]
 pub(crate) fn check_ui() {
@@ -66,6 +71,11 @@ pub(crate) fn check_ui() {
     assert_eq!(
         ui.global::<crate::ui::Metrics>().get_emoji_scale(),
         i_slint_core::textlayout::sharedparley::parley::INLINE_EMOJI_SCALE
+    );
+    // Message text leaves the room the larger emoji need (skia_cpu_tests.rs).
+    assert_eq!(
+        ui.global::<crate::ui::Metrics>().get_emoji_overflow(),
+        EMOJI_OVERFLOW
     );
     ui.set_demo_mode(true);
     ui.set_show_conversation(true);
@@ -114,7 +124,7 @@ pub(crate) fn check_ui() {
                     assert!(p.x + element.size().width <= b.x + bubble.size().width + 0.5);
                     assert!(p.y + element.size().height <= b.y + bubble.size().height + 0.5);
                 }
-                heights.push(body.size().height);
+                heights.push(body.size().height - 2. * EMOJI_OVERFLOW);
             }
             assert_eq!(heights.len(), 6);
             assert!(
