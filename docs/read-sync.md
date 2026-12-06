@@ -110,6 +110,28 @@ suite used `--config 'profile.release.build-override.debug-assertions=true'` to
 retain Slint's element metadata. The normal optimized binary was measured
 offscreen separately, without that test-only metadata.
 
+### Lost read receipts in a large backlog — 2026-12-06
+
+After about 35 hours offline, a connection attempt stopped with an archive error
+before it was announced, and messages already read on another device stayed
+unread. The log did not record the cause. The receipt queue then held 512 events
+and receipts were saved one transaction at a time. In a synthetic probe on the
+data filesystem, 600 receipts arriving within 0.4 seconds while messages were
+being saved overflowed it, and 585 messages stayed unread. Overflow ended the
+session and discarded the queue, although those receipts were already
+acknowledged. This matches the observed failure but is not proof of it.
+
+The queue, grouped saving, shutdown drain and automatic reconnection described
+in [architecture](architecture.md) replace that path. Synthetic tests cover 3,000
+receipts queued while the archive is held, a failed group that stays queued and
+is later saved whole, receipts left at the end of a session, mixed read and
+delivery receipts, and receipts that precede their message or its alias.
+
+Receipts lost by an earlier build can only be repaired by the full app-state
+snapshot. On 5 December that snapshot was incomplete 181 times in three hours;
+its cause is unknown, because the log did not name it. It does now. These checks
+do not establish recovery on a real account.
+
 ### Observing and publishing reads
 
 The previous build only cleared Heya's archive badge. The protocol adapter now

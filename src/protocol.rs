@@ -187,6 +187,41 @@ enum Retry {
     Relink,
     /// Pair again with fresh codes.
     Pair,
+    /// Use the same session again after a pause.
+    Reconnect,
+}
+
+/// Pauses after consecutive archive failures. A lasting fault, such as a full
+/// disk, then stops with its error message until the user connects again.
+const RECONNECT: [Duration; 6] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+/// A session this long was working, so its failure starts the pauses again.
+const SETTLED: Duration = Duration::from_secs(600);
+
+/// The pause before the next attempt, after one that ran for `ran`.
+fn reconnect_delay(failures: &mut usize, ran: Duration) -> Option<Duration> {
+    if ran >= SETTLED {
+        *failures = 0;
+    }
+    let delay = RECONNECT.get(*failures).copied();
+    *failures += 1;
+    delay
+}
+
+/// Waits before reconnecting; a new connect request ends the wait early.
+/// Returns false when the user disconnected or closed Heya.
+async fn pause(requests: &mut watch::Receiver<Request>, delay: Duration) -> bool {
+    tokio::select! {
+        biased;
+        changed = requests.changed() => changed.is_ok() && requests.borrow_and_update().connects(),
+        _ = tokio::time::sleep(delay) => true,
+    }
 }
 
 /// What a connection that ended with `result` does next while the user still
@@ -196,6 +231,9 @@ enum Retry {
 /// account check still refuses a different account. Pairing codes ran out:
 /// ask for new ones, so the code stays until the user works offline. A
 /// deliberate unlink, a stop, or a relink revoked again never retries.
+/// The session could not save something: try again with the same session.
+/// Messages it did not acknowledge are delivered again, and the dirty markers
+/// request the full read state.
 fn retry_after(
     result: Result<(), Failure>,
     relinked: bool,
@@ -207,6 +245,7 @@ fn retry_after(
     match result {
         Err(Failure::LoggedOut) if !relinked => Some(Retry::Relink),
         Err(Failure::QrExpired) => Some(Retry::Pair),
+        Err(Failure::Archive) => Some(Retry::Reconnect),
         _ => None,
     }
 }
@@ -279,7 +318,8 @@ async fn connect(
     }
     let store = store?;
     let (events_tx, mut events) = watch::channel(Observation::Phase(Phase::Connecting));
-    let (messages_tx, mut messages) = tokio::sync::mpsc::channel(512);
+    let (messages_tx, mut messages) = tokio::sync::mpsc::channel(protocol_messages::QUEUE);
+    let mut queue = Vec::new();
     let (overflow_tx, mut overflow) = watch::channel(false);
     let (ingest_failure, mut ingestion_failed) = watch::channel(None);
     let timing = Arc::new(crate::protocol_timing::Startup::default());
@@ -462,7 +502,7 @@ async fn connect(
                     Observation::Phase(Phase::Failed(failure)) => { terminal = Some(failure); break; }
                     Observation::Phase(phase) => {
                         if phase!=Phase::Connected {calling.disconnected();}
-                        if phase == Phase::Connected && let Err(error) = protocol_messages::verify_identity(&bot.client(),&archive).await { terminal=Some(archive_failure(error));break; }
+                        if phase == Phase::Connected && let Err(error) = protocol_messages::verify_identity(&bot.client(),&archive).await { terminal=Some(stopped("checking the linked account",error));break; }
                         // Counts and milliseconds only.
                         if phase == Phase::Connected && let Some(line) = timing.summary(bot.client().persistence_manager().get_device_snapshot().app_version_last_fetched_ms) { eprintln!("{line}"); }
                         services.own_account_sources.send_replace((phase==Phase::Connected).then(||Arc::new(crate::protocol_own_account::Account(bot.client())) as Arc<dyn crate::own_account::Source>));
@@ -489,23 +529,24 @@ async fn connect(
                 }
             }
             changed = ingestion_failed.changed() => {
-                if changed.is_ok() && let Some(error)=*ingestion_failed.borrow() { terminal=Some(archive_failure(error));break; }
+                if changed.is_ok() && let Some(error)=*ingestion_failed.borrow() { terminal=Some(stopped("saving received messages",error));break; }
             }
             changed = overflow.changed() => {
-                if changed.is_ok() && *overflow.borrow() { terminal=Some(Failure::Archive);break; }
+                if changed.is_ok() && *overflow.borrow() { terminal=Some(stopped("queueing receipts",crate::archive::Error::Limit));break; }
             }
-            Some(event) = messages.recv() => {
-                calling.observe(&event).await;
-                if let Err(error) = protocol_messages::event(&archive,&bot.client(),event).await {terminal=Some(archive_failure(error));break;}
+            1.. = messages.recv_many(&mut queue, protocol_messages::GROUP), if queue.is_empty() => {}
+            // One group per turn, so a stop request never waits for a backlog.
+            () = std::future::ready(()), if !queue.is_empty() => {
+                if let Err(error) = protocol_messages::save_next(&archive,&bot.client(),&calling,&mut queue).await {terminal=Some(stopped("saving receipts and other events",error));break;}
             }
-            _ = &mut presence => {presence_done=true;terminal=Some(Failure::Archive);break;}
-            _ = &mut reads => {reads_done=true;terminal=Some(Failure::Archive);break;}
-            _ = &mut outbox => {outbox_done=true;terminal=Some(Failure::Archive);break;}
-            _ = &mut history => {history_done=true;terminal=Some(Failure::Archive);break;}
-            _ = &mut contacts => {contacts_done=true;terminal=Some(Failure::Archive);break;}
-            _ = &mut avatars => {avatars_done=true;terminal=Some(Failure::Archive);break;}
-            _ = &mut document_previews => {document_previews_done=true;terminal=Some(Failure::Archive);break;}
-            _ = &mut photos => {photos_done=true;terminal=Some(Failure::Archive);break;}
+            result = &mut presence => {presence_done=true;terminal=Some(worker_stopped("presence",result));break;}
+            result = &mut reads => {reads_done=true;terminal=Some(worker_stopped("read sync",result));break;}
+            result = &mut outbox => {outbox_done=true;terminal=Some(worker_stopped("outbox",result));break;}
+            result = &mut history => {history_done=true;terminal=Some(worker_stopped("history import",result));break;}
+            result = &mut contacts => {contacts_done=true;terminal=Some(worker_stopped("app-state sync",result));break;}
+            result = &mut avatars => {avatars_done=true;terminal=Some(worker_stopped("avatars",result));break;}
+            result = &mut document_previews => {document_previews_done=true;terminal=Some(worker_stopped("document previews",result));break;}
+            result = &mut photos => {photos_done=true;terminal=Some(worker_stopped("photos",result));break;}
             _ = &mut bot => {
                 // The event branch runs first so a terminal reason wins over
                 // its corresponding supervisor exit whenever both are ready.
@@ -521,6 +562,16 @@ async fn connect(
                 }
             }
         }
+    }
+    if terminal.is_some()
+        && let Some(line) = timing.unfinished(
+            bot.client()
+                .persistence_manager()
+                .get_device_snapshot()
+                .app_version_last_fetched_ms,
+        )
+    {
+        eprintln!("{line}");
     }
     let logging_out = *requests.borrow() == Request::Logout;
     services.clear_sources();
@@ -601,7 +652,23 @@ async fn connect(
                 .map_err(|_| Failure::Archive)
                 .and_then(|result| result.map_err(archive_failure))
         };
-        finish_shutdown(report, release, services).await?;
+        let released = finish_shutdown(report, release, services).await;
+        // Nothing dispatches any more. Receipts already count as delivered, so
+        // save the waiting ones even when this session ends with an error.
+        while let Ok(event) = messages.try_recv() {
+            queue.push(event);
+        }
+        let events_saved = if terminal == Some(Failure::ArchiveIdentity) {
+            queue.is_empty()
+        } else {
+            protocol_messages::save_rest(&archive, queue)
+                .await
+                .unwrap_or_else(|error| {
+                    eprintln!("Heya shutdown: queued receipts were not saved ({error:?}).");
+                    false
+                })
+        };
+        released?;
         if contact_result?
             && !matches!(
                 terminal,
@@ -621,9 +688,9 @@ async fn connect(
                     .await
                     .map_err(archive_failure)?;
             }
-            // A receipt queued during teardown was not materialized. Keep the
-            // dirty marker so the next connection replays authoritative state.
-            if messages.is_empty() && terminal != Some(Failure::Archive) {
+            // An event that could not be saved keeps the dirty marker, so the
+            // next connection replays authoritative state.
+            if events_saved && terminal != Some(Failure::Archive) {
                 archive.finish_reads().await.map_err(archive_failure)?;
             }
         }
@@ -658,6 +725,27 @@ fn archive_failure(error: crate::archive::Error) -> Failure {
     } else {
         Failure::Archive
     }
+}
+
+/// Says what ended the session. Fixed names only: errors carry no content.
+fn stopped(step: &str, error: crate::archive::Error) -> Failure {
+    eprintln!("Heya connection: {step} failed ({error:?})");
+    archive_failure(error)
+}
+
+/// A background worker only returns early because of an error.
+fn worker_stopped<T>(
+    name: &str,
+    result: Result<crate::archive::Result<T>, tokio::task::JoinError>,
+) -> Failure {
+    let reason = match result {
+        Ok(Err(error)) => return stopped(&format!("{name} worker"), error),
+        Ok(Ok(_)) => "ended early",
+        Err(error) if error.is_panic() => "panicked",
+        Err(_) => "was cancelled",
+    };
+    eprintln!("Heya connection: {name} worker {reason}");
+    Failure::Archive
 }
 
 async fn finish_shutdown(
@@ -764,7 +852,9 @@ pub async fn run(
         }
         let (files, archive) = prepared.as_ref().expect("prepared above");
         let (mut relinked, mut reset) = (relink, relink);
+        let mut failures = 0;
         let result = loop {
+            let started = Instant::now();
             let prepare_connection = async {
                 if reset {
                     reset_session(files.clone()).await?;
@@ -794,6 +884,20 @@ pub async fn run(
             match retry_after(result, relinked, &requests) {
                 Some(Retry::Relink) => (relinked, reset) = (true, true),
                 Some(Retry::Pair) => reset = false,
+                Some(Retry::Reconnect) => {
+                    let Some(delay) = reconnect_delay(&mut failures, started.elapsed()) else {
+                        break result;
+                    };
+                    eprintln!(
+                        "Heya connection: trying again in {} seconds",
+                        delay.as_secs()
+                    );
+                    updates.send_replace(Snapshot::new(Phase::Reconnecting));
+                    if !pause(&mut requests, delay).await {
+                        break Ok(());
+                    }
+                    reset = false;
+                }
                 None => break result,
             }
         };
@@ -850,8 +954,13 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            retry_after(Err(Failure::Archive), false, &receiver),
+            Some(Retry::Reconnect)
+        );
         for result in [
             Ok(()),
+            Err(Failure::Shutdown),
             Err(Failure::ArchiveIdentity),
             Err(Failure::LogoutUnconfirmed),
             Err(Failure::Protocol),
@@ -868,6 +977,11 @@ mod tests {
             requests.send_replace(request);
             assert_eq!(retry_after(revoked, false, &receiver), None, "{request:?}");
             assert_eq!(retry_after(expired, false, &receiver), None, "{request:?}");
+            assert_eq!(
+                retry_after(Err(Failure::Archive), false, &receiver),
+                None,
+                "{request:?}"
+            );
         }
         requests.send_replace(Request::Startup);
         drop(requests);
@@ -877,6 +991,59 @@ mod tests {
             "closing Heya does not relink"
         );
         assert_eq!(retry_after(expired, false, &receiver), None);
+    }
+
+    #[test]
+    fn archive_failures_pause_longer_then_stop_unless_a_session_settled() {
+        let mut failures = 0;
+        let brief = Duration::from_secs(2);
+        let pauses: Vec<_> = std::iter::from_fn(|| reconnect_delay(&mut failures, brief)).collect();
+        assert_eq!(pauses, RECONNECT);
+        assert!(pauses.is_sorted());
+        assert_eq!(reconnect_delay(&mut failures, brief), None);
+        assert_eq!(
+            reconnect_delay(&mut failures, SETTLED),
+            Some(RECONNECT[0]),
+            "a fault after a working session is new"
+        );
+        assert_eq!(reconnect_delay(&mut failures, brief), Some(RECONNECT[1]));
+    }
+
+    #[tokio::test]
+    async fn the_reconnect_pause_ends_on_time_or_with_a_user_request() {
+        let (requests, mut receiver) = watch::channel(Request::Startup);
+        assert!(pause(&mut receiver, Duration::from_millis(20)).await);
+        let long = RECONNECT[5];
+        for (request, reconnects) in [
+            (Request::Connect, true),
+            (Request::Disconnect, false),
+            (Request::Logout, false),
+        ] {
+            let (result, ()) = tokio::join!(
+                timeout(Duration::from_secs(5), pause(&mut receiver, long)),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    requests.send_replace(request);
+                }
+            );
+            assert_eq!(result, Ok(reconnects), "{request:?}");
+        }
+        drop(requests);
+        assert!(!pause(&mut receiver, long).await, "Heya is closing");
+    }
+
+    #[tokio::test]
+    async fn a_worker_error_keeps_its_kind() {
+        use crate::archive::Error;
+        assert_eq!(
+            worker_stopped::<()>("synthetic", Ok(Err(Error::Identity))),
+            Failure::ArchiveIdentity
+        );
+        assert_eq!(
+            worker_stopped("synthetic", Ok(Ok(()))),
+            Failure::Archive,
+            "a worker never ends by itself"
+        );
     }
 
     #[test]

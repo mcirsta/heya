@@ -56,9 +56,19 @@ attempts. Disconnect or window close cancels its sleep; refused unlock prompts
 and missing/invalid keys remain terminal. The UI shows the waiting phase without
 blocking other controls. Lifecycle events update a latest-value watch channel inline. Message durability hooks commit supported
 batches before returning; history capture persists compressed chunks separately.
-Receipt and recovery events use a bounded synchronous handoff; overflow stops
-the connection with an error instead of silently dropping events. SDK recovery
+Receipt and recovery events use a bounded synchronous handoff of up to 65,536
+events. The SDK acknowledges a receipt once it is queued, so the queue must hold
+an offline backlog while messages are being saved. Neighbouring receipts are
+saved up to 256 at a time in one transaction; an event leaves the queue only
+after it is saved, and receipts still queued when a session ends are saved
+during shutdown. Overflow stops the connection with an error instead of silently
+dropping events. SDK recovery
 paths outside the hook do not provide the same pre-acknowledgment guarantee.
+A session that ends because something could not be saved is retried after 5, 15,
+30, 60, 120 and 300 seconds, shown as Reconnecting; Disconnect cancels the wait.
+After that the error stays until the user connects. An attempt that lasted ten
+minutes starts the pauses again. The log names the step or worker that failed,
+SQLite's numeric code, and the timing line of an attempt that never connected.
 QR encoding, keyring, archive I/O and history decoding stay off Slint's event loop.
 Each connection owns its event channels and workers. Terminal failures survive
 trailing disconnect events; neither raw SDK errors nor private content is logged.
@@ -198,6 +208,8 @@ those marks. A missing mark, crash or relink requests snapshots of
 alone cannot recover events an older Heya ignored. The snapshot replaces saved
 names atomically after a complete report; failed requests retain cached names,
 retryable results wait at least 30 seconds, and fatal results wait for reconnect.
+An incomplete request logs the collection names or the kind of error, never the
+SDK's error text, which can contain account identifiers.
 The SDK has no atomic application-contact durability hook, so this recovery
 mark bridges the independently committed SDK cursor and archive writes.
 

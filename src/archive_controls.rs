@@ -216,6 +216,33 @@ fn pending_label(kind: ControlKind, status: &str) -> String {
     }
 }
 
+pub(super) fn recipient_receipt(
+    db: &Connection,
+    jid: &str,
+    wires: &[String],
+    recipient: &str,
+    status: &str,
+    at: i64,
+) -> Result<()> {
+    let column = match status {
+        "delivered" | "read" | "played" if at > 0 => status,
+        _ => return Ok(()),
+    };
+    let recipient = canonical(db, recipient)?;
+    let chat = reads::ensure(db, jid)?;
+    for wire in wires {
+        db.execute(
+            &format!(
+                "INSERT INTO message_receipts(chat_id,wire_id,recipient,{column}) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(chat_id,wire_id,recipient) DO UPDATE SET
+                 {column}=min(coalesce(message_receipts.{column},excluded.{column}),excluded.{column})"
+            ),
+            params![chat, wire, recipient, at],
+        )?;
+    }
+    Ok(())
+}
+
 impl Archive {
     pub async fn queue_star(
         &self,
@@ -412,6 +439,7 @@ impl Archive {
         self.changed();
         Ok(())
     }
+    #[cfg(test)]
     pub async fn recipient_receipts(
         &self,
         jid: String,
@@ -420,14 +448,13 @@ impl Archive {
         status: &'static str,
         at: i64,
     ) -> Result<()> {
-        if at <= 0 || !matches!(status, "delivered" | "read" | "played") {
-            return Ok(());
-        }
-        self.call(move|db|{let tx=db.transaction()?;let jid=canonical(&tx,&jid)?;let recipient=canonical(&tx,&recipient)?;
-            let chat=reads::ensure(&tx,&jid)?;
-            let column=match status {"delivered"=>"delivered","read"=>"read",_=>"played"};
-            for wire in wires {tx.execute(&format!("INSERT INTO message_receipts(chat_id,wire_id,recipient,{column}) VALUES(?1,?2,?3,?4) ON CONFLICT(chat_id,wire_id,recipient) DO UPDATE SET {column}=min(coalesce(message_receipts.{column},excluded.{column}),excluded.{column})"),params![chat,wire,recipient,at])?;}
-            tx.commit()?;Ok(())}).await?;
+        self.call(move |db| {
+            let tx = db.transaction()?;
+            recipient_receipt(&tx, &jid, &wires, &recipient, status, at)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
         self.changed();
         Ok(())
     }

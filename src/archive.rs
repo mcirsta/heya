@@ -53,6 +53,9 @@ mod downloads;
 mod edits;
 #[path = "archive_history.rs"]
 mod history;
+#[path = "archive_incoming_receipts.rs"]
+mod incoming_receipts;
+pub use incoming_receipts::ReceiptUpdate;
 #[path = "archive_marks.rs"]
 mod marks;
 #[path = "archive_navigation.rs"]
@@ -89,7 +92,14 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+    fn from(error: rusqlite::Error) -> Self {
+        // Codes only: SQLite's messages can quote stored values.
+        if let rusqlite::Error::SqliteFailure(code, _) = &error {
+            eprintln!(
+                "Heya archive: SQLite error {:?} (code {})",
+                code.code, code.extended_code
+            );
+        }
         Self::Database
     }
 }
@@ -195,6 +205,45 @@ fn timed_checkpoint(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusql
         let _ = wal.checkpoint_v2(rusqlite::hooks::CheckpointMode::PASSIVE);
         let (time, total) = CHECKPOINT.get();
         CHECKPOINT.set((time + started.elapsed(), total + pages));
+    }
+    Ok(())
+}
+
+fn delivery_in(
+    db: &Connection,
+    jid: &str,
+    id: &str,
+    status: &'static str,
+    sent_at: Option<i64>,
+) -> Result<()> {
+    let jid = canonical(db, jid)?;
+    let chat: Option<i32> = db
+        .query_row("SELECT id FROM chats WHERE jid=?1", [&jid], |r| r.get(0))
+        .optional()?;
+    // Offline queue time can precede the actual send by hours. Use the
+    // server ACK's timestamp for the read range and displayed sent time.
+    if status == "accepted"
+        && let Some(stamp) = sent_at.filter(|s| *s > 0)
+    {
+        db.execute("UPDATE messages SET expires=CASE WHEN expires IS NULL THEN NULL ELSE ?3+(expires-stamp) END,stamp=?3 WHERE chat_id=?1 AND sender='#self' AND wire_id=?2 AND stamp<>?3 AND NOT EXISTS(SELECT 1 FROM message_controls WHERE event_wire=?2)", params![chat,id,stamp])?;
+    }
+    // Evidence may arrive before send() returns. Never downgrade it.
+    let allowed = match status {
+        "accepted" => "('queued','sending','uncertain','failed')",
+        "delivered" => "('queued','sending','uncertain','failed','accepted')",
+        "read" => "('queued','sending','uncertain','failed','accepted','delivered')",
+        "failed" => "('queued','sending','uncertain')",
+        _ => "('sending')",
+    };
+    db.execute(&format!("UPDATE messages SET delivery=?3 WHERE chat_id=(SELECT id FROM chats WHERE jid=?1) AND wire_id=?2 AND sender='#self' AND delivery IN {allowed}"), params![jid,id,status])?;
+    if let Some(chat) = chat {
+        controls::accepted(db, chat, id, status)?;
+    }
+    db.execute("UPDATE reactions SET delivery=(SELECT delivery FROM messages WHERE chat_id=reactions.chat_id AND wire_id=reactions.event_wire AND sender='#self') WHERE actor='#self' AND chat_id=(SELECT id FROM chats WHERE jid=?1) AND event_wire=?2",params![jid,id])?;
+    if matches!(status, "accepted" | "delivered" | "read")
+        && let Some(chat) = chat
+    {
+        read_sync::sent(db, chat, id)?;
     }
     Ok(())
 }
@@ -693,31 +742,11 @@ impl Archive {
     ) -> Result<()> {
         self.call(move |db| {
             let tx = db.transaction()?;
-            let db = &tx;
-            let jid = canonical(db, &jid)?;
-            let chat: Option<i32> = db.query_row("SELECT id FROM chats WHERE jid=?1", [&jid], |r|r.get(0)).optional()?;
-            // Offline queue time can precede the actual send by hours. Use the
-            // server ACK's timestamp for the read range and displayed sent time.
-            if status=="accepted" && let Some(stamp)=sent_at.filter(|s|*s>0) {
-                db.execute("UPDATE messages SET expires=CASE WHEN expires IS NULL THEN NULL ELSE ?3+(expires-stamp) END,stamp=?3 WHERE chat_id=?1 AND sender='#self' AND wire_id=?2 AND stamp<>?3 AND NOT EXISTS(SELECT 1 FROM message_controls WHERE event_wire=?2)", params![chat,id,stamp])?;
-            }
-            // Evidence may arrive before send() returns. Never downgrade it.
-            let allowed = match status {
-                "accepted" => "('queued','sending','uncertain','failed')",
-                "delivered" => "('queued','sending','uncertain','failed','accepted')",
-                "read" => "('queued','sending','uncertain','failed','accepted','delivered')",
-                "failed" => "('queued','sending','uncertain')",
-                _ => "('sending')",
-            };
-            db.execute(&format!("UPDATE messages SET delivery=?3 WHERE chat_id=(SELECT id FROM chats WHERE jid=?1) AND wire_id=?2 AND sender='#self' AND delivery IN {allowed}"), params![jid,id,status])?;
-            if let Some(chat)=chat {controls::accepted(db,chat,&id,status)?;}
-            db.execute("UPDATE reactions SET delivery=(SELECT delivery FROM messages WHERE chat_id=reactions.chat_id AND wire_id=reactions.event_wire AND sender='#self') WHERE actor='#self' AND chat_id=(SELECT id FROM chats WHERE jid=?1) AND event_wire=?2",params![jid,id])?;
-            if matches!(status,"accepted"|"delivered"|"read") && let Some(chat)=chat {
-                read_sync::sent(db,chat,&id)?;
-            }
+            delivery_in(&tx, &jid, &id, status, sent_at)?;
             tx.commit()?;
             Ok(())
-        }).await?;
+        })
+        .await?;
         self.changed();
         Ok(())
     }

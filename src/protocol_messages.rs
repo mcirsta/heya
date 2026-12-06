@@ -3,6 +3,9 @@
 #[path = "protocol_album_tests.rs"]
 mod album_tests;
 #[cfg(test)]
+#[path = "protocol_backlog_tests.rs"]
+mod backlog_tests;
+#[cfg(test)]
 #[path = "protocol_business_archive_tests.rs"]
 mod business_tests;
 #[cfg(test)]
@@ -35,10 +38,13 @@ mod sticker_tests;
 #[cfg(test)]
 #[path = "protocol_system_tests.rs"]
 mod system_tests;
-use crate::archive::{self, Archive, Batch, Change, ChatMeta, Record};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use crate::archive::{self, Archive, Batch, Change, ChatMeta, ReceiptUpdate, Record};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, watch};
 use whatsapp_rust::{
@@ -560,23 +566,8 @@ pub async fn event(archive: &Archive, client: &Client, event: Arc<Event>) -> arc
                     .await?;
             }
         }
-        Event::Receipt(receipt)
-            if matches!(
-                receipt.r#type,
-                ReceiptType::ReadSelf | ReceiptType::PlayedSelf
-            ) && supported(&receipt.source.chat) =>
-        {
-            remember_alias(client, archive, &receipt.source.chat).await?;
-            archive
-                .read_receipts(
-                    address(&receipt.source.chat),
-                    receipt
-                        .message_ids
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                )
-                .await?;
+        Event::Receipt(_) => {
+            save_receipts(archive, Some(client), std::slice::from_ref(&event)).await?;
         }
         Event::DeleteMessageForMeUpdate(update) if supported(&update.chat_jid) => {
             remember_alias(client, archive, &update.chat_jid).await?;
@@ -591,46 +582,114 @@ pub async fn event(archive: &Archive, client: &Client, event: Arc<Event>) -> arc
                 )
                 .await?;
         }
-        Event::Receipt(receipt) if !receipt.source.is_from_me => {
-            remember_alias(client, archive, &receipt.source.chat).await?;
-            let status = match receipt.r#type {
-                ReceiptType::Delivered => "delivered",
-                ReceiptType::Read | ReceiptType::Played => "read",
-                ReceiptType::Sent => "accepted",
-                _ => return Ok(()),
-            };
-            if matches!(
-                receipt.r#type,
-                ReceiptType::Delivered | ReceiptType::Read | ReceiptType::Played
-            ) {
-                remember_alias(client, archive, &receipt.source.sender).await?;
-                archive
-                    .recipient_receipts(
-                        address(&receipt.source.chat),
-                        receipt
-                            .message_ids
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect(),
-                        address(&receipt.source.sender),
-                        match receipt.r#type {
-                            ReceiptType::Delivered => "delivered",
-                            ReceiptType::Read => "read",
-                            _ => "played",
-                        },
-                        receipt.timestamp.timestamp(),
-                    )
-                    .await?;
-            }
-            for id in &receipt.message_ids {
-                archive
-                    .delivery(address(&receipt.source.chat), id.to_string(), status)
-                    .await?;
-            }
-        }
         _ => {}
     }
     Ok(())
+}
+
+/// The event queue's capacity. The SDK acknowledges a receipt as soon as it is
+/// queued, so the queue must hold a whole offline backlog while messages are
+/// being saved. Reaching the limit still stops the connection.
+pub const QUEUE: usize = 65_536;
+/// The most events taken from the queue at once, and receipts per transaction.
+pub const GROUP: usize = 256;
+
+/// Saves the oldest queued event, or every receipt up to the next other event.
+/// Events leave `queue` only once they are saved.
+pub async fn save_next(
+    archive: &Archive,
+    client: &Client,
+    calling: &crate::protocol_calling::Calling,
+    queue: &mut Vec<Arc<Event>>,
+) -> archive::Result<()> {
+    let receipts = queue.iter().take_while(|event| is_receipt(event)).count();
+    if receipts > 0 {
+        save_receipts(archive, Some(client), &queue[..receipts]).await?;
+        queue.drain(..receipts);
+    } else if let Some(next) = queue.first().cloned() {
+        calling.observe(&next).await;
+        event(archive, client, next).await?;
+        queue.remove(0);
+    }
+    Ok(())
+}
+
+/// Saves the receipts still queued after the SDK stopped; WhatsApp will not
+/// send them again. Returns whether nothing else was waiting. Aliases the
+/// archive does not know yet are merged when a later connection learns them.
+pub async fn save_rest(archive: &Archive, queue: Vec<Arc<Event>>) -> archive::Result<bool> {
+    let queued = queue.len();
+    let receipts: Vec<_> = queue.into_iter().filter(is_receipt).collect();
+    for group in receipts.chunks(GROUP) {
+        save_receipts(archive, None, group).await?;
+    }
+    Ok(receipts.len() == queued)
+}
+
+fn is_receipt(event: &Arc<Event>) -> bool {
+    matches!(event.as_ref(), Event::Receipt(_))
+}
+
+async fn save_receipts(
+    archive: &Archive,
+    client: Option<&Client>,
+    events: &[Arc<Event>],
+) -> archive::Result<()> {
+    let mut people = BTreeMap::new();
+    let mut updates = Vec::with_capacity(events.len());
+    for event in events {
+        let Event::Receipt(receipt) = event.as_ref() else {
+            continue;
+        };
+        let source = &receipt.source;
+        let wires = || {
+            receipt
+                .message_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let jid = address(&source.chat);
+        let own = matches!(
+            receipt.r#type,
+            ReceiptType::ReadSelf | ReceiptType::PlayedSelf
+        );
+        if own && supported(&source.chat) {
+            updates.push(ReceiptUpdate::Own {
+                jid: jid.clone(),
+                wires: wires(),
+            });
+        } else if !source.is_from_me {
+            let (status, kind) = match receipt.r#type {
+                ReceiptType::Delivered => ("delivered", Some("delivered")),
+                ReceiptType::Read => ("read", Some("read")),
+                ReceiptType::Played => ("read", Some("played")),
+                ReceiptType::Sent => ("accepted", None),
+                _ => continue,
+            };
+            let recipient = kind.map(|kind| {
+                let sender = address(&source.sender);
+                people.insert(sender.clone(), &source.sender);
+                (sender, kind, receipt.timestamp.timestamp())
+            });
+            updates.push(ReceiptUpdate::Sent {
+                jid: jid.clone(),
+                wires: wires(),
+                recipient,
+                status,
+            });
+        } else {
+            continue;
+        }
+        people.insert(jid, &source.chat);
+    }
+    let mut batch = Batch::default();
+    if let Some(client) = client {
+        for jid in people.into_values() {
+            known_alias(client, jid, &mut batch).await?;
+        }
+    }
+    archive.save_receipts(batch.aliases, updates).await
 }
 
 pub async fn history_worker(

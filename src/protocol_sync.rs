@@ -12,8 +12,9 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 use whatsapp_rust::{
-    AppStateResyncMode, Client, WAPatchName,
+    AppStateError, AppStateResyncMode, AppStateResyncReport, Client, IqError, WAPatchName,
     prelude::{Event, EventHandler, EventInterest, EventKind},
+    wacore::{self, appstate_sync::AppStateSyncError, store::error::StoreError},
     wacore_binary::{Jid, JidExt},
 };
 
@@ -368,6 +369,55 @@ mod chat_settings_tests;
 #[path = "protocol_mark_tests.rs"]
 mod mark_tests;
 
+/// Why a snapshot request was incomplete, as fixed names and numbers. SDK error
+/// text can contain account identifiers, so only known kinds are described.
+fn unsynced(result: &Result<AppStateResyncReport, AppStateError>) -> String {
+    let error = match result {
+        Ok(report) => {
+            let mut parts = Vec::new();
+            for (label, names) in [
+                ("refused", &report.fatal),
+                ("not yet synced", &report.retryable),
+                ("skipped", &report.skipped),
+            ] {
+                if !names.is_empty() {
+                    let names: Vec<_> = names.iter().map(|name| name.as_str()).collect();
+                    parts.push(format!("{label}: {}", names.join(", ")));
+                }
+            }
+            return if parts.is_empty() {
+                "a collection was missing from the report".into()
+            } else {
+                parts.join("; ")
+            };
+        }
+        Err(AppStateError::NotConnected) => return "not connected".into(),
+        Err(AppStateError::InvalidRequest(_)) => return "invalid request".into(),
+        Err(AppStateError::Internal(error)) => error,
+        Err(_) => return "unknown error".into(),
+    };
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<wacore::appstate::AppStateError>() {
+            return error.to_string();
+        }
+        match cause.downcast_ref::<IqError>() {
+            Some(IqError::Timeout) => return "request timed out".into(),
+            Some(IqError::ServerError { code, .. }) => return format!("server error {code}"),
+            Some(_) => return "request failed".into(),
+            None => {}
+        }
+        match cause.downcast_ref::<AppStateSyncError>() {
+            Some(AppStateSyncError::KeyNotFound(_)) => return "missing decryption key".into(),
+            Some(AppStateSyncError::Store(_)) => return "session storage error".into(),
+            _ => {}
+        }
+        if cause.downcast_ref::<StoreError>().is_some() {
+            return "session storage error".into();
+        }
+    }
+    "unclassified error".into()
+}
+
 pub async fn run(
     archive: Archive,
     client: Arc<Client>,
@@ -439,7 +489,10 @@ pub async fn run(
                 archive.finish_message_marks_snapshot().await?;
                 eprintln!("Heya: contacts, calls and read state synchronized");
             } else {
-                eprintln!("Heya: app-state sync incomplete; saved state retained");
+                eprintln!(
+                    "Heya: app-state sync incomplete ({}); saved state retained",
+                    unsynced(&result)
+                );
             }
         }
     }
@@ -482,6 +535,36 @@ mod tests {
             .unwrap()
             .chat
             .title
+    }
+
+    #[test]
+    fn an_incomplete_sync_names_its_cause_without_private_details() {
+        let mut report = AppStateResyncReport::default();
+        report.synced = vec![WAPatchName::Regular];
+        report.fatal = vec![WAPatchName::RegularHigh];
+        report.retryable = vec![WAPatchName::RegularLow, WAPatchName::CriticalUnblockLow];
+        assert_eq!(
+            unsynced(&Ok(report)),
+            "refused: regular_high; not yet synced: regular_low, critical_unblock_low"
+        );
+        let internal = |error: anyhow::Error| unsynced(&Err(AppStateError::Internal(error)));
+        assert_eq!(
+            internal(wacore::appstate::AppStateError::SnapshotMACMismatch.into()),
+            "snapshot MAC mismatch"
+        );
+        assert_eq!(
+            internal(anyhow::Error::from(IqError::Timeout).context("private 15550000001")),
+            "request timed out"
+        );
+        assert_eq!(
+            internal(AppStateSyncError::KeyNotFound("private key".into()).into()),
+            "missing decryption key"
+        );
+        assert_eq!(
+            internal(anyhow::anyhow!("private 15550000001")),
+            "unclassified error"
+        );
+        assert_eq!(unsynced(&Err(AppStateError::NotConnected)), "not connected");
     }
 
     #[tokio::test]

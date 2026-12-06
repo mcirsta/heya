@@ -117,10 +117,19 @@ impl Startup {
     /// One line per attempt, taken when the session is announced.
     /// `version_fetched_ms` is the device's app-version stamp at that point.
     pub(crate) fn summary(&self, version_fetched_ms: i64) -> Option<String> {
+        self.report("", version_fetched_ms)
+    }
+
+    /// The same line for a session that failed before it was announced.
+    pub(crate) fn unfinished(&self, version_fetched_ms: i64) -> Option<String> {
+        self.report("failed before being ", version_fetched_ms)
+    }
+
+    fn report(&self, outcome: &str, version_fetched_ms: i64) -> Option<String> {
         let state = std::mem::take(&mut *self.state());
         let (label, started) = state.started?;
         let mut line = format!(
-            "Heya connection: {label} after {} ms",
+            "Heya connection: {outcome}{label} after {} ms",
             started.elapsed().as_millis()
         );
         if state.dropped > 0 {
@@ -325,6 +334,16 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with("saving 0 batches before acknowledgement took 0 ms"));
+        startup.begin("connected");
+        let line = startup.unfinished(now_ms() + 1).unwrap();
+        assert!(
+            line.starts_with("Heya connection: failed before being connected after "),
+            "{line}"
+        );
+        assert!(
+            startup.unfinished(0).is_none(),
+            "a session that was announced already has its line"
+        );
         startup.begin("connected");
         let stale = now_ms() - VERSION_CACHE_MS - 60_000;
         assert!(

@@ -96,28 +96,6 @@ impl Archive {
         self.changed();
         Ok(())
     }
-    pub async fn read_receipts(&self, jid: String, ids: Vec<String>) -> Result<()> {
-        self.call(move |db| {
-            let tx = db.transaction()?;
-            let chat = ensure(&tx, &jid)?;
-            for id in ids {
-                if !id.is_empty() {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO pending_reads(chat_id,wire_id) VALUES(?1,?2)",
-                        params![chat, id],
-                    )?;
-                }
-            }
-            settle(&tx, chat)?;
-            recount(&tx, chat)?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
-        self.changed();
-        Ok(())
-    }
-
     pub fn history_unread(
         &self,
         jid: String,
