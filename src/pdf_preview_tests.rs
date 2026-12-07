@@ -104,6 +104,175 @@ async fn the_windows_pdf_helper_cannot_read_user_files_or_reach_the_network() {
     assert!(listener.accept().is_err());
 }
 
+#[cfg(target_os = "macos")]
+fn confined_fixture(mode: &str) -> Command {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "pdf_preview::tests::confined_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HEYA_TEST_CONFINED", mode);
+    child
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "subprocess fixture, invoked only by the macOS sandbox regressions"]
+fn confined_child() {
+    let Ok(mode) = std::env::var("HEYA_TEST_CONFINED") else {
+        return;
+    };
+    if mode == "memory" {
+        // Touched pages, so they count towards the footprint.
+        let mut held = Vec::new();
+        loop {
+            held.push(vec![1u8; 16 * 1024 * 1024]);
+            std::hint::black_box(&held);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let probe = || {
+        let dir = std::path::PathBuf::from(std::env::var_os("HEYA_TEST_CONFINED_DIR").unwrap());
+        let port = std::env::var("HEYA_TEST_CONFINED_PORT").unwrap();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().unwrap()));
+        let spawned = std::process::Command::new("/usr/bin/true").status();
+        [
+            std::fs::read(dir.join("probe")).is_ok(),
+            std::fs::read_dir(&dir).is_ok(),
+            std::fs::write(dir.join("written"), b"").is_ok(),
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok(),
+            spawned.is_ok_and(|status| status.success()),
+            std::fs::read(std::env::current_exe().unwrap_or_default()).is_ok(),
+        ]
+    };
+    let before = (mode == "probe").then(probe);
+    assert!(crate::macos::confine_pdf_worker());
+    if mode == "cpu" {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+    let after = probe();
+    let system = std::fs::read_dir("/System/Library/Fonts").is_ok();
+    eprint!("before {before:?}, after {after:?}, system fonts {system}");
+    std::process::exit(0);
+}
+
+/// The helper's sandbox blocks what the same process could do just before it:
+/// reading, listing and writing user files, connecting, starting a program and
+/// reading its own executable. System fonts stay readable.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_macos_pdf_helper_cannot_reach_user_files_the_network_or_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("probe"), b"synthetic").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = confined_fixture("probe");
+    child.env("HEYA_TEST_CONFINED_DIR", dir.path()).env(
+        "HEYA_TEST_CONFINED_PORT",
+        listener.local_addr().unwrap().port().to_string(),
+    );
+    let report = run(child, Vec::new(), Duration::from_secs(30), 512)
+        .await
+        .expect("the confined child must start and report");
+    assert_eq!(
+        String::from_utf8_lossy(&report),
+        format!(
+            "before {:?}, after {:?}, system fonts true",
+            Some([true; 6]),
+            [false; 6]
+        )
+    );
+}
+
+/// A runaway helper is stopped by the 5 s CPU limit, and a growing one by the
+/// parent's memory check, both well before the timeout.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_helper_limits_stop_runaway_cpu_and_memory() {
+    let timeout = Duration::from_secs(60);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run(confined_fixture("cpu"), Vec::new(), timeout, MAX_BYTES).await,
+        Err(Error::Failed)
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(40),
+        "CPU limit should stop the loop after about 5 s: {elapsed:?}"
+    );
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run(confined_fixture("memory"), Vec::new(), timeout, MAX_BYTES).await,
+        Err(Error::Failed)
+    );
+    assert!(started.elapsed() < Duration::from_secs(40));
+}
+
+/// ImageIO decodes JPEGs, as in scanned documents, and needs more than plain
+/// drawing does: it once crashed in the sandbox without a cached main bundle.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_confined_macos_helper_renders_jpeg_images() {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::from_pixel(
+            64,
+            64,
+            image::Rgb([20, 60, 220]),
+        ))
+        .unwrap();
+    let draw = b"q 300 0 0 300 0 0 cm /I Do Q";
+    let stream = |entries: &str, data: &[u8]| {
+        let mut object = format!("<< {entries} /Length {} >>\nstream\n", data.len()).into_bytes();
+        object.extend_from_slice(data);
+        object.extend_from_slice(b"\nendstream");
+        object
+    };
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R \
+          /Resources << /XObject << /I 5 0 R >> >> >>"
+            .to_vec(),
+        stream("", draw),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 64 /Height 64 /BitsPerComponent 8 \
+             /ColorSpace /DeviceRGB /Filter /DCTDecode",
+            &jpeg,
+        ),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (index, object) in objects.iter().enumerate() {
+        table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let start = pdf.len();
+    pdf.extend_from_slice(table.as_bytes());
+    pdf.extend_from_slice(
+        format!(
+            "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let png = view(pdf.into(), 1, 600).await.unwrap();
+    let page = image::load_from_memory(&png).unwrap().to_rgb8();
+    assert_eq!(page.dimensions(), (600, 600));
+    let pixel = page.get_pixel(300, 300).0;
+    assert!(
+        pixel[2] > 150 && pixel[0] < 100,
+        "the JPEG must be drawn: {pixel:?}"
+    );
+}
+
 /// Each helper runs alone in a Job Object: it cannot start another process,
 /// and a runaway helper is stopped by the 5 s CPU limit, not only the timeout.
 #[cfg(windows)]

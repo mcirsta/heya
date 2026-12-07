@@ -20,8 +20,8 @@ Other document types keep their card without opening.
   is not cached: closing releases it, and reopening downloads it again.
 - Pages are rendered by the existing isolated helper (`pdf_preview`): sandboxed
   Poppler (`pdftoppm`/`pdfinfo` in Bubblewrap with resource limits) on Linux,
-  Quartz in a separate Heya worker process on macOS, and the built-in Windows
-  PDF engine in a confined, Low-integrity worker process on Windows
+  Quartz in a [sandboxed](macos.md#pdf-helper-sandbox) Heya worker process on
+  macOS, and the built-in Windows PDF engine in a confined, Low-integrity worker process on Windows
   ([details](windows.md#pdf-previews)). The PDF goes in over a pipe,
   a PNG of one page comes back, with a ten-second limit. PNG decoding runs on the
   bounded decode pool. Only the current page's pixels are retained.
@@ -55,6 +55,7 @@ confined Windows worker on Windows 10. The Slint check opens the viewer through 
 card's own target and checks containment and aspect at five window sizes,
 navigation, zoom, stale results, retry, Download, Close and chat changes.
 
-These do not establish live-account downloads of real documents, or the macOS
-Quartz path: the macOS worker and bridge changes (page index, upscaling and the
-page count) have not been built or run.
+The real-helper test also passes with the sandboxed Quartz worker on an Intel Mac
+running macOS 15.8.1.
+
+These do not establish live-account downloads of real documents.

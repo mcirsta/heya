@@ -402,9 +402,10 @@ Received documents show a native file card with a two-line filename, file type,
 supplied page count and size. Embedded thumbnails appear immediately as a
 first-page strip. Nearby cards use a separate high-resolution image when one is
 available. For PDFs whose supplied image is missing or too small, Heya downloads
-the authenticated PDF (up to 16 MiB) and renders just the first-page strip with
-Poppler. On Linux this runs in a short-lived bubblewrap sandbox without network,
-display or account-file access; input/output use pipes, with time and memory
+the authenticated PDF (up to 16 MiB) and renders just the first-page strip:
+with Poppler on Linux, Quartz on macOS and the built-in PDF engine on Windows.
+This runs in a short-lived sandbox (bubblewrap, Seatbelt or AppContainer) without
+network or account-file access; input/output use pipes, with time and memory
 limits. No PDF viewer or parser runs on the UI thread. Install the Linux runtime
 tools yourself with `sudo pacman -S poppler bubblewrap util-linux` if missing.
 Other files without a preview use a compact card. Separate preview downloads

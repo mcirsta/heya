@@ -8,7 +8,9 @@ uses Metal. This does not turn the custom Slint controls into AppKit widgets.
 ## Build
 
 Testing bundles target macOS 15 or newer. Install Apple's Command Line Tools (`xcode-select --install`) and Rust 1.99 or
-newer from [rustup](https://rustup.rs). Full Xcode, Homebrew, GStreamer, GTK,
+newer from [rustup](https://rustup.rs), and [CMake](https://cmake.org/download/),
+which builds the WhatsApp SDK's Opus codec. CMake must be on `PATH`, or `CMAKE`
+must name its executable (`/Applications/CMake.app/Contents/bin/cmake`). Full Xcode, Homebrew, GStreamer, GTK,
 Poppler and X11 are not required for the macOS runtime.
 
 ```sh
@@ -96,7 +98,7 @@ keyring entries are left untouched and are not migrated or accessed.
 | Keyboard shortcuts | Command for app actions, copy and send; Slint normalizes Command to its logical Control modifier |
 | Archive encryption key | Apple Keychain through keyring's `apple-native` backend |
 | Open/save/folder dialogs | Asynchronous NSOpenPanel/NSSavePanel sheets on the main thread |
-| PDF thumbnail generation | CoreGraphics/Quartz and ImageIO in a disposable helper process |
+| PDF thumbnail generation | CoreGraphics/Quartz and ImageIO in a disposable, [sandboxed](#pdf-helper-sandbox) helper process |
 | URLs | Native system browser dispatch through webbrowser and AppKit handling of incoming `whatsapp:` links |
 | App data and Downloads paths | Standard macOS locations through directories |
 | Audio playback | Core Audio output queues, including Ogg/Opus from memory |
@@ -187,9 +189,42 @@ The small Objective-C bridge is `src/platform/macos.m`; Rust owns cancellation
 and result delivery in `src/macos.rs`. No Objective-C object or raw window pointer
 crosses a worker thread. Dropping or cancelling a file-picker request schedules
 closure of the native panel. PDF input and PNG output travel through pipes,
-never plaintext document-cache files. The helper has an output bound and an
-eight-second deadline; it runs before any account initialization. It is a
-separate process, not an App Sandbox or XPC service.
+never plaintext document-cache files. The helper has an output bound and a
+deadline; it runs before any account initialization.
+
+### PDF helper sandbox
+
+Any contact can send a PDF, and some are parsed without a click. The helper is
+Heya's own executable (`--heya-pdf-worker`), started with an empty environment.
+Before it reads any input it confines itself for good (`heya_pdf_confine` in
+`src/platform/macos.m`); if that fails, it exits without parsing.
+
+- A Seatbelt profile denies everything except reading `/System/Library` (fonts,
+  color profiles, framework resources) and hardware/OS version values. The helper
+  cannot read user files, Heya's data or its own executable, write files, use the
+  network, start processes, look up Mach or XPC services, or open IOKit devices.
+  PDF bytes and pixels use the pipes it already holds.
+- It is limited to 5 s of CPU, with no core dumps or file output.
+- macOS does not enforce an address-space limit, so Heya checks the helper's
+  physical footprint every 20 ms and kills it above 512 MiB. A brief spike
+  between checks can exceed that. Linux and Windows have a hard limit.
+
+The sandbox starts inside the helper rather than before it, unlike bubblewrap
+and AppContainer. Only Heya's startup code and Apple's library initializers run
+earlier, without PDF data. `sandbox_init` is deprecated and its profile language
+is undocumented. Apple offers no public replacement this strict for one mode of
+an executable: App Sandbox needs a separately signed helper or XPC service with
+its own entitlements, and gives it a writable container. If a future macOS
+rejects the profile, PDF previews fail and nothing is parsed unconfined.
+
+Synthetic tests check that the same child process can read, list and write user
+files, connect and start a program before confinement and not after it, that
+runaway CPU and memory use are stopped, and that fonts and JPEG images still
+render. They passed on Intel macOS 15.8.1. The macOS workflow runs them on Apple
+Silicon, and `check-macos-bundle.py` runs the packaged helper.
+
+Fonts installed only for the user or in `/Library/Fonts` are not available to
+the helper; a PDF that does not embed them gets a substitute.
 
 ## Native audio
 

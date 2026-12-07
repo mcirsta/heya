@@ -1006,18 +1006,16 @@ without a click. The platforms differ in what a compromised parser could do:
 | --- | --- | --- | --- |
 | Parser | Poppler `pdftoppm` | Quartz (CoreGraphics) | Windows PDF engine on WARP |
 | Separate process, timeout, output bound | Yes | Yes | Yes |
-| Memory and CPU limits | 512 MiB, 5 s (`prlimit`) | None | 512 MiB, 5 s (Job Object) |
-| Read user files and Heya's data | No (bubblewrap mounts only `/usr`, `/lib`, fonts) | **Yes** | No (AppContainer) |
-| Network | No (`--unshare-all`) | **Yes** | No (AppContainer without capabilities) |
-| Write user files | No | **Yes** | No |
-| Start other processes | Yes, inside the sandbox | **Yes** | No |
-| Kernel attack surface | No seccomp filter | Not reduced | Not reduced |
+| Memory and CPU limits | 512 MiB, 5 s (`prlimit`) | 512 MiB (checked by Heya), 5 s (`setrlimit`) | 512 MiB, 5 s (Job Object) |
+| Read user files and Heya's data | No (bubblewrap mounts only `/usr`, `/lib`, fonts) | No (Seatbelt allows only `/System/Library`) | No (AppContainer) |
+| Network | No (`--unshare-all`) | No (Seatbelt) | No (AppContainer without capabilities) |
+| Write user files | No | No | No |
+| Start other processes | Yes, inside the sandbox | No | No |
+| Kernel attack surface | No seccomp filter | No Mach services or IOKit; system calls not filtered | Not reduced |
 
-macOS is the gap. The helper runs with full user rights, as
-[docs/macos.md](macos.md) states ("not an App Sandbox or XPC service"), and
-CoreGraphics' PDF decoders have been exploited without a click (FORCEDENTRY).
-A restrictive Seatbelt profile or an XPC service, plus resource limits, should
-be added. On Linux, a seccomp filter would narrow the kernel surface.
+CoreGraphics' PDF decoders have been exploited without a click (FORCEDENTRY), so
+the macOS helper enters a Seatbelt sandbox before it reads a PDF
+([details](macos.md#pdf-helper-sandbox)). On Linux, a seccomp filter would narrow the kernel surface.
 
 ## Text
 

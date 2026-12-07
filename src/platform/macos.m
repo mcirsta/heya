@@ -10,6 +10,9 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
+#include <libproc.h>
+#include <sandbox.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 
 typedef void (*HeyaOpenURL)(const char *);
@@ -183,6 +186,51 @@ void heya_panel_begin(uint64_t identifier, uint32_t kind, const char *name,
 void heya_panel_cancel(uint64_t identifier) {
     NSCAssert([NSThread isMainThread], @"AppKit requires the main thread");
     [panels[@(identifier)] cancel:nil];
+}
+
+// Everything not listed is denied: user files, Heya's data and executable, all
+// writes, the network, other processes, Mach and XPC services, IOKit devices and
+// mapping new code. Quartz reads system fonts, color profiles and framework
+// resources directly; font and image services are not needed.
+static const char pdfProfile[] =
+    "(version 1)\n"
+    "(deny default)\n"
+    "(allow file-read* (subpath \"/System/Library\"))\n"
+    "(allow sysctl-read (sysctl-name-prefix \"hw.\")"
+    " (sysctl-name \"kern.osproductversion\"))\n";
+
+// Confine this process for good, before it reads a PDF. Returns 0 on failure,
+// when the caller must not continue.
+int heya_pdf_confine(void) {
+    @autoreleasepool {
+        // ImageIO reads the main bundle's dictionary before decoding a JPEG and
+        // crashes without one. CoreFoundation caches it; afterwards the
+        // executable's own directory cannot be read.
+        CFBundleRef bundle = CFBundleGetMainBundle();
+        if (!bundle) return 0;
+        CFBundleGetInfoDictionary(bundle);
+        // The Linux and Windows CPU limit. macOS does not enforce RLIMIT_AS;
+        // the parent watches memory instead (pdf_preview.rs).
+        const struct rlimit cpu = {5, 5}, none = {0, 0};
+        if (setrlimit(RLIMIT_CPU, &cpu) || setrlimit(RLIMIT_CORE, &none) ||
+            setrlimit(RLIMIT_FSIZE, &none)) return 0;
+        char *error = NULL;
+        // Deprecated without a replacement for a helper that must be stricter
+        // than App Sandbox, which applies to a whole signed executable.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int failed = sandbox_init(pdfProfile, 0, &error);
+        if (error) sandbox_free_error(error);
+#pragma clang diagnostic pop
+        return failed == 0;
+    }
+}
+
+// The memory charged to a child process, or 0 once it has exited.
+uint64_t heya_process_footprint(int pid) {
+    struct rusage_info_v4 usage;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&usage)) return 0;
+    return usage.ri_phys_footprint;
 }
 
 // The page count, or 0 when the document cannot be opened.

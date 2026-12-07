@@ -26,6 +26,12 @@ pub const MAX_VIEW_EDGE: u32 = 3200;
 /// A MAX_VIEW_EDGE page of photographs still fits; text pages are far smaller.
 pub const MAX_VIEW_PNG: usize = 48 * 1024 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// The Linux and Windows helpers' memory limit. macOS enforces no such process
+/// limit, so `run` checks the helper's footprint and kills it above this.
+#[cfg(target_os = "macos")]
+const MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const MEMORY_CHECK: Duration = Duration::from_millis(20);
 /// Platforms with an isolated renderer. Elsewhere PDF cards keep the supplied
 /// thumbnail, and no parser found on PATH ever receives an untrusted PDF.
 pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
@@ -135,7 +141,10 @@ fn command(job: Job) -> Result<Command, Error> {
     #[cfg(any(target_os = "macos", windows))]
     {
         // The helper exits before creating UI, preferences or account services.
+        // On macOS it enters its sandbox before reading the PDF (macos.rs).
         let mut command = Command::new(std::env::current_exe().unwrap_or_default());
+        #[cfg(target_os = "macos")]
+        command.env_clear();
         #[cfg(not(test))]
         command.arg("--heya-pdf-worker").args(job.worker_args());
         #[cfg(test)]
@@ -345,6 +354,14 @@ async fn run(
     result
 }
 
+/// Returns once the helper uses more than MEMORY_LIMIT.
+#[cfg(target_os = "macos")]
+async fn exceeds_memory(pid: u32) {
+    while crate::macos::process_footprint(pid) <= MEMORY_LIMIT {
+        tokio::time::sleep(MEMORY_CHECK).await;
+    }
+}
+
 #[cfg(not(windows))]
 async fn run(
     mut command: Command,
@@ -358,6 +375,8 @@ async fn run(
     #[cfg(not(all(target_os = "macos", test)))]
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| Error::Unavailable)?;
+    #[cfg(target_os = "macos")]
+    let pid = child.id().ok_or(Error::Failed)?;
     let mut input = child.stdin.take().ok_or(Error::Failed)?;
     // The libtest child writes PNG to stderr so its stdout banners cannot
     // enter the image stream. Production helpers use stdout exclusively.
@@ -373,7 +392,7 @@ async fn run(
         .take()
         .ok_or(Error::Failed)?
         .take((limit + 1) as u64);
-    let result = tokio::time::timeout(timeout, async {
+    let exchange = async {
         let write = async move {
             input.write_all(bytes.as_ref()).await?;
             input.shutdown().await?;
@@ -393,9 +412,19 @@ async fn run(
             return Err(Error::Failed);
         }
         Ok(image)
-    })
-    .await
-    .unwrap_or(Err(Error::Timeout));
+    };
+    #[cfg(target_os = "macos")]
+    let exchange = async {
+        tokio::select! {
+            // First, so the PID is never used after the helper is reaped.
+            biased;
+            result = exchange => result,
+            _ = exceeds_memory(pid) => Err(Error::Failed),
+        }
+    };
+    let result = tokio::time::timeout(timeout, exchange)
+        .await
+        .unwrap_or(Err(Error::Timeout));
     if result.is_err() {
         let _ = child.kill().await;
         let _ = child.wait().await;

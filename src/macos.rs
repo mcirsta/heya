@@ -49,6 +49,8 @@ unsafe extern "C" {
         pages: *mut usize,
     ) -> i32;
     fn heya_pdf_pages(bytes: *const u8, length: usize) -> usize;
+    fn heya_pdf_confine() -> i32;
+    fn heya_process_footprint(pid: i32) -> u64;
     fn heya_native_free(bytes: *mut c_void);
 }
 
@@ -197,7 +199,19 @@ pub async fn choose(kind: u32, name: &str, folder: Option<&Path>, control: &Cont
     }
 }
 
+/// Permanently confines this process (Seatbelt profile and resource limits, see
+/// docs/macos.md). On failure it must exit without reading a PDF.
+pub fn confine_pdf_worker() -> bool {
+    unsafe { heya_pdf_confine() != 0 }
+}
+
+/// Physical memory charged to a child, in bytes; 0 once it has exited.
+pub fn process_footprint(pid: u32) -> u64 {
+    i32::try_from(pid).map_or(0, |pid| unsafe { heya_process_footprint(pid) })
+}
+
 /// Called before UI/account initialization, in a bounded, kill-on-drop child.
+/// It confines itself before reading any input.
 /// `args` follow `--heya-pdf-worker`: none renders the received-card strip;
 /// `page` renders page one for sending, prefixed with the page count; `count`
 /// writes only the page count; `view <page> <edge>` renders one viewer page.
@@ -227,6 +241,9 @@ pub fn pdf_worker(args: &[&str]) -> ! {
         Mode::Strip | Mode::Page => crate::pdf_preview::MAX_PDF_BYTES,
         Mode::Count | Mode::View(..) => crate::pdf_preview::MAX_VIEW_BYTES,
     };
+    if !confine_pdf_worker() {
+        std::process::exit(1);
+    }
     let mut bytes = Vec::new();
     let read = std::io::stdin()
         .take((input_limit + 1) as u64)

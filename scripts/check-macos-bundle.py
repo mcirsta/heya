@@ -39,6 +39,19 @@ with tempfile.TemporaryDirectory(prefix='heya-icon-check-') as temporary:
             assert png[:8] == b'\x89PNG\r\n\x1a\n'
             assert struct.unpack('>II', png[16:24]) == (points * scale, points * scale)
 print('Packaged WhatsApp URL scheme, icon declaration and all ten native-decoded representations passed.')
+# The helper enters its sandbox before reading the PDF, so a rendered page also
+# shows that the profile compiles and suffices on this Mac and architecture.
+fixtures = pathlib.Path(__file__).resolve().parents[1] / 'tests/fixtures'
+for name in ('portrait', 'landscape', 'rotated'):
+    pdf = (fixtures / f'preview-{name}.pdf').read_bytes()
+    helper = subprocess.run([str(binary), '--heya-pdf-worker', 'view', '1', '1200'], input=pdf,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}, check=True, timeout=15)
+    assert helper.stdout[:8] == b'\x89PNG\r\n\x1a\n', name
+    assert max(struct.unpack('>II', helper.stdout[16:24])) == 1200, name
+corrupt = subprocess.run([str(binary), '--heya-pdf-worker'], input=b'%PDF-1.7 corrupt synthetic file',
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}, timeout=15)
+assert corrupt.returncode == 1 and not corrupt.stdout, 'Corrupt PDF must fail cleanly'
+print('Packaged PDF helper rendered the fixtures inside its sandbox and rejected corrupt input.')
 settings = json.dumps({'input': {'id': '', 'name': ''}, 'output': {'id': '', 'name': ''},
                        'input_volume': 100, 'output_volume': 0}).encode()
 magic = b'HEYA-VOICE/1\n'
