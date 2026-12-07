@@ -1588,6 +1588,8 @@ mod tests {
         let runtime = Runtime::new().unwrap();
         let live_ui = check_live_message_handoff();
         crate::whatsapp_link::check_ui();
+        #[cfg(target_os = "linux")]
+        crate::linux_tray::tests::check_ui();
         crate::notifications::tests::check_ui();
         send_tests::check_ui();
         send_tests::check_merged_chat_ui();

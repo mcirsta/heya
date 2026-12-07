@@ -71,6 +71,51 @@ impl State {
             }
         }
     }
+    /// Before the window closes into the tray, with its mode already captured.
+    /// X11 window managers forget a hidden window's mode while Slint and winit
+    /// still remember it and would not ask for it again, so leave it first.
+    #[cfg(target_os = "linux")]
+    pub fn close(&self, ui: &AppWindow) {
+        use slint::winit_031::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let x11 = ui.window().with_winit_window(|window| {
+            window.window_handle().is_ok_and(|handle| {
+                matches!(
+                    handle.as_raw(),
+                    RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+                )
+            })
+        });
+        let state = self.0.borrow();
+        if x11 != Some(true) || !state.enabled || !state.ready {
+            return;
+        }
+        drop(state);
+        ui.window().set_fullscreen(false);
+        ui.window().set_maximized(false);
+    }
+    /// Before a window closed into the tray shows again: Wayland destroyed it,
+    /// and on X11 it left its mode. It is restored as at startup.
+    #[cfg(target_os = "linux")]
+    pub fn reopen(&self, ui: &AppWindow) {
+        ui.window().set_minimized(false);
+        let mut state = self.0.borrow_mut();
+        if !state.enabled || !state.ready {
+            return;
+        }
+        state.window = None;
+        state.ready = false;
+        state.restore = true;
+        let saved = state.saved.clone();
+        drop(state);
+        ui.window().set_size(slint::LogicalSize::new(
+            saved.width as f32,
+            saved.height as f32,
+        ));
+        // X11 ignores this for a hidden window; `shown` asks once it is mapped.
+        if !ui.window().has_winit_window() {
+            ui.window().set_maximized(saved.maximized);
+        }
+    }
     // Restore fullscreen on the realized native window, matching the native
     // placement restoration order on macOS and Windows.
     pub fn shown(&self, ui: &AppWindow) {
@@ -184,6 +229,10 @@ impl State {
         let Some(ui) = ui else {
             return;
         };
+        // A window closed into the tray keeps what it had when it closed.
+        if cfg!(target_os = "linux") && !ui.window().is_visible() {
+            return;
+        }
         // Slint already processed the resize and queried native mode flags. Do
         // not add more X11 round trips, decode work or file writes during resize.
         let max = ui.window().is_maximized();

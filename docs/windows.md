@@ -642,14 +642,16 @@ installed build: a message in another chat shows a toast; clicking it opens
 that chat both while Heya runs and after it has closed; the privacy switch
 hides the text.
 
-**Notification-area slice** (`src/windows_tray.rs`, 5 December 2026).
+**Notification-area slice** (`src/windows_tray.rs`, 5 December 2026; what the
+icon shows and its menu moved to `src/tray.rs`, shared with Linux).
 - Settings → System → **Keep running when the window closes** (on by
   default since 6 December 2026) puts Heya's icon in the notification area. Closing the window then
   hides it; Heya stays connected, keeps the archive current and still shows
   toasts. An incoming call brings the window back so it can be answered. The
   first time, a notification says Heya is still running. Without
   the icon, for example while Explorer is not running, closing quits as
-  before. Other platforms keep both rows marked as not yet available.
+  before. Linux shares this behavior ([system tray](linux-tray.md)); macOS
+  keeps both rows marked as not yet available.
 - The icon is Heya's, with the unread-chat count in its corner ("9+" above
   9), cut out from the teal so it stays readable. It turns grey while Heya is
   not connected. The tooltip gives the count and any connection problem

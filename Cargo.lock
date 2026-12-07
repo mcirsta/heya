@@ -2399,6 +2399,8 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "wayland-client",
+ "wayland-protocols",
  "webbrowser",
  "whatsapp-rust",
  "windows",

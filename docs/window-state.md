@@ -36,6 +36,9 @@ with a fixed diagnostic. A private temporary file is atomically replaced once
 during orderly shutdown, on the existing blocking worker pool, before it shuts
 down. Failure to save does not prevent session cleanup.
 
+On Linux a window closed into the [system tray](linux-tray.md) keeps the state
+it had when it closed, and is restored from it as at startup when it returns.
+
 During use, only resize/move/scale/close events mark the in-memory sample dirty.
 Sampling is coalesced after event dispatch. Slint's cached mode flags avoid extra
 X11 mode queries during resize, and minimized/zero surfaces cannot overwrite the

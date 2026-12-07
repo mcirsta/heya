@@ -7,7 +7,7 @@ use std::{
 
 /// Whether this platform has Heya's notification-area icon, which keeping
 /// Heya running and starting it at login rely on.
-pub const TRAY: bool = cfg!(windows);
+pub const TRAY: bool = cfg!(any(target_os = "linux", windows));
 
 pub const THEMES: &[&str] = &[
     "Follow system",
@@ -70,7 +70,7 @@ impl Default for Preferences {
             send_receipts: true,
             notifications: true,
             notification_previews: true,
-            // Windows keeps Heya in the notification area by default.
+            // Windows and Linux keep Heya in the notification area by default.
             keep_running: TRAY,
             start_at_login: false,
             tray_hint_shown: false,
@@ -270,7 +270,7 @@ mod tests {
         save(&path, &settings).unwrap();
         assert!(!load(&path).unwrap().connect_automatically);
         assert!(!settings.change("connect_automatically", 2));
-        // Windows keeps Heya in the notification area unless switched off.
+        // Where Heya has a tray icon, it stays there unless switched off.
         assert_eq!(Preferences::default().keep_running, TRAY);
         // Keeping Heya running and starting it at login need its tray icon.
         for key in ["keep_running", "start_at_login", "tray_hint_shown"] {

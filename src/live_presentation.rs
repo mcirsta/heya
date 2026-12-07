@@ -143,8 +143,8 @@ pub(crate) fn publish(ui: &AppWindow, snapshot: &Snapshot) {
         )
     ));
     ui.set_connection_state(state);
-    #[cfg(windows)]
-    crate::windows_tray::set_connection(crate::windows_tray::Connection::from_state(
+    #[cfg(any(target_os = "linux", windows))]
+    crate::tray::set_connection(crate::tray::Connection::from_state(
         state,
         ui.get_connection_can_relink(),
     ));

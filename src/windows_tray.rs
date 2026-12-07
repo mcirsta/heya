@@ -1,8 +1,6 @@
 //! Heya's notification-area icon on Windows, shown while "Keep running when
-//! the window closes" is on. It shows the unread-chat count and whether Heya
-//! is connected, reopens the window on a click, and its menu pauses
-//! notifications or quits Heya. Also starts Heya at login through the
-//! per-user Run key.
+//! the window closes" is on. `tray` decides what it shows and what its menu
+//! does. Also starts Heya at login through the per-user Run key.
 //!
 //! Everything here runs on the UI thread. The icon's hidden window receives
 //! the shell's callbacks through winit's message loop; it defers work on the
@@ -12,8 +10,11 @@
 // and destroyed on the UI thread, and stack buffers that outlive each call.
 #![allow(unsafe_code)]
 
-use crate::{AppWindow, preferences::Preferences};
-use skia_safe::{Color, Paint, SamplingOptions, surfaces};
+use crate::{
+    AppWindow,
+    preferences::Preferences,
+    tray::{self, Command, Connection, Entry, Look},
+};
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
@@ -49,44 +50,6 @@ use windows::{
 /// The message the shell sends for clicks and keys on the icon.
 const CALLBACK: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
-
-const OPEN: usize = 1;
-const PAUSE_HOUR: usize = 2;
-const PAUSE_EIGHT_HOURS: usize = 3;
-const NOTIFICATIONS_OFF: usize = 4;
-const RESUME: usize = 5;
-const QUIT: usize = 6;
-
-/// The connection as the icon shows it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Connection {
-    #[default]
-    Connecting,
-    Connected,
-    /// Disconnected, stopped or failed.
-    Offline,
-    /// Waiting for a QR code to be scanned, or needing to be linked again.
-    Unlinked,
-}
-
-impl Connection {
-    /// From the window's connection state (live_presentation::publish).
-    pub fn from_state(state: i32, relink: bool) -> Self {
-        match state {
-            5 => Self::Connected,
-            _ if relink => Self::Unlinked,
-            3 | 4 => Self::Unlinked,
-            0..=2 | 6 => Self::Connecting,
-            _ => Self::Offline,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Look {
-    unread: u32,
-    connection: Connection,
-}
 
 struct Tray {
     ui: slint::Weak<AppWindow>,
@@ -170,14 +133,10 @@ pub fn window_closed(ui: &AppWindow) -> bool {
             .filter(|t| !t.hint_shown)
             .and_then(|t| Some((t.window?, t.look)))
     });
-    if let Some((window, look)) = hint {
-        let info = (
-            "Heya is still running",
-            "It keeps receiving messages. Quit Heya from this icon's menu.",
-        );
-        if notify(NIM_MODIFY, window, None, &tooltip(look), Some(info)) {
-            ui.invoke_preference_changed("tray_hint_shown".into(), 1);
-        }
+    if let Some((window, look)) = hint
+        && notify(NIM_MODIFY, window, None, &tooltip(look), Some(tray::HINT))
+    {
+        ui.invoke_preference_changed("tray_hint_shown".into(), 1);
     }
     true
 }
@@ -343,93 +302,16 @@ fn notify(
     unsafe { Shell_NotifyIconW(action, &data) }.as_bool()
 }
 
-/// The icon's tooltip: Heya's name, the unread chats and any connection
-/// problem. Never chat names or message text.
+/// The icon's tooltip: Heya's name, then its status.
 fn tooltip(look: Look) -> String {
-    let mut text = String::from("Heya");
-    match look.unread {
-        0 => {}
-        1 => text.push_str("\n1 unread chat"),
-        count => text.push_str(&format!("\n{count} unread chats")),
-    }
-    text.push_str(match look.connection {
-        Connection::Connected => "",
-        Connection::Connecting => "\nConnecting…",
-        Connection::Offline => "\nOffline",
-        Connection::Unlinked => "\nNot linked to a phone",
-    });
-    text
+    let mut lines = vec!["Heya".to_owned()];
+    lines.extend(tray::status(look));
+    lines.join("\n")
 }
 
-/// The count on the small icon, which has room for one digit.
-fn label(count: u32) -> String {
-    if count > 9 {
-        "9+".into()
-    } else {
-        count.to_string()
-    }
-}
-
-/// A `side`-pixel PNG: Heya's icon, grey while not connected, with the
-/// unread count in its lower right corner.
+/// The icon as a `side`-pixel PNG.
 fn draw(look: Look, side: u32) -> Option<Vec<u8>> {
-    static ICONS: [(u32, &[u8]); 3] = [
-        (
-            16,
-            include_bytes!("../packaging/macos/Heya.iconset/icon_16x16.png"),
-        ),
-        (
-            32,
-            include_bytes!("../packaging/macos/Heya.iconset/icon_32x32.png"),
-        ),
-        (
-            64,
-            include_bytes!("../packaging/macos/Heya.iconset/icon_32x32@2x.png"),
-        ),
-    ];
-    let source = ICONS
-        .iter()
-        .find(|(edge, _)| *edge >= side)
-        .unwrap_or(&ICONS[2])
-        .1;
-    let base = skia_safe::Image::from_encoded(skia_safe::Data::new_copy(source))?;
-    let edge = i32::try_from(side).ok()?;
-    let mut surface = surfaces::raster_n32_premul((edge, edge))?;
-    let canvas = surface.canvas();
-    canvas.clear(Color::TRANSPARENT);
-    let mut paint = Paint::default();
-    paint.set_anti_alias(true);
-    if look.connection != Connection::Connected {
-        // Luminance into every channel, at reduced opacity.
-        #[rustfmt::skip]
-        let grey = [
-            0.2126, 0.7152, 0.0722, 0., 0.,
-            0.2126, 0.7152, 0.0722, 0., 0.,
-            0.2126, 0.7152, 0.0722, 0., 0.,
-            0., 0., 0., 0.6, 0.,
-        ];
-        paint.set_color_filter(skia_safe::color_filters::matrix_row_major(&grey, None));
-    }
-    let bounds = skia_safe::Rect::from_wh(side as f32, side as f32);
-    canvas.draw_image_rect_with_sampling_options(
-        &base,
-        None,
-        bounds,
-        SamplingOptions::from(skia_safe::CubicResampler::mitchell()),
-        &paint,
-    );
-    if look.unread > 0 {
-        let radius = side as f32 * 0.34;
-        let center = side as f32 - radius;
-        // A transparent gap separates the count from the icon's own teal.
-        let mut gap = Paint::default();
-        gap.set_anti_alias(true);
-        gap.set_blend_mode(skia_safe::BlendMode::Clear);
-        let width = (side as f32 / 12.).max(1.);
-        canvas.draw_circle((center, center), radius + width, &gap);
-        crate::windows_taskbar::draw_count(canvas, (center, center), radius, &label(look.unread))?;
-    }
-    let image = surface.image_snapshot();
+    let image = tray::draw(look, side)?;
     let pixels = image.encode(None, skia_safe::EncodedImageFormat::PNG, None)?;
     Some(pixels.as_bytes().to_vec())
 }
@@ -455,7 +337,7 @@ unsafe extern "system" fn procedure(
         // newer one (NIM_SETVERSION 4) timed out on a Windows 10 desktop and
         // left the icon sending these anyway.
         match lparam.0 as u32 {
-            WM_LBUTTONUP => act(OPEN),
+            WM_LBUTTONUP => act(Command::Open),
             WM_RBUTTONUP => {
                 let mut point = POINT::default();
                 if unsafe { GetCursorPos(&mut point) }.is_ok()
@@ -485,7 +367,7 @@ unsafe extern "system" fn procedure(
 }
 
 /// Shows the icon's menu at `x`, `y` and returns the chosen command.
-fn menu(window: HWND, x: i32, y: i32) -> Option<usize> {
+fn menu(window: HWND, x: i32, y: i32) -> Option<Command> {
     let notifications = TRAY
         .try_with(|tray| {
             tray.try_borrow()
@@ -497,34 +379,25 @@ fn menu(window: HWND, x: i32, y: i32) -> Option<usize> {
     let paused = crate::notifications::paused_until(chrono::Utc::now().timestamp());
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open Heya"));
-        let _ = SetMenuDefaultItem(menu, OPEN as u32, 0);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        if notifications && paused.is_none() {
-            if let Ok(pause) = CreatePopupMenu() {
-                let _ = AppendMenuW(pause, MF_STRING, PAUSE_HOUR, w!("For 1 hour"));
-                let _ = AppendMenuW(pause, MF_STRING, PAUSE_EIGHT_HOURS, w!("For 8 hours"));
-                let _ = AppendMenuW(
-                    pause,
-                    MF_STRING,
-                    NOTIFICATIONS_OFF,
-                    w!("Until I turn them back on"),
-                );
-                let _ = AppendMenuW(menu, MF_POPUP, pause.0 as usize, w!("Pause notifications"));
-            }
-        } else {
-            let state = match paused.and_then(|until| chrono::DateTime::from_timestamp(until, 0)) {
-                Some(until) if notifications => format!(
-                    "Notifications paused until {}",
-                    until.with_timezone(&chrono::Local).format("%H:%M")
-                ),
-                _ => "Notifications are off".into(),
+        for entry in tray::menu(notifications, paused) {
+            let _ = match entry {
+                Entry::Item(command, label) => {
+                    AppendMenuW(menu, MF_STRING, command as usize, &HSTRING::from(label))
+                }
+                Entry::Note(text) => {
+                    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text))
+                }
+                Entry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+                Entry::Submenu(label, items) => CreatePopupMenu().and_then(|submenu| {
+                    for (command, label) in items {
+                        let label = HSTRING::from(label);
+                        let _ = AppendMenuW(submenu, MF_STRING, command as usize, &label);
+                    }
+                    AppendMenuW(menu, MF_POPUP, submenu.0 as usize, &HSTRING::from(label))
+                }),
             };
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(state));
-            let _ = AppendMenuW(menu, MF_STRING, RESUME, w!("Resume notifications"));
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit Heya"));
+        let _ = SetMenuDefaultItem(menu, Command::Open as u32, 0);
         // Without this the menu does not close when the user clicks elsewhere.
         let _ = SetForegroundWindow(window);
         let chosen = TrackPopupMenuEx(
@@ -538,48 +411,23 @@ fn menu(window: HWND, x: i32, y: i32) -> Option<usize> {
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         // Also destroys the submenu.
         let _ = DestroyMenu(menu);
-        usize::try_from(chosen.0)
-            .ok()
-            .filter(|&command| command != 0)
+        usize::try_from(chosen.0).ok().and_then(Command::from_id)
     }
 }
 
 /// Runs a menu command from the event loop, outside the shell's callback.
-fn act(command: usize) {
-    let now = chrono::Utc::now().timestamp();
-    match command {
-        PAUSE_HOUR => return crate::notifications::pause_until(now + 3600),
-        PAUSE_EIGHT_HOURS => return crate::notifications::pause_until(now + 8 * 3600),
-        _ => {}
-    }
-    let Some(ui) = TRAY
+fn act(command: Command) {
+    let ui = TRAY
         .try_with(|tray| {
             tray.try_borrow()
                 .ok()
                 .and_then(|tray| tray.as_ref().map(|t| t.ui.clone()))
         })
         .ok()
-        .flatten()
-    else {
-        return;
-    };
-    let _ = ui.upgrade_in_event_loop(move |ui| match command {
-        OPEN => {
-            crate::whatsapp_link::receive(&ui, None, true);
-        }
-        NOTIFICATIONS_OFF => {
-            crate::notifications::pause_until(0);
-            ui.invoke_preference_changed("notifications".into(), 0);
-        }
-        RESUME => {
-            crate::notifications::pause_until(0);
-            ui.invoke_preference_changed("notifications".into(), 1);
-        }
-        QUIT => {
-            let _ = slint::quit_event_loop();
-        }
-        _ => {}
-    });
+        .flatten();
+    if let Some(ui) = ui {
+        tray::act(&ui, command);
+    }
 }
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -614,39 +462,10 @@ pub fn remove_login_item() {
     let _ = set_login_item(RUN, None);
 }
 
-/// Keeps the Run key in line with "Start at login", from startup on, so the
-/// entry follows the program if it moves. A failure is shown in Settings.
-pub async fn keep_login_item(
-    mut preferences: tokio::sync::watch::Receiver<Preferences>,
-    ui: slint::Weak<AppWindow>,
-) {
-    let mut applied = None;
-    loop {
-        let wanted = preferences.borrow_and_update().start_at_login;
-        if applied != Some(wanted) {
-            applied = Some(wanted);
-            let result = crate::local_worker::run(move || {
-                let command = if wanted {
-                    let program = std::env::current_exe().map_err(|_| ())?;
-                    Some(format!("\"{}\" --background", program.display()))
-                } else {
-                    None
-                };
-                set_login_item(RUN, command.as_deref()).map_err(|_| ())
-            })
-            .await;
-            if !matches!(result, Ok(Ok(()))) {
-                let _ = ui.upgrade_in_event_loop(|ui| {
-                    ui.set_settings_status(
-                        "Windows could not change whether Heya starts at login.".into(),
-                    );
-                });
-            }
-        }
-        if preferences.changed().await.is_err() {
-            break;
-        }
-    }
+/// Starts `program` at login, or nothing.
+pub fn apply_login_item(program: Option<&std::path::Path>) -> Option<()> {
+    let command = program.map(|program| format!("\"{}\" --background", program.display()));
+    set_login_item(RUN, command.as_deref()).ok()
 }
 
 #[cfg(test)]

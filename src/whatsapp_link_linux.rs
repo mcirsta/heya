@@ -40,12 +40,15 @@ pub(crate) enum Start {
     Rejected,
 }
 
+/// In the `background`, at login, an open Heya is left as it is. Otherwise it
+/// receives `initial` or is brought forward.
 pub(crate) async fn start(
     initial: Option<&str>,
+    background: bool,
     callback: impl Fn(Option<String>) -> bool + Send + Sync + 'static,
 ) -> Start {
     match Builder::session() {
-        Ok(builder) => register_or_forward(builder, initial, callback).await,
+        Ok(builder) => register_or_forward(builder, initial, background, callback).await,
         Err(_) => Start::Primary(None),
     }
 }
@@ -53,6 +56,7 @@ pub(crate) async fn start(
 async fn register_or_forward(
     builder: Builder<'_>,
     initial: Option<&str>,
+    background: bool,
     callback: impl Fn(Option<String>) -> bool + Send + Sync + 'static,
 ) -> Start {
     let Ok(builder) = builder
@@ -68,6 +72,7 @@ async fn register_or_forward(
         || connection.request_name_with_flags(BUS_NAME, RequestNameFlags::DoNotQueue.into());
     match claim_name().await {
         Ok(_) => Start::Primary(Some(connection)),
+        Err(zbus::Error::NameTaken) if background && initial.is_none() => Start::Forwarded,
         Err(zbus::Error::NameTaken) => match forward(&connection, initial).await {
             Ok(()) => Start::Forwarded,
             // The existing process closed before delivery. Reclaim once if the name is free.
@@ -150,23 +155,32 @@ mod tests {
         let builder = || Builder::address(address.trim()).unwrap();
         let (inbox, mut requests) = mpsc::channel(1);
         let Start::Primary(Some(_primary)) =
-            register_or_forward(builder(), None, move |link| inbox.try_send(link).is_ok()).await
+            register_or_forward(builder(), None, false, move |link| {
+                inbox.try_send(link).is_ok()
+            })
+            .await
         else {
             panic!("Primary instance did not claim the test bus name")
         };
 
         assert!(matches!(
-            register_or_forward(builder(), None, |_| false).await,
+            register_or_forward(builder(), None, false, |_| false).await,
             Start::Forwarded
         ));
         assert_eq!(requests.try_recv().unwrap(), None);
+        // Starting at login leaves a Heya that is already open as it is.
+        assert!(matches!(
+            register_or_forward(builder(), None, true, |_| false).await,
+            Start::Forwarded
+        ));
+        assert!(requests.try_recv().is_err());
         let uri = "whatsapp://send?phone=15550000001&text=Synthetic";
         assert!(matches!(
-            register_or_forward(builder(), Some(uri), |_| false).await,
+            register_or_forward(builder(), Some(uri), false, |_| false).await,
             Start::Forwarded
         ));
         assert!(matches!(
-            register_or_forward(builder(), Some(uri), |_| false).await,
+            register_or_forward(builder(), Some(uri), false, |_| false).await,
             Start::Rejected
         ));
         assert_eq!(requests.try_recv().unwrap().as_deref(), Some(uri));

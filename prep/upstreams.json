@@ -398,6 +398,12 @@
           "sha256": "8f6f7fcb2d0ba892f514a47bbc00f05a06a545004e14cbcb9b7b50e2dd4605ff",
           "status": "local, not submitted",
           "reason": "X11 Window::fullscreen ignores WM-initiated borderless fullscreen; preserve native size/mode without application geometry heuristics or resize polling"
+        },
+        {
+          "path": "patches/winit-x11-withdraw.patch",
+          "sha256": "2382ecf8f0e897278d39ecc6c51edd04821e46c348de3162d2477152a712bea3",
+          "status": "local, not submitted",
+          "reason": "X11 Window::set_visible(false) omits the synthetic UnmapNotify of ICCCM 4.1.4, so a minimized window closed into the tray stays in the taskbar"
         }
       ]
     }

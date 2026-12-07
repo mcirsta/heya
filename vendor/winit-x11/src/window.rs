@@ -1520,6 +1520,25 @@ impl UnownedWindow {
                 .xcb_connection()
                 .unmap_window(self.xwindow)
                 .expect_then_ignore_error("Failed to call `xcb_unmap_window`");
+            // A minimized window may already be unmapped, so the WM would not
+            // notice. ICCCM 4.1.4 asks for this synthetic event as well.
+            let event = xproto::UnmapNotifyEvent {
+                response_type: xproto::UNMAP_NOTIFY_EVENT,
+                sequence: 0,
+                event: self.root,
+                window: self.xwindow,
+                from_configure: false,
+            };
+            self.xconn
+                .xcb_connection()
+                .send_event(
+                    false,
+                    self.root,
+                    xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                        | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                    event,
+                )
+                .expect_then_ignore_error("Failed to withdraw the window");
             self.xconn.flush_requests().expect("Failed to call XUnmapWindow");
             shared_state.visibility = Visibility::No;
         }

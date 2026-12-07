@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce the pinned X11 fullscreen patch from its verified registry archive."""
+"""Reproduce the pinned X11 patches from their verified registry archive."""
 import argparse
 import hashlib
 import json
@@ -32,4 +32,4 @@ with tempfile.TemporaryDirectory(prefix='heya-winit-source-') as temporary:
     for patch in pin['patches']:
         subprocess.run(['git', 'apply', '--directory=vendor/winit-x11', patch['path']],
                        cwd=root, check=True)
-print('Reproduced pinned winit-x11 sources and fullscreen patch')
+print('Reproduced pinned winit-x11 sources and patches')

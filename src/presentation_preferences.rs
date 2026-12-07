@@ -314,8 +314,8 @@ fn apply(ui: &AppWindow, preferences: &Preferences) {
     ui.set_auto_download_photos(preferences.auto_download_photos);
     ui.set_enter_sends(preferences.enter_sends);
     ui.set_show_shortcut_hint(preferences.show_shortcut_hint);
-    #[cfg(windows)]
-    crate::windows_tray::set_preferences(ui, preferences);
+    #[cfg(any(target_os = "linux", windows))]
+    crate::tray::set_preferences(ui, preferences);
 }
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -668,7 +668,11 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                     toggle(
                         "keep_running",
                         "Keep running when the window closes",
-                        "Stay in the notification area to receive messages and notifications. Quit Heya from its icon there.",
+                        if cfg!(windows) {
+                            "Stay in the notification area to receive messages and notifications. Quit Heya from its icon there."
+                        } else {
+                            "Stay in the system tray to receive messages. Quit Heya from its icon there. On a desktop without a tray, closing quits Heya."
+                        },
                         p.keep_running,
                     )
                 } else {
@@ -677,12 +681,16 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                         "Continue in the tray; closing the window currently quits Heya.",
                     )
                 },
-                // The demo never changes how Windows starts programs.
+                // The demo never changes which programs start at login.
                 if preferences::TRAY && !ui.get_demo_mode() {
                     toggle(
                         "start_at_login",
                         "Start at login",
-                        "Start Heya when you sign in, in the notification area if it keeps running.",
+                        if cfg!(windows) {
+                            "Start Heya when you sign in, in the notification area if it keeps running."
+                        } else {
+                            "Start Heya when you sign in, in the system tray if it keeps running."
+                        },
                         p.start_at_login,
                     )
                 } else {

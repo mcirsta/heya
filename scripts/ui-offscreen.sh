@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 {--screenshot|--framebuffer} /tmp/heya.png [--size WIDTHxHEIGHT] [--light|--dark] [--demo-chat ID] [--click XxY (framebuffer only)] [--hover XxY (framebuffer only)] [--type TEXT (framebuffer only)] [--key KEY (framebuffer only)] | --ui-benchmark | --call-audio-check | --video-check | --window-state-check | --wayland-window-state-check | --wheel-check | --close-check | --startup-check | --clipboard-check | --wayland-clipboard-check | --wayland-drop-check | --clipboard-ui-check OUTPUT_PREFIX | --storage-check OUTPUT_PREFIX" >&2
+    echo "Usage: $0 {--screenshot|--framebuffer} /tmp/heya.png [--size WIDTHxHEIGHT] [--light|--dark] [--demo-chat ID] [--click XxY (framebuffer only)] [--hover XxY (framebuffer only)] [--type TEXT (framebuffer only)] [--key KEY (framebuffer only)] | --ui-benchmark | --call-audio-check | --video-check | --window-state-check | --wayland-window-state-check | --tray-check | --wayland-tray-check | --wheel-check | --close-check | --startup-check | --clipboard-check | --wayland-clipboard-check | --wayland-drop-check | --clipboard-ui-check OUTPUT_PREFIX | --storage-check OUTPUT_PREFIX" >&2
     exit 2
 }
 
@@ -58,7 +58,7 @@ case "${1:-}" in
         [[ $# == 2 && -n "$2" ]] || usage
         heya_args+=("$2")
         ;;
-    --call-audio-check|--video-check|--ui-benchmark|--wheel-check|--close-check|--startup-check|--clipboard-check|--wayland-clipboard-check|--wayland-drop-check|--window-state-check|--wayland-window-state-check)
+    --call-audio-check|--video-check|--ui-benchmark|--wheel-check|--close-check|--startup-check|--clipboard-check|--wayland-clipboard-check|--wayland-drop-check|--window-state-check|--wayland-window-state-check|--tray-check|--wayland-tray-check)
         [[ $# == 1 ]] || usage
         ;;
     *)
@@ -67,9 +67,9 @@ case "${1:-}" in
 esac
 
 heya_display_tools=(Xvfb xvfb-run xauth)
-if [[ "${heya_args[0]}" == --window-state-check ]]; then
+if [[ "${heya_args[0]}" == --window-state-check || "${heya_args[0]}" == --tray-check ]]; then
     heya_display_tools=(kwin_wayland Xwayland dbus-run-session qdbus6 python3)
-elif [[ "${heya_args[0]}" == --wayland-window-state-check ]]; then
+elif [[ "${heya_args[0]}" == --wayland-window-state-check || "${heya_args[0]}" == --wayland-tray-check ]]; then
     heya_display_tools=(kwin_wayland dbus-run-session qdbus6 python3)
 elif [[ "${heya_args[0]}" == --wayland-drop-check ]]; then
     heya_display_tools=(kwin_wayland dbus-run-session qdbus6 wayland-scanner pkg-config cc c++)
@@ -250,7 +250,7 @@ heya_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/heya-offscreen.XXXXXXXX")
 trap 'rm -rf -- "$heya_test_dir"' EXIT
 mkdir -m 700 "$heya_test_dir/runtime" "$heya_test_dir/config" "$heya_test_dir/data" "$heya_test_dir/cache"
 
-if [[ "${heya_args[0]}" == --wayland-clipboard-check || "${heya_args[0]}" == --wayland-drop-check || "${heya_args[0]}" == --wayland-window-state-check || "${heya_args[0]}" == --window-state-check ]]; then
+if [[ "${heya_args[0]}" == --wayland-clipboard-check || "${heya_args[0]}" == --wayland-drop-check || "${heya_args[0]}" == --wayland-window-state-check || "${heya_args[0]}" == --window-state-check || "${heya_args[0]}" == --tray-check || "${heya_args[0]}" == --wayland-tray-check ]]; then
     heya_wayland_script=clipboard-wayland-check.sh
     if [[ "${heya_args[0]}" == --wayland-drop-check ]]; then heya_wayland_script=wayland-drop-check.sh; fi
     # No desktop-service autostart: a headless compositor needs neither portals
@@ -267,10 +267,17 @@ XML
     if [[ "${heya_args[0]}" == --wayland-window-state-check ]]; then
         heya_command=(python3 "$heya_root/scripts/window-state-check.py" "$heya_binary" wayland)
     fi
-    if [[ "${heya_args[0]}" != --window-state-check && "${heya_args[0]}" != --wayland-window-state-check ]]; then
+    heya_timeout=90s
+    if [[ "${heya_args[0]}" == --tray-check || "${heya_args[0]}" == --wayland-tray-check ]]; then
+        # Includes two waits for a tray that never comes back.
+        heya_timeout=240s
+        heya_protocol=x11
+        if [[ "${heya_args[0]}" == --wayland-tray-check ]]; then heya_protocol=wayland; fi
+        heya_command=(python3 "$heya_root/scripts/tray-check.py" "$heya_binary" "$heya_protocol")
+    elif [[ "${heya_args[0]}" != --window-state-check && "${heya_args[0]}" != --wayland-window-state-check ]]; then
         heya_command=(bash "$heya_root/scripts/$heya_wayland_script" "$heya_binary" "$heya_root")
     fi
-    timeout --signal=TERM --kill-after=5s 90s env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u XAUTHORITY \
+    timeout --signal=TERM --kill-after=5s "$heya_timeout" env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u XAUTHORITY \
         -u DBUS_SESSION_BUS_ADDRESS -u SESSION_MANAGER -u AT_SPI_BUS_ADDRESS \
         XDG_RUNTIME_DIR="$heya_test_dir/runtime" XDG_CONFIG_HOME="$heya_test_dir/config" \
         XDG_DATA_HOME="$heya_test_dir/data" XDG_CACHE_HOME="$heya_test_dir/cache" \

@@ -44,6 +44,10 @@ mod gstreamer_call_video;
 mod gstreamer_memory;
 #[cfg(all(target_os = "linux", feature = "media-gstreamer"))]
 mod gstreamer_video;
+#[cfg(target_os = "linux")]
+mod linux_login;
+#[cfg(target_os = "linux")]
+mod linux_tray;
 mod live_presentation;
 mod local_worker;
 mod location_maps;
@@ -160,10 +164,14 @@ mod storage;
 mod taskbar_badge;
 #[cfg(unix)]
 mod termination;
+#[cfg(any(target_os = "linux", windows))]
+mod tray;
 mod video;
 mod video_process;
 mod voice;
 mod voice_recorder;
+#[cfg(target_os = "linux")]
+mod wayland_activation;
 mod whatsapp_link;
 mod window_state;
 #[cfg(windows)]
@@ -238,7 +246,7 @@ fn options_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options
             }
             "--demo" => options.demo = true,
             "--offline" => options.offline = true,
-            "--background" if cfg!(windows) => options.background = true,
+            "--background" if preferences::TRAY => options.background = true,
             "--light" => options.theme = Some("Light".into()),
             "--dark" => options.theme = Some("Dark".into()),
             "--ui-benchmark" => options.ui_benchmark = true,
@@ -467,7 +475,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
         let (incoming, receiver) = tokio::sync::mpsc::channel(8);
         let deliver = move |link| incoming.try_send(link).is_ok();
         #[cfg(target_os = "linux")]
-        let started = runtime.block_on(start(options.link.as_deref(), deliver));
+        let started = runtime.block_on(start(options.link.as_deref(), options.background, deliver));
         #[cfg(windows)]
         let started = start(options.link.as_deref(), deliver);
         match started {
@@ -639,13 +647,29 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     // Started at login while Heya keeps running: only its notification-area
     // icon appears until the user opens the window.
     #[cfg(windows)]
-    let start_hidden = options.background && !options.demo && windows_tray::is_shown();
-    #[cfg(not(windows))]
+    let start_hidden = options.background && !options.demo && tray::is_shown();
+    // The tray may still be starting; without one, the window appears later.
+    #[cfg(target_os = "linux")]
+    let start_hidden =
+        options.background && !options.demo && current_preferences.borrow().keep_running;
+    #[cfg(not(any(target_os = "linux", windows)))]
     let start_hidden = options.background;
-    #[cfg(windows)]
+    // Automated runs never put an icon on a desktop.
+    #[cfg(target_os = "linux")]
+    let tray_task = (options.screenshot.is_none()
+        && !options.ui_benchmark
+        && !options.startup_check)
+        .then(|| {
+            if options.demo {
+                tray::set_connection(tray::Connection::Connected);
+            }
+            linux_tray::attach_window(window_state.clone());
+            runtime.spawn(linux_tray::run(ui.as_weak()))
+        });
+    #[cfg(any(target_os = "linux", windows))]
     {
         if !options.demo {
-            runtime.spawn(windows_tray::keep_login_item(
+            runtime.spawn(tray::keep_login_item(
                 current_preferences.clone(),
                 ui.as_weak(),
             ));
@@ -654,10 +678,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
         // the event loop, which runs until told to quit, ends.
         let weak = ui.as_weak();
         ui.window().on_close_requested(move || {
-            if !weak
-                .upgrade()
-                .is_some_and(|ui| windows_tray::window_closed(&ui))
-            {
+            if !weak.upgrade().is_some_and(|ui| tray::window_closed(&ui)) {
                 let _ = slint::quit_event_loop();
             }
             slint::CloseRequestResponse::HideWindow
@@ -669,6 +690,8 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
             let window_state = window_state.clone();
             windows_tray::start_hidden(move |ui| window_state.shown(ui));
         }
+        #[cfg(target_os = "linux")]
+        linux_tray::start_hidden();
     } else {
         #[cfg(not(target_os = "macos"))]
         startup::gui_step(trace, "window_show", options.software_rendering, || {
@@ -738,15 +761,15 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     trace.record("event_loop", "enter");
     let result = if termination.load(std::sync::atomic::Ordering::SeqCst) {
         Ok(())
-    } else if cfg!(windows) {
+    } else if cfg!(any(target_os = "linux", windows)) {
         // A hidden window does not end the loop: the close handler or the
         // tray icon's Quit does.
         slint::run_event_loop_until_quit()
     } else {
         slint::run_event_loop()
     };
-    #[cfg(windows)]
-    windows_tray::remove();
+    #[cfg(any(target_os = "linux", windows))]
+    tray::remove();
     #[cfg(any(target_os = "linux", windows))]
     if let Some(task) = link_task {
         task.abort();
@@ -768,6 +791,11 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     let hidden = ui.hide();
     drop(ui); // Releases all command senders before joining the service.
     runtime.block_on(async {
+        // Closes its connection, which takes the icon away at once.
+        #[cfg(target_os = "linux")]
+        if let Some(task) = tray_task {
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
         if let Some(save) = window_save
             && !matches!(tokio::time::timeout(Duration::from_secs(5), save).await, Ok(Ok(Ok(()))))
         {

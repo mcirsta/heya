@@ -568,13 +568,15 @@ This pre-release storage change requires QR pairing again. The former `default`
 profile and its `session-v1`/`archive-v1` keyring entries remain untouched; there
 is no migration and the new app does not read them.
 
-Closing the window quits Heya: queued drafts/settings are saved, audio work is
+Quitting Heya takes the same steps however it is asked: queued drafts/settings are saved, audio work is
 cancelled, active file exports are cancelled, and the SDK flushes before the session lock is released. Published
 audio, download and upload sources are cleared before waiting for SDK ownership to end; retaining
 the audio channel value previously caused a 15-second cleanup timeout after closing.
-On Windows, "Keep running when the window closes" instead hides the window and
-leaves Heya in the notification area until Quit in its icon's menu
-(docs/windows.md); elsewhere there is no background mode. Cleanup failures now log a fixed stage or
+On Windows and Linux, "Keep running when the window closes", on by default,
+hides the window and leaves Heya in the notification area or system tray until
+Quit in its icon's menu ([Windows](docs/windows.md), [Linux](docs/linux-tray.md)).
+With it off, on a Linux desktop without a tray, and on macOS, closing the window
+quits Heya. Cleanup failures now log a fixed stage or
 persistence flags without account identifiers.
 
 The main window remembers its normal size, maximized state and fullscreen state.

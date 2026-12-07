@@ -279,7 +279,15 @@ Xwayland restart regression in `scripts/window-state-check.py` reproduces the
 incorrect stored normal bounds before this patch; Wayland uses its unchanged
 native backend.
 
-Reproduce from the pinned registry archive (URL/checksums also in
+[winit-x11-withdraw.patch](winit-x11-withdraw.patch) applies on top, to the same
+backend and with the same status. `Window::set_visible(false)` only unmaps the
+window. A minimized window may already be unmapped, so the window manager sees
+nothing and keeps it in the taskbar. The patch also sends the synthetic
+`UnmapNotify` that ICCCM 4.1.4 asks for, as `XWithdrawWindow` does.
+`scripts/ui-offscreen.sh --tray-check` closes a minimized window into the tray
+and fails without it.
+
+Reproduce both from the pinned registry archive (URL/checksums also in
 `prep/upstreams.json`):
 
 ```sh
@@ -289,5 +297,5 @@ HEYA_TEST_RENDERER=winit-skia-opengl scripts/ui-offscreen.sh --window-state-chec
 ```
 
 The source snapshot contains only the normalized manifest, source, README and
-license. No build outputs or registry cache metadata are vendored. This small
-backend fix is kept separate from Heya's persistence logic for upstream review.
+license. No build outputs or registry cache metadata are vendored. These small
+backend fixes are kept separate from Heya's persistence logic for upstream review.
