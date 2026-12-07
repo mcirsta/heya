@@ -10,7 +10,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / '.references/whatsapp-rust'
 DEST = ROOT / 'vendor/wacore'
-REV = 'c163ae29bb80c3e063564aa8864852ced2d66196'
+REV = '6221c0b6f09dc714efb07341699acead31215775'
 URL = 'https://github.com/oxidezap/whatsapp-rust'
 assert subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text=True).strip() == REV
 assert not subprocess.check_output(['git', '-C', str(SOURCE), 'diff', 'HEAD', '--', 'wacore', 'Cargo.toml'])

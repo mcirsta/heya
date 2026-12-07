@@ -1,7 +1,7 @@
 # Protocol patches queued for upstream
 
 Runtime SDK base: `oxidezap/whatsapp-rust` at
-`c163ae29bb80c3e063564aa8864852ced2d66196`. The reference checkout is unchanged.
+`6221c0b6f09dc714efb07341699acead31215775`. The reference checkout is unchanged.
 
 | Patch | API gap | Scope | Upstream status |
 | --- | --- | --- | --- |
@@ -11,7 +11,6 @@ Runtime SDK base: `oxidezap/whatsapp-rust` at
 | [video-preview-core.patch](video-preview-core.patch) | Video posters have their own thumbnail crypto type; prefix decoding isn't a full authenticated download. | Adds `VideoThumbnail`, explicitly preview-only block decoding and crypto regressions to `wacore`. | Local; not submitted. |
 | [video-preview-client.patch](video-preview-client.patch) | No public bounded initial-video download helper. | Adds `Client::download_video_preview_to_writer`, using existing route refresh/host retry, strict range/read caps, cancellation-aware writers and synthetic HTTP tests. | Local; not submitted. |
 | [call-log-writer.patch](call-log-writer.patch) | The SDK reads `call_log` app-state mutations but cannot write one. The registry schema declares only the `call_log` literal, so `send_app_state_action` would put every call on one index, and the raw-index writer is crate-private. | Adds `Client::send_call_log`, which writes WA Web's `["call_log", creator, callId, fromMe]` index and a `callLogAction` value, with a wire-capture round trip through the existing reader. | Local; not submitted. Live interoperability still to verify. |
-| [labels-test-snapshot.patch](labels-test-snapshot.patch) | The base revision's own `features::labels` test module does not compile: `snapshot` now takes a boxed value. | Adds one `.into()` in test code so the vendored SDK tests build. No runtime change. | Local; not submitted. Remove when upstream fixes it. |
 
 The video preview client extension vendors the same pinned SDK's root library in
 `vendor/whatsapp-rust`; its only runtime source changes are `src/download.rs` and

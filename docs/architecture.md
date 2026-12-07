@@ -570,7 +570,7 @@ packaging or codec availability. Track the actual codec-plugin licenses shipped.
 
 The protocol library is unofficial and may break when the service changes.
 Keep the dependency pin, an adapter test suite and a deliberate update process.
-Its [upstream notice](https://github.com/oxidezap/whatsapp-rust/blob/c163ae29bb80c3e063564aa8864852ced2d66196/README.md)
+Its [upstream notice](https://github.com/oxidezap/whatsapp-rust/blob/6221c0b6f09dc714efb07341699acead31215775/README.md)
 also notes possible account restrictions; include concise, accurate onboarding
 information when a user chooses to link an account.
 

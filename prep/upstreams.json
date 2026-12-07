@@ -9,7 +9,7 @@
   "sources": {
     "whatsapp-rust": {
       "repository": "https://github.com/oxidezap/whatsapp-rust",
-      "revision": "c163ae29bb80c3e063564aa8864852ced2d66196",
+      "revision": "6221c0b6f09dc714efb07341699acead31215775",
       "package_version": "0.8.0",
       "role": "protocol dependency, consumed unchanged through a Heya adapter where possible",
       "license": "MIT",
@@ -70,14 +70,6 @@
           "vendored_path": "vendor/whatsapp-rust",
           "status": "local, not submitted",
           "reason": "Public creation send accepting caller-owned SendOptions while returning the actual PN/LID sender required for poll vote encryption"
-        },
-        {
-          "path": "patches/labels-test-snapshot.patch",
-          "sha256": "4640b1ef94eda741b30bd5d7ca8b116b93b59c3123b4da148d4ea38fca39c418",
-          "crate": "whatsapp-rust",
-          "vendored_path": "vendor/whatsapp-rust",
-          "status": "local, not submitted",
-          "reason": "Upstream labels test module does not compile at this revision; test code only"
         }
       ],
       "video_preview_reference": {

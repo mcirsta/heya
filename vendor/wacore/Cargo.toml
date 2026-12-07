@@ -97,13 +97,13 @@ thiserror = { version = "2.0.19" }
 # Parse media references without losing signed query parameters or the route origin.
 fluent-uri = { version = "0.4.1", default-features = false, features = ["alloc"] }
 tracing = { version = "0.1", default-features = false, features = ["attributes"], optional = true }
-wacore-appstate = { default-features = false, version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
-wacore-binary = { default-features = false, version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196", features = ["serde"] }
+wacore-appstate = { default-features = false, version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "6221c0b6f09dc714efb07341699acead31215775" }
+wacore-binary = { default-features = false, version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "6221c0b6f09dc714efb07341699acead31215775", features = ["serde"] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
-wacore-derive = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
-wacore-libsignal = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
-wacore-noise = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
-waproto = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+wacore-derive = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "6221c0b6f09dc714efb07341699acead31215775" }
+wacore-libsignal = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "6221c0b6f09dc714efb07341699acead31215775" }
+wacore-noise = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "6221c0b6f09dc714efb07341699acead31215775" }
+waproto = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "6221c0b6f09dc714efb07341699acead31215775" }
 zerocopy = { version = "0.8.55", default-features = false, features = ["derive"], optional = true }
 
 [dev-dependencies]

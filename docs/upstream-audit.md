@@ -7,7 +7,7 @@ record is [upstreams.json](../prep/upstreams.json).
 | Project | Reference | Finding |
 | --- | --- | --- |
 | whatsapp-rust (as audited) | [`0dc38af`](https://github.com/oxidezap/whatsapp-rust/tree/0dc38af07632f48f0cf6c66df285f1643fc22b95) | Package 0.7.0; workspace Rust floor 1.94. Native features can be selected explicitly. |
-| whatsapp-rust (in use since 7 December 2026) | [`c163ae2`](https://github.com/oxidezap/whatsapp-rust/tree/c163ae29bb80c3e063564aa8864852ced2d66196) | Package 0.8.0; workspace Rust floor 1.95. Typed errors replace `anyhow`, `Timestamp` replaces `chrono`, and the TLS provider is an explicit feature (`ring`). The links below still show the audited revision. |
+| whatsapp-rust (in use since 7 December 2026) | [`6221c0b`](https://github.com/oxidezap/whatsapp-rust/tree/6221c0b6f09dc714efb07341699acead31215775) | Package 0.8.0; workspace Rust floor 1.95. Typed errors replace `anyhow`, `Timestamp` replaces `chrono`, and the TLS provider is an explicit feature (`ring`). The links below still show the audited revision. |
 | ZapFast | [`c73ce57`](https://github.com/crmne/zapfast/tree/c73ce57522d28eff4da1a5cc9e3b6de0f27b0de0) | Package 0.19.0, development HEAD; Rust floor 1.98. Already uses whatsapp-rust. |
 | Slint | [`1.19.0 development / a5a124b`](https://github.com/slint-ui/slint/tree/a5a124bf80961966e875dc91d8d04271ec5885d8) | Pinned winit 0.31 branch for native Wayland drops. Native accessibility bridge disabled upstream. All Slint crates use the same revision. |
 
