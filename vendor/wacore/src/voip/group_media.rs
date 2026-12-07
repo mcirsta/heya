@@ -104,6 +104,7 @@ pub struct ParticipantVideo {
     pub header: RtpHeader,
     pub access_units: Vec<(u32, Vec<u8>)>,
     pub(crate) orientations: Vec<Option<u8>>,
+    pub(crate) payload_len: usize,
 }
 
 struct ParticipantReceiver {
@@ -204,6 +205,34 @@ impl GroupMediaRegistry {
             .insert(receiver.participant_id.clone(), receiver);
         self.rebuild_routes()?;
         Ok(())
+    }
+
+    pub(crate) fn signaling_orientation_changed(
+        &mut self,
+        participant: &Jid,
+        orientation: u8,
+        orientations: &HashMap<Jid, u8>,
+    ) {
+        for receiver in self.receivers.values_mut() {
+            let old = orientations
+                .get(&receiver.device_jid)
+                .or_else(|| orientations.get(&receiver.user_jid))
+                .copied()
+                .unwrap_or_default();
+            let new = if receiver.device_jid == *participant
+                || (receiver.user_jid == *participant
+                    && !orientations.contains_key(&receiver.device_jid))
+            {
+                orientation
+            } else {
+                old
+            };
+            if old != new
+                && let Some(video) = receiver.video.as_mut()
+            {
+                video.clear_frame_orientation();
+            }
+        }
     }
 
     pub fn roster_transaction(&self) -> Option<u32> {
@@ -458,6 +487,22 @@ impl GroupMediaRegistry {
         })
     }
 
+    /// Only authenticated RTP establishes a video source; roster mode and sender reports do not.
+    pub(crate) fn video_streams(&self) -> Vec<(String, u32)> {
+        let mut streams: Vec<_> = self
+            .video_routes
+            .iter()
+            .filter(|(_, id)| {
+                self.receivers.get(*id).is_some_and(|r| {
+                    r.video_enabled && r.video.as_ref().is_some_and(|v| v.inbound_ssrc().is_some())
+                })
+            })
+            .map(|(ssrc, id)| (id.clone(), *ssrc))
+            .collect();
+        streams.sort_unstable_by_key(|(_, ssrc)| *ssrc);
+        streams
+    }
+
     pub fn unprotect_video(&mut self, packet: &[u8]) -> Option<ParticipantVideo> {
         let ssrc = parse_rtp_header(packet)?.ssrc;
         let participant_id = self.video_routes.get(&ssrc)?.clone();
@@ -465,7 +510,11 @@ impl GroupMediaRegistry {
         if !receiver.video_enabled {
             return None;
         }
-        let (header, access_units) = receiver.video.as_mut()?.unprotect_video_packet(packet)?;
+        let (header, access_units, _, payload_len) = receiver
+            .video
+            .as_mut()?
+            .unprotect_video_packet_split(packet)
+            .ok()?;
         let (access_units, orientations) = access_units
             .into_iter()
             .map(|(timestamp, data, orientation)| ((timestamp, data), orientation))
@@ -478,6 +527,7 @@ impl GroupMediaRegistry {
             header,
             access_units,
             orientations,
+            payload_len,
         })
     }
 
@@ -747,8 +797,15 @@ impl GroupMediaRegistry {
         if update.call_id != self.call_id || update.call_creator != self.call_creator {
             return Err(GroupMediaError::IdentityMismatch);
         }
-        if update.transaction_id == 0
-            || update.participants.len() > GROUP_CALL_MAX_PARTICIPANTS
+        // Transaction zero is the offer ack's partial roster: no roster transaction has been
+        // ordered, and media startup is where the registry holds no roster either — the same
+        // boundary the control plane draws when it admits that ack. A replay of that same roster
+        // (media startup configures the engine with it, then queues the committed snapshot once
+        // more) must not be refused here: the stale check below reports it `Stale` without
+        // touching state, since zero cannot exceed any roster transaction and can therefore
+        // never replace one. Refusing it instead would publish a rejection for a roster this
+        // registry already accepted.
+        if update.participants.len() > GROUP_CALL_MAX_PARTICIPANTS
             || !matches!(update.media.as_str(), "audio" | "video")
         {
             return Err(GroupMediaError::InvalidSnapshot);
@@ -805,6 +862,7 @@ mod tests {
             pn: None,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: Jid::new(user, Server::Lid).with_device(device),
                 platform: None,
@@ -1086,6 +1144,43 @@ mod tests {
                 "{route} route collision must preserve the active roster"
             );
         }
+    }
+
+    /// The offer ack's partial roster carries transaction zero, and media startup is where the
+    /// registry holds no roster yet: it is admitted exactly there. Startup then queues that same
+    /// committed roster once more, which must be ignored as a replay — stale, not a rejection of
+    /// a roster this registry already accepted — and zero must never displace an ordered roster.
+    #[test]
+    fn a_transaction_zero_roster_is_admitted_only_as_the_first() {
+        let mut registry = registry();
+        let partial = update(0, vec![device("100001", 1, 1)]);
+        assert_eq!(
+            registry.apply_group_update(&partial),
+            Ok(GroupRosterApply::Applied),
+            "the ack's partial roster is the registry's first roster"
+        );
+        assert_eq!(registry.roster_transaction(), Some(0));
+
+        assert_eq!(
+            registry.apply_group_update(&partial),
+            Ok(GroupRosterApply::Stale),
+            "the startup replay of the accepted roster is stale, not a rejection event"
+        );
+        assert_eq!(registry.roster_transaction(), Some(0));
+
+        assert_eq!(
+            registry.apply_group_update(&update(1, vec![device("100001", 1, 1)])),
+            Ok(GroupRosterApply::Applied),
+            "the first ordered roster still advances it"
+        );
+        assert_eq!(registry.roster_transaction(), Some(1));
+
+        assert_eq!(
+            registry.apply_group_update(&partial),
+            Ok(GroupRosterApply::Stale),
+            "a zero-transaction roster can never replace an ordered one"
+        );
+        assert_eq!(registry.roster_transaction(), Some(1));
     }
 
     #[test]

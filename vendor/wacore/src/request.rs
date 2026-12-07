@@ -1,3 +1,5 @@
+pub mod pending;
+
 use crate::WireEnum;
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -79,16 +81,16 @@ impl<'a> InfoQuery<'a> {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum IqError {
     #[error("IQ request timed out")]
     Timeout,
     #[error("client is not connected")]
     NotConnected,
-    #[error("received disconnect node during IQ wait: {0:?}")]
+    #[error("received disconnect node during IQ wait: {}", wacore_binary::diagnostics::NodeSummary::from(.0.as_ref()))]
     Disconnected(Box<Node>),
-    #[error("received a server error response: code={code}, text='{text}'")]
+    #[error("received a server error response: code={code}, text={}, class={:?}, backoff={backoff:?}", wacore_binary::diagnostics::ProtocolText::new(.text), .error_type.as_deref().map(wacore_binary::diagnostics::ProtocolText::new))]
     ServerError {
         code: u16,
         text: String,
@@ -98,10 +100,53 @@ pub enum IqError {
         /// WA Web honors this (`setProtocolBackoffMs`) before retrying throttled IQs.
         backoff: Option<u32>,
     },
-    #[error("received unexpected IQ response type: {got:?}")]
+    #[error("received unexpected IQ response type: {:?}", .got.as_deref().map(wacore_binary::diagnostics::ProtocolText::new))]
     UnexpectedResponseType { got: Option<String> },
     #[error("internal channel closed unexpectedly")]
     InternalChannelClosed,
+}
+
+// The disconnect stanza stays on the public error for programmatic handling,
+// but IQ failures are routinely formatted by callers' warning/error logs.
+impl std::fmt::Debug for IqError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("Timeout"),
+            Self::NotConnected => f.write_str("NotConnected"),
+            Self::InternalChannelClosed => f.write_str("InternalChannelClosed"),
+            Self::Disconnected(node) => f
+                .debug_tuple("Disconnected")
+                .field(&wacore_binary::diagnostics::NodeSummary::from(
+                    node.as_ref(),
+                ))
+                .finish(),
+            Self::UnexpectedResponseType { got } => f
+                .debug_struct("UnexpectedResponseType")
+                .field(
+                    "got",
+                    &got.as_deref()
+                        .map(wacore_binary::diagnostics::ProtocolText::new),
+                )
+                .finish(),
+            Self::ServerError {
+                code,
+                text,
+                error_type,
+                backoff,
+            } => f
+                .debug_struct("ServerError")
+                .field("code", code)
+                .field("text", &wacore_binary::diagnostics::ProtocolText::new(text))
+                .field(
+                    "error_type",
+                    &error_type
+                        .as_deref()
+                        .map(wacore_binary::diagnostics::ProtocolText::new),
+                )
+                .field("backoff", backoff)
+                .finish(),
+        }
+    }
 }
 
 impl IqError {
@@ -132,14 +177,9 @@ impl IqError {
     }
 }
 
-/// Lightweight server error that can be embedded in `anyhow::Error` and
-/// downcast from any crate. Used as a shared type across crate boundaries
-/// when `wacore::request::IqError` isn't directly available (e.g., errors
-/// originating from the high-level crate's own `IqError`).
-///
-/// To check a specific code: `err.downcast_ref::<ServerErrorCode>().is_some_and(|e| e.code == 406)`
-#[derive(Debug, Clone, Error)]
-#[error("server error: code={code}, text='{text}'")]
+/// Server rejection shared across crate boundaries.
+#[derive(Clone, Error)]
+#[error("server error: code={code}, text={}, class={:?}, backoff={backoff:?}", wacore_binary::diagnostics::ProtocolText::new(.text), .error_type.as_deref().map(wacore_binary::diagnostics::ProtocolText::new))]
 pub struct ServerErrorCode {
     pub code: u16,
     pub text: String,
@@ -148,10 +188,34 @@ pub struct ServerErrorCode {
     /// Server-directed retry delay in seconds from the `backoff` attr; `None` if absent.
     pub backoff: Option<u32>,
 }
+impl std::fmt::Debug for ServerErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerErrorCode")
+            .field("code", &self.code)
+            .field(
+                "text",
+                &wacore_binary::diagnostics::ProtocolText::new(&self.text),
+            )
+            .field(
+                "error_type",
+                &self
+                    .error_type
+                    .as_deref()
+                    .map(wacore_binary::diagnostics::ProtocolText::new),
+            )
+            .field("backoff", &self.backoff)
+            .finish()
+    }
+}
 
 impl ServerErrorCode {
-    pub fn from_anyhow(err: &anyhow::Error) -> Option<&Self> {
-        err.chain().find_map(|cause| cause.downcast_ref::<Self>())
+    pub fn find<'a>(mut error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
+        loop {
+            if let Some(server) = error.downcast_ref::<Self>() {
+                return Some(server);
+            }
+            error = error.source()?;
+        }
     }
 }
 
@@ -180,11 +244,13 @@ impl RequestUtils {
 
     pub fn generate_request_id(&self) -> String {
         let count = self.id_counter.fetch_add(1, Ordering::Relaxed);
-        format!(
-            "{unique_id}-{count}",
-            unique_id = self.unique_id,
-            count = count
-        )
+        let mut buffer = itoa::Buffer::new();
+        let count = buffer.format(count);
+        let mut id = String::with_capacity(self.unique_id.len() + 1 + count.len());
+        id.push_str(&self.unique_id);
+        id.push('-');
+        id.push_str(count);
+        id
     }
 
     pub fn generate_message_id(&self, user_jid: Option<&Jid>) -> String {
@@ -203,6 +269,21 @@ impl RequestUtils {
     /// `RequestUtils` (and clone the unique id inside it) just to name a
     /// message.
     pub fn message_id_at(user_jid: Option<&Jid>, unix_secs: u64) -> String {
+        String::from_utf8(Self::message_id_bytes(user_jid, unix_secs).to_vec())
+            .expect("generated message IDs contain only ASCII")
+    }
+
+    /// Generate a typed message ID without an intermediate `String`.
+    pub fn typed_message_id_at(
+        user_jid: Option<&Jid>,
+        unix_secs: u64,
+    ) -> crate::types::message_ref::MessageId {
+        let bytes = Self::message_id_bytes(user_jid, unix_secs);
+        let id = std::str::from_utf8(&bytes).expect("generated message IDs contain only ASCII");
+        crate::types::message_ref::MessageId::new(id).expect("generated message IDs are nonempty")
+    }
+
+    fn message_id_bytes(user_jid: Option<&Jid>, unix_secs: u64) -> [u8; 22] {
         // Fed straight into the digest instead of through a staging Vec: this
         // runs once per outgoing message and the input is never needed as a
         // contiguous buffer.
@@ -224,21 +305,23 @@ impl RequestUtils {
         const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
         let hash = hasher.finalize();
-        let truncated = &hash[..9];
-
-        // WA Web message IDs are "3EB0" + 18 hex chars (9-byte truncated hash)
-        let mut id = String::with_capacity(22);
-        id.push_str("3EB0");
-        for &b in truncated {
-            id.push(HEX_UPPER[(b >> 4) as usize] as char);
-            id.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        // WA Web message IDs are "3EB0" + 18 hex chars (9-byte truncated hash).
+        let mut id = *b"3EB0000000000000000000";
+        let (hex_pairs, _) = id[4..].as_chunks_mut::<2>();
+        for (&byte, pair) in hash.iter().zip(hex_pairs) {
+            pair[0] = HEX_UPPER[(byte >> 4) as usize];
+            pair[1] = HEX_UPPER[(byte & 0x0f) as usize];
         }
         id
     }
 
     pub fn build_iq_node(&self, query: InfoQuery<'_>, req_id: Option<String>) -> Node {
         let id = req_id.unwrap_or_else(|| self.generate_request_id());
+        Self::build_iq_node_with_id(query, id.into())
+    }
 
+    /// Build an IQ stanza with the selected ID.
+    pub fn build_iq_node_with_id(query: InfoQuery<'_>, id: wacore_binary::CompactString) -> Node {
         let mut builder = NodeBuilder::new("iq")
             .attr("id", id)
             .attr("xmlns", query.namespace)
@@ -255,16 +338,20 @@ impl RequestUtils {
     }
 
     pub fn parse_iq_response(&self, response_node: &NodeRef<'_>) -> Result<(), IqError> {
+        Self::parse_iq_response_node(response_node)
+    }
+
+    /// Validate an IQ response envelope without request ID generator state.
+    pub fn parse_iq_response_node(response_node: &NodeRef<'_>) -> Result<(), IqError> {
         if response_node.tag == "stream:error" || response_node.tag == "xmlstreamend" {
             return Err(IqError::Disconnected(Box::new(response_node.to_owned())));
         }
 
-        let response_type = response_node.get_attr("type");
-
-        if response_type
-            .as_ref()
-            .is_some_and(|res_type| res_type.as_str() == "error")
-        {
+        let response_type = response_node.get_attr("type").map(|value| value.as_str());
+        if response_type.as_deref() == Some("result") {
+            return Ok(());
+        }
+        if response_type.as_deref() == Some("error") {
             let error_child = response_node.get_optional_child_by_tag(&["error"]);
             if let Some(error_node) = error_child {
                 let mut parser = error_node.attrs();
@@ -298,12 +385,9 @@ impl RequestUtils {
             });
         }
 
-        let got = response_type.map(|res_type| res_type.to_string());
-        if got.as_deref() != Some("result") {
-            return Err(IqError::UnexpectedResponseType { got });
-        }
-
-        Ok(())
+        Err(IqError::UnexpectedResponseType {
+            got: response_type.map(std::borrow::Cow::into_owned),
+        })
     }
 }
 

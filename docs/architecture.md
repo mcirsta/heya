@@ -162,8 +162,8 @@ Read-only metadata does not create visible sidebar chats. The previous schema's
 counts are retained at migration until synchronized state repairs them.
 
 The existing app-state worker now coalesces read updates as well as contacts.
-A first upgrade or unclean session requests `RegularLow` and `CriticalUnblockLow`
-snapshots through the unchanged SDK. Failed/incomplete recovery retains saved
+A first upgrade or unclean session requests each collection's snapshot through
+the unchanged SDK. Failed/incomplete recovery retains saved
 state and retries; missing ranges are not replaced with receipt timestamps.
 Clean checkpoints follow archive writes and the SDK shutdown fence; queued or
 failed receipt work leaves read recovery dirty. Opening a chat still marks it read
@@ -204,12 +204,27 @@ on blocking workers; no contact callback performs I/O or posts individual UI
 jobs. Before starting the SDK, the archive records dirty contact/read mirrors.
 Only a successful SDK shutdown, app-state drain and store-release fence clear
 those marks. A missing mark, crash or relink requests snapshots of
-`critical_unblock_low` and `regular_low` through the pinned public resync API. Incremental sync
-alone cannot recover events an older Heya ignored. The snapshot replaces saved
-names atomically after a complete report; failed requests retain cached names,
-retryable results wait at least 30 seconds, and fatal results wait for reconnect.
-An incomplete request logs the collection names or the kind of error, never the
-SDK's error text, which can contain account identifiers.
+`critical_unblock_low`, `regular_low`, `regular_high` and `regular` through the
+pinned public resync API. Incremental sync alone cannot recover events an older
+Heya ignored. `protocol_rebuild.rs` requests each collection separately, so one
+that fails is named and the others still finish. A successful contact snapshot
+replaces saved names atomically; failed requests retain them. A refused
+collection waits for the next start, and other failures are retried after 30
+seconds, then 3, 5, 15, 30 and 60 minutes. Marks clear only once all four finish.
+
+When a server snapshot fails its integrity check, the SDK asks the phone for its
+copy and stores the reply whenever it arrives. Another `Snapshot` request would
+discard that copy, so from then on Heya requests the collection incrementally,
+which still asks for a snapshot while nothing is stored. A stored copy ends the
+pause early. Contacts replayed this way are added and updated but not removed,
+because they can be saved in several steps. If later changes do not fit the
+stored copy, the next request is a full snapshot again.
+
+An incomplete request logs the collection name and the kind of error, never the
+SDK's error text, which can contain account identifiers. The SDK explains a
+rejected snapshot and the phone's reply only in its log, next to key-derived
+hashes. `protocol_diagnostics.rs` is the process's only logger: it writes known
+lines anew from collection names, counts and fixed words, and drops the rest.
 The SDK has no atomic application-contact durability hook, so this recovery
 mark bridges the independently committed SDK cursor and archive writes.
 
@@ -555,7 +570,7 @@ packaging or codec availability. Track the actual codec-plugin licenses shipped.
 
 The protocol library is unofficial and may break when the service changes.
 Keep the dependency pin, an adapter test suite and a deliberate update process.
-Its [upstream notice](https://github.com/oxidezap/whatsapp-rust/blob/0dc38af07632f48f0cf6c66df285f1643fc22b95/README.md)
+Its [upstream notice](https://github.com/oxidezap/whatsapp-rust/blob/c163ae29bb80c3e063564aa8864852ced2d66196/README.md)
 also notes possible account restrictions; include concise, accurate onboarding
 information when a user chooses to link an account.
 

@@ -2,7 +2,7 @@
 use crate::message_actions::Prepared;
 use whatsapp_rust::{
     prelude::{MessageBuilderExt, MessageExt, wa},
-    waproto::{buffa::Message as _, codec},
+    waproto::{codec, protobuf::Message as _},
 };
 
 pub struct Applied {

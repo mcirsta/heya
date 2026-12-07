@@ -37,12 +37,12 @@ const MAX_SIGNED_PRE_KEY_ID: u32 = 16_777_215;
 /// Wraps a backend failure as [`SignalMaintenanceError::Storage`], keeping the
 /// typed cause in the `source()` chain under `context`.
 fn storage_err<E>(
-    context: impl std::fmt::Display + Send + Sync + 'static,
+    _context: impl std::fmt::Display + Send + Sync + 'static,
 ) -> impl FnOnce(E) -> SignalMaintenanceError
 where
-    E: std::error::Error + Send + Sync + 'static,
+    E: Into<wacore::store::signal_cache::SignalCacheFlushError>,
 {
-    move |e| SignalMaintenanceError::Storage(anyhow::Error::new(e).context(context))
+    |e| SignalMaintenanceError::Storage(e.into())
 }
 
 /// Whether the cadence has elapsed. `last == 0` means the field predates this
@@ -105,7 +105,7 @@ impl Client {
             .persistence_manager
             .get_device_snapshot()
             .last_signed_pre_key_rotation_ms;
-        let now = wacore::time::now_millis();
+        let now = self.runtime.wall_time_millis();
 
         if last == 0 {
             self.persistence_manager
@@ -150,7 +150,7 @@ impl Client {
         reschedule_on_failure: bool,
     ) -> Result<(), SignalMaintenanceError> {
         let snapshot = self.persistence_manager.get_device_snapshot();
-        let now = wacore::time::now_millis();
+        let now = self.runtime.wall_time_millis();
         let backend = self.persistence_manager.backend();
 
         let old_id = snapshot.signed_pre_key_id;
@@ -214,8 +214,13 @@ impl Client {
                             "Ed25519 signature must be 64 bytes".to_string(),
                         ))
                     })?;
-                let record =
-                    new_signed_pre_key_record(new_id, &kp, signature, wacore::time::now_utc());
+                let record = new_signed_pre_key_record(
+                    new_id,
+                    &kp,
+                    signature,
+                    self.runtime.wall_time_utc().as_secs(),
+                )
+                .map_err(SignalMaintenanceError::Signal)?;
                 backend
                     .store_signed_prekey(
                         new_id,
@@ -235,8 +240,9 @@ impl Client {
             old_id,
             &snapshot.signed_pre_key,
             snapshot.signed_pre_key_signature,
-            wacore::time::now_utc(),
-        );
+            self.runtime.wall_time_utc().as_secs(),
+        )
+        .map_err(SignalMaintenanceError::Signal)?;
         backend
             .store_signed_prekey(
                 old_id,

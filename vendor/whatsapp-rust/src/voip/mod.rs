@@ -32,6 +32,12 @@ compile_error!(
 );
 
 pub mod audio;
+pub mod direct;
+mod direct_client;
+pub(crate) mod direct_control;
+pub mod direct_ingress;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod direct_tests;
 pub mod driver;
 mod events;
 pub mod facade;
@@ -68,15 +74,16 @@ pub use wacore::voip_control::{
 // cannot call it without naming the type.
 pub use wacore::voip_control::group::{GroupCallState, GroupStateApply};
 pub use wacore::voip_control::{
-    CallEvent, MediaKeyframeUrgency as KeyframeUrgency, MediaVideoUpgradeToken as VideoUpgradeToken,
+    CallEvent, MediaKeyframeUrgency as KeyframeUrgency,
+    MediaVideoUpgradeToken as VideoUpgradeToken, VideoFecConfig,
 };
 // The platform transport seam, beside the facade that consults it: a consumer installing one
 // through `Client::set_relay_transport_provider` reaches for the whole set below, and having to
 // name `wacore` for them while naming `whatsapp_rust` for the call is a paper cut on the one path
 // this crate now asks a platform to implement.
 pub use wacore::voip_control::transport::{
-    RelayEndpointParams, RelayTransport, RelayTransportEvent, RelayTransportFactory,
-    RelayTransportProvider,
+    RelayEndpointParams, RelayResult, RelayTransport, RelayTransportError, RelayTransportErrorKind,
+    RelayTransportEvent, RelayTransportFactory, RelayTransportProvider,
 };
 // `CallEvent::PeerVideoStateChanged` carries this; surface it next to CallEvent (it lives in wacore).
 pub use wacore::types::call::VideoState;

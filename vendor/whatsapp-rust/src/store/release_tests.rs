@@ -27,6 +27,13 @@ pub(crate) struct ProbeBackend {
     pub(crate) gate: Option<async_channel::Receiver<()>>,
     pub(crate) entered: Option<async_channel::Sender<()>>,
     pub(crate) gate_method: &'static str,
+    pub(crate) gate_enabled: Option<Arc<AtomicBool>>,
+    pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
+    pub(crate) fail_after_method: Option<&'static str>,
+    pub(crate) detach_identity_writes: bool,
+    pub(crate) identity_gate_key: Option<[u8; 32]>,
+    pub(crate) gate_once: bool,
+    gate_taken: AtomicBool,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
 }
@@ -44,6 +51,13 @@ impl ProbeBackend {
                 gate: None,
                 entered: None,
                 gate_method: "save",
+                gate_enabled: None,
+                fail_before_method: None,
+                fail_after_method: None,
+                detach_identity_writes: false,
+                identity_gate_key: None,
+                gate_once: false,
+                gate_taken: AtomicBool::new(false),
                 fail_save: false,
                 fail_maintenance: false,
             },
@@ -53,6 +67,16 @@ impl ProbeBackend {
 
     pub(crate) async fn before_call(&self, method: &str) {
         if method != self.gate_method {
+            return;
+        }
+        if self
+            .gate_enabled
+            .as_ref()
+            .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
+        {
+            return;
+        }
+        if self.gate_once && self.gate_taken.swap(true, Ordering::SeqCst) {
             return;
         }
         if let Some(entered) = &self.entered {
@@ -68,12 +92,34 @@ impl ProbeBackend {
 impl DeviceStore for ProbeBackend {
     async fn save(&self, device: &wacore::store::Device) -> Result<()> {
         self.before_call("save").await;
-        if self.fail_save {
+        if self.fail_save
+            || self
+                .fail_before_method
+                .as_ref()
+                .is_some_and(|(method, failing)| {
+                    *method == "save" && failing.load(Ordering::Relaxed)
+                })
+        {
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 "synthetic save failure",
             )));
         }
-        self.backend.save(device).await
+        let result = self.backend.save(device).await;
+        if self.fail_after_method == Some("save") {
+            return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                "synthetic save failure after commit",
+            )));
+        }
+        result
+    }
+    async fn initialize_mobile_device(&self, device: &wacore::store::Device) -> Result<()> {
+        self.backend.initialize_mobile_device(device).await
+    }
+    async fn snapshot_db(&self, name: &str, extra_content: Option<&[u8]>) -> Result<()> {
+        self.backend.snapshot_db(name, extra_content).await
+    }
+    async fn resource_report(&self) -> wacore::stats::StorageResourceReport {
+        self.backend.resource_report().await
     }
     async fn maintenance(&self) -> Result<()> {
         self.before_call("maintenance").await;

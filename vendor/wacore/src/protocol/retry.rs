@@ -24,6 +24,60 @@ pub const MIN_RETRY_COUNT_FOR_KEYS: u8 = 2;
 /// WhatsApp Web saves base key on retry 2, checks on retry > 2.
 pub const MIN_RETRY_FOR_BASE_KEY_CHECK: u8 = 2;
 
+pub const RECREATE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRecreation {
+    Missing,
+    Expired,
+}
+
+impl SessionRecreation {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "we don't have a Signal session with them",
+            Self::Expired => "retry count > 1 and over an hour since last recreation",
+        }
+    }
+}
+
+pub fn session_recreation(
+    retry_count: u8,
+    has_session: bool,
+    last_recreated: Option<crate::time::Instant>,
+    now: crate::time::Instant,
+) -> Option<SessionRecreation> {
+    if !has_session {
+        return Some(SessionRecreation::Missing);
+    }
+    if retry_count < MIN_RETRY_FOR_BASE_KEY_CHECK
+        || last_recreated
+            .is_some_and(|at| now.saturating_duration_since(at) < RECREATE_SESSION_TIMEOUT)
+    {
+        return None;
+    }
+    Some(SessionRecreation::Expired)
+}
+
+pub fn registration_mismatch(stored: u32, received: u32) -> bool {
+    stored != 0 && stored != received
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseKeyAction {
+    Keep,
+    Save,
+    Check,
+}
+
+pub fn base_key_action(retry_count: u8) -> BaseKeyAction {
+    match retry_count.cmp(&MIN_RETRY_FOR_BASE_KEY_CHECK) {
+        std::cmp::Ordering::Less => BaseKeyAction::Keep,
+        std::cmp::Ordering::Equal => BaseKeyAction::Save,
+        std::cmp::Ordering::Greater => BaseKeyAction::Check,
+    }
+}
+
 /// Retry reason codes matching WhatsApp Web's RetryReason enum.
 /// These are included in the retry receipt to help the sender understand
 /// why the message couldn't be decrypted.
@@ -147,18 +201,10 @@ pub fn should_include_keys_with_policy(
     force_include_keys || is_stateless || retry_count >= MIN_RETRY_COUNT_FOR_KEYS
 }
 
-/// Whether a retry from a device that is not in our device registry must be
-/// dropped instead of resent.
-///
-/// WA Web (`WAWebHandleRetryRequest`) bails on an unknown device, but that is
-/// safe only because it keeps participant device lists fresh via a pre-send
-/// sync, so a legitimate requester is already known. When the retry carries a
-/// `<keys>` bundle the requester's ADV-signed identity and prekeys are in hand,
-/// so the session can be re-established and the message resent without a registry
-/// entry. whatsmeow builds the session straight from the receipt bundle the same
-/// way. Only drop when there is no bundle to recover from.
-pub fn should_drop_unknown_device_retry(keys_present: bool, device_known: bool) -> bool {
-    !keys_present && !device_known
+/// Reject unknown devices even when a retry carries its own keys. A bundle
+/// authenticates a key, not membership in the account's verified device list.
+pub fn should_drop_unknown_device_retry(_keys_present: bool, device_known: bool) -> bool {
+    !device_known
 }
 
 /// The `HID_FAILED_DECRYPT` bit of a receipt's `<meta mode>` bitmask.
@@ -196,23 +242,48 @@ pub fn build_retry_keys_node(
     signed_prekey_signature: Vec<u8>,
     device_identity: Vec<u8>,
 ) -> Node {
+    build_retry_keys_node_with_device_identity(
+        identity_pub,
+        prekey_id,
+        prekey_pub,
+        signed_prekey_id,
+        signed_prekey_pub,
+        signed_prekey_signature,
+        Some(device_identity),
+    )
+}
+
+/// Build a retry key bundle after the caller has validated the sending role and
+/// selected its ADV policy. Omitting ADV never omits the Signal identity or prekeys.
+pub fn build_retry_keys_node_with_device_identity(
+    identity_pub: &PublicKey,
+    prekey_id: u32,
+    prekey_pub: &PublicKey,
+    signed_prekey_id: u32,
+    signed_prekey_pub: &PublicKey,
+    signed_prekey_signature: Vec<u8>,
+    device_identity: Option<Vec<u8>>,
+) -> Node {
+    let children = [
+        NodeBuilder::new("type").bytes(vec![5u8]).build(),
+        NodeBuilder::new("identity")
+            .bytes(identity_pub.public_key_bytes().to_vec())
+            .build(),
+        OneTimePreKeyNode::new(prekey_id, prekey_pub.public_key_bytes().to_vec()).into_node(),
+        SignedPreKeyNode::new(
+            signed_prekey_id,
+            signed_prekey_pub.public_key_bytes().to_vec(),
+            signed_prekey_signature,
+        )
+        .into_node(),
+    ];
     NodeBuilder::new("keys")
-        .children([
-            NodeBuilder::new("type").bytes(vec![5u8]).build(),
-            NodeBuilder::new("identity")
-                .bytes(identity_pub.public_key_bytes().to_vec())
-                .build(),
-            OneTimePreKeyNode::new(prekey_id, prekey_pub.public_key_bytes().to_vec()).into_node(),
-            SignedPreKeyNode::new(
-                signed_prekey_id,
-                signed_prekey_pub.public_key_bytes().to_vec(),
-                signed_prekey_signature,
-            )
-            .into_node(),
-            NodeBuilder::new("device-identity")
-                .bytes(device_identity)
-                .build(),
-        ])
+        .children(
+            children.into_iter().chain(
+                device_identity
+                    .map(|identity| NodeBuilder::new("device-identity").bytes(identity).build()),
+            ),
+        )
         .build()
 }
 
@@ -422,10 +493,8 @@ mod tests {
     }
 
     #[test]
-    fn drop_unknown_device_retry_only_without_bundle() {
-        // The regression this guards: a retry that carries a <keys> bundle from a
-        // device missing from our registry must be recovered, not dropped.
-        assert!(!should_drop_unknown_device_retry(true, false));
+    fn drop_unknown_device_retry_even_with_a_bundle() {
+        assert!(should_drop_unknown_device_retry(true, false));
         // No bundle and unknown device: nothing to recover from, so drop.
         assert!(should_drop_unknown_device_retry(false, false));
         // A known device is always handled, bundle or not.
@@ -481,6 +550,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn primary_retry_bundle_omits_only_the_optional_adv_identity() {
+        use crate::libsignal::protocol::KeyPair;
+
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let identity = KeyPair::generate(&mut rng);
+        let prekey = KeyPair::generate(&mut rng);
+        let signed_prekey = KeyPair::generate(&mut rng);
+        let keys = build_retry_keys_node_with_device_identity(
+            &identity.public_key,
+            201,
+            &prekey.public_key,
+            100,
+            &signed_prekey.public_key,
+            vec![7; 64],
+            None,
+        );
+        assert!(keys.get_optional_child("device-identity").is_none());
+        assert!(keys.get_optional_child("identity").is_some());
+        OneTimePreKeyNode::try_from_node(keys.get_optional_child("key").unwrap()).unwrap();
+        SignedPreKeyNode::try_from_node(keys.get_optional_child("skey").unwrap()).unwrap();
+    }
+
     // These strings are metric label values; drift silently breaks dashboards.
     #[test]
     fn retry_reason_as_str_is_stable() {
@@ -506,5 +598,62 @@ mod tests {
         for (reason, expected) in cases {
             assert_eq!(reason.as_str(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod session_policy_tests {
+    use super::*;
+    use crate::time::Instant;
+    use std::time::Duration;
+
+    #[test]
+    fn recreation_matrix_includes_the_exact_expiry_boundary() {
+        let previous = Instant::ZERO + Duration::from_secs(100);
+        for count in 0..=u8::MAX {
+            assert_eq!(
+                session_recreation(count, false, Some(previous), previous),
+                Some(SessionRecreation::Missing)
+            );
+            assert_eq!(
+                session_recreation(count, true, Some(previous), previous),
+                None
+            );
+            let expected = (count >= 2).then_some(SessionRecreation::Expired);
+            assert_eq!(session_recreation(count, true, None, previous), expected);
+            assert_eq!(
+                session_recreation(
+                    count,
+                    true,
+                    Some(previous),
+                    previous + RECREATE_SESSION_TIMEOUT
+                ),
+                expected
+            );
+            assert_eq!(
+                session_recreation(
+                    count,
+                    true,
+                    Some(previous),
+                    previous + RECREATE_SESSION_TIMEOUT - Duration::from_nanos(1)
+                ),
+                None
+            );
+            assert_eq!(
+                session_recreation(count, true, Some(previous), Instant::ZERO),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn zero_registration_is_unknown_and_base_keys_start_at_retry_two() {
+        assert!(!registration_mismatch(0, 42));
+        assert!(!registration_mismatch(42, 42));
+        assert!(registration_mismatch(42, 43));
+        assert_eq!(base_key_action(1), BaseKeyAction::Keep);
+        assert_eq!(base_key_action(2), BaseKeyAction::Save);
+        assert_eq!(base_key_action(3), BaseKeyAction::Check);
+        assert_eq!(base_key_action(u8::MAX), BaseKeyAction::Check);
     }
 }

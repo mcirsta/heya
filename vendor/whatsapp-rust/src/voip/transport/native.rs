@@ -13,15 +13,17 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Poll, ready};
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use log::debug;
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
 use rtc_datachannel::data_channel::DataChannel;
@@ -39,7 +41,8 @@ use rtc_sctp::{
 
 use wacore::runtime::{AbortHandle, Runtime};
 use wacore::voip::transport::{
-    RelayDisconnectReason, RelayTransport, RelayTransportEvent, RelayTransportFactory,
+    RelayDisconnectReason, RelayResult, RelayTransport, RelayTransportError,
+    RelayTransportErrorKind, RelayTransportEvent, RelayTransportFactory,
 };
 use wacore::voip_control::relay_parse::WEB_CLIENT_RELAY_PORT;
 
@@ -51,6 +54,77 @@ const SCTP_PORT: u16 = 5000;
 /// channel carries no DCEP handshake -- which is why WA Web uses one.
 const MEDIA_STREAM_ID: StreamId = 0;
 
+type Result<T, E = NativeRelayError> = std::result::Result<T, E>;
+
+/// Failure while establishing the native relay media channel.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum NativeRelayError {
+    #[error("dtls connect: {0}")]
+    DtlsConnect(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("dtls crypto provider: {0}")]
+    DtlsProvider(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("dtls self-signed cert: {0}")]
+    DtlsCertificate(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("dtls config: {0}")]
+    DtlsConfig(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("bind udp: {0}")]
+    BindUdp(#[source] io::Error),
+    #[error("connect udp to relay: {0}")]
+    ConnectUdp(#[source] io::Error),
+    #[error("local udp addr: {0}")]
+    LocalAddress(#[source] io::Error),
+    #[error("datagram dialer: {detail}")]
+    Dialer {
+        detail: String,
+        #[source]
+        source: RelayTransportError,
+    },
+    #[error("{0}")]
+    Handshake(String),
+    #[error("relay media driver stopped before the channel opened")]
+    DriverStopped,
+    #[error("{addr}: {source}")]
+    Candidate {
+        addr: SocketAddr,
+        #[source]
+        source: wacore::error::BoxedErrorSource<NativeRelayError>,
+    },
+    #[error("{last}; {other}")]
+    BothFailed {
+        #[source]
+        last: wacore::error::BoxedErrorSource<NativeRelayError>,
+        other: Box<NativeRelayError>,
+    },
+    #[error(
+        "relay connect timed out after {RELAY_CONNECT_TIMEOUT:?} (DTLS/SCTP didn't complete); tried {tried}"
+    )]
+    Timeout { tried: String },
+    #[error("relay connect: {source}; tried {tried}")]
+    AllCandidatesFailed {
+        #[source]
+        source: wacore::error::BoxedErrorSource<NativeRelayError>,
+        tried: String,
+    },
+}
+
+fn dialer_failure(source: RelayTransportError) -> NativeRelayError {
+    let mut detail = source.to_string();
+    let mut previous = detail.clone();
+    let mut cause = std::error::Error::source(&source);
+    for _ in 0..16 {
+        let Some(error) = cause else { break };
+        let next = error.to_string();
+        if next != previous {
+            detail.push_str(": ");
+            detail.push_str(&next);
+        }
+        previous = next;
+        cause = error.source();
+    }
+    NativeRelayError::Dialer { detail, source }
+}
+
 /// The shape WA Web opens the media channel with (`ordered=false, maxRetransmits=0`), and the shape
 /// this transport has to keep. Real-time RTP must NOT ride a reliable, ordered SCTP stream: a single
 /// reordered or lost packet head-of-line-blocks every later one (the receiver holds them until the
@@ -61,7 +135,7 @@ const MEDIA_CHANNEL_TYPE: ChannelType = ChannelType::PartialReliableRexmitUnorde
 /// The retransmit count [`MEDIA_CHANNEL_TYPE`] carries: never retransmit, abandon instead.
 const MEDIA_MAX_RETRANSMITS: u32 = 0;
 
-use wacore::voip::demux::{RelayPacketKind, classify_relay_packet};
+use wacore::voip::demux::{RelayPacketKind, classify_relay_packet, unwrap_group_forwarding_packet};
 
 /// Why the media stack stopped. The driver branches on the variant: a peer close ends the call the
 /// way hanging up does, anything else is a transport failure the call surfaces as a read error.
@@ -116,7 +190,7 @@ impl RelayStack {
         let config = dtls_config(true, Some(remote))?;
         let mut dtls = DtlsEndpoint::new(local, TransportProtocol::UDP, None);
         dtls.connect(now, remote, Arc::new(config), None)
-            .map_err(|e| anyhow!("dtls connect: {e}"))?;
+            .map_err(|error| NativeRelayError::DtlsConnect(Box::new(error)))?;
         // The dialling end initiates the association too, so its SCTP endpoint needs no server
         // config: nothing will ever arrive on it that this side did not ask for.
         let sctp = SctpEndpoint::new(
@@ -163,6 +237,20 @@ impl RelayStack {
         self.open
     }
 
+    /// Whether media written to the open channel is still waiting for the relay to acknowledge it.
+    /// A hang-up waits for this to clear before [`Self::close`]: SCTP's SHUTDOWN only retransmits
+    /// what is already in flight, so media still queued behind the congestion window would never
+    /// leave.
+    fn has_unacked_media(&mut self) -> bool {
+        self.open
+            && self.assoc.as_mut().is_some_and(|(_, assoc)| {
+                assoc
+                    .stream(MEDIA_STREAM_ID)
+                    .and_then(|s| s.buffered_amount())
+                    .is_ok_and(|n| n > 0)
+            })
+    }
+
     /// Feed one datagram off the relay socket.
     fn handle_datagram(&mut self, now: Instant, data: &[u8]) -> Result<(), StackError> {
         if self.stopped {
@@ -198,6 +286,11 @@ impl RelayStack {
                 DtlsEndpointEvent::ApplicationData(sctp_packet) => {
                     self.feed_association(now, sctp_packet.freeze());
                 }
+                DtlsEndpointEvent::PeerClosed => {
+                    self.stopped = true;
+                    self.open = false;
+                    return Err(StackError::PeerClosed("close_notify".to_owned()));
+                }
                 // The event set is non-exhaustive by design, and a variant this transport has never
                 // heard of carries nothing it could act on.
                 _ => {}
@@ -223,7 +316,7 @@ impl RelayStack {
         };
         assoc
             .stream(MEDIA_STREAM_ID)
-            .and_then(|mut s| s.write_chunk_with_ppi(data, ppi))
+            .and_then(|mut s| s.write_chunk_with_ppi(now, data, ppi))
             .map_err(|e| StackError::Failed(format!("media write: {e}")))?;
         self.pump(now)
     }
@@ -346,7 +439,14 @@ impl RelayStack {
     /// When [`Self::handle_timeout`] next needs calling. DTLS handshake retransmission and SCTP's
     /// retransmission, ack and heartbeat timers both live here, so the driver arms one timer for
     /// the pair instead of racing two.
+    ///
+    /// None once the stack has stopped: [`Self::handle_timeout`] ignores a stopped stack, so a
+    /// deadline still pending inside it (SCTP's shutdown timer after [`Self::close`]) would never
+    /// clear, and a driver waiting out a held goodbye would wake on it in a busy loop.
     fn poll_timeout(&self) -> Option<Instant> {
+        if self.stopped {
+            return None;
+        }
         let dtls = self.dtls.poll_timeout(&self.remote);
         let sctp = self.assoc.as_ref().and_then(|(_, a)| a.poll_timeout());
         match (dtls, sctp) {
@@ -382,7 +482,7 @@ impl RelayStack {
         if let Some((_, assoc)) = self.assoc.as_mut() {
             assoc
                 .stream(MEDIA_STREAM_ID)
-                .and_then(|mut s| s.close())
+                .and_then(|mut s| s.close(now))
                 .map_err(|e| StackError::Failed(format!("close media stream: {e}")))?;
         }
         self.pump(now)
@@ -427,9 +527,9 @@ fn dtls_config(
     remote: Option<SocketAddr>,
 ) -> Result<rtc_dtls::config::HandshakeConfig> {
     let provider = rtc_dtls::crypto_provider::default_provider()
-        .map_err(|e| anyhow!("dtls crypto provider: {e}"))?;
+        .map_err(|error| NativeRelayError::DtlsProvider(Box::new(error)))?;
     let cert = Certificate::generate_self_signed(vec!["wa-voip".to_owned()], provider.crypto())
-        .map_err(|e| anyhow!("dtls self-signed cert: {e}"))?;
+        .map_err(|error| NativeRelayError::DtlsCertificate(Box::new(error)))?;
     DtlsConfigBuilder::default()
         .with_crypto_provider(provider)
         .with_certificates(vec![cert])
@@ -438,7 +538,7 @@ fn dtls_config(
         // library's empty-server-name warn.
         .with_server_name("localhost".to_owned())
         .build(is_client, remote)
-        .map_err(|e| anyhow!("dtls config: {e}"))
+        .map_err(|error| NativeRelayError::DtlsConfig(Box::new(error)))
 }
 
 /// The SCTP parameters of a relay association. Everything else is the crate's default, which is
@@ -490,6 +590,100 @@ fn drain_media_stream(assoc: &mut Association, inbound: &mut VecDeque<Bytes>) {
     }
 }
 
+/// A datagram flow to one relay, as a [`DatagramDialer`] hands it over.
+///
+/// It must behave like a connected UDP socket: everything sent goes to the relay it was dialled
+/// for, and everything received is taken to have come from it, so the driver never names an
+/// address per datagram. Boundaries matter: one `poll_send` is one whole datagram and one
+/// `poll_recv` yields one whole datagram, because a DTLS record that arrives split or merged fails
+/// its MAC and is dropped. How the datagrams travel (a SOCKS5 UDP association, a tunnel, a socket
+/// bound to a particular interface) is the implementation's business.
+pub trait DialDatagram: Send + Sync {
+    /// Send one datagram, with [`UdpSocket::poll_send`]'s contract.
+    fn poll_send(&self, cx: &mut std::task::Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
+    /// Receive one datagram into `buf`, with [`UdpSocket::poll_recv`]'s contract.
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>>;
+    /// The local end the DTLS and SCTP endpoints are keyed on. It never reaches the relay, so a
+    /// proxied flow may report the proxy-side socket it actually holds.
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+}
+
+impl DialDatagram for UdpSocket {
+    fn poll_send(&self, cx: &mut std::task::Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        UdpSocket::poll_send(self, cx, buf)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        UdpSocket::poll_recv(self, cx, buf)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        UdpSocket::local_addr(self)
+    }
+}
+
+impl<T: DialDatagram + ?Sized> DialDatagram for Box<T> {
+    fn poll_send(&self, cx: &mut std::task::Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        (**self).poll_send(cx, buf)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        (**self).poll_recv(cx, buf)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        (**self).local_addr()
+    }
+}
+
+/// Type-erased datagram flow returned by a [`DatagramDialer`].
+pub type BoxedDatagram = Box<dyn DialDatagram>;
+
+/// Supplies the datagram flow the native relay transport runs DTLS/SCTP over, in place of the
+/// UDP socket it would otherwise bind and connect itself -- the media-plane counterpart of the
+/// chat socket's `StreamDialer`.
+///
+/// `relay` is the endpoint to reach. It is called once per dial candidate (the advertised port and
+/// the web-client port are raced, see `dial_candidates`) and again on every reconnect, so one
+/// installed dialer carries the whole call. An error fails that candidate; there is no fallback to
+/// a direct socket, because a silent direct dial is exactly what a dialer is installed to prevent.
+///
+/// The future is awaited inside the relay connect timeout. Cancellation drops it (and any flow it
+/// owns), which happens to the losing candidate of every race; implementations must not leave
+/// detached tasks running.
+#[async_trait]
+pub trait DatagramDialer: Send + Sync {
+    async fn dial(&self, relay: SocketAddr) -> RelayResult<BoxedDatagram>;
+}
+
+/// Send one datagram on `socket`.
+async fn send_datagram<S: DialDatagram + ?Sized>(socket: &S, buf: &[u8]) -> io::Result<usize> {
+    std::future::poll_fn(|cx| socket.poll_send(cx, buf)).await
+}
+
+/// Receive one datagram from `socket`, returning its length. Cancel-safe, like
+/// [`UdpSocket::recv`]: nothing is consumed until the poll completes.
+async fn recv_datagram<S: DialDatagram + ?Sized>(socket: &S, buf: &mut [u8]) -> io::Result<usize> {
+    std::future::poll_fn(|cx| {
+        let mut read = ReadBuf::new(&mut *buf);
+        ready!(socket.poll_recv(cx, &mut read))?;
+        Poll::Ready(Ok(read.filled().len()))
+    })
+    .await
+}
+
 /// An open relay media channel: STUN/RTP/RTCP travel as binary DataChannel messages.
 ///
 /// A handle onto `relay_driver`, which owns the socket and the whole protocol stack; everything
@@ -509,6 +703,9 @@ pub struct RelayMediaChannel {
     driver: std::sync::Mutex<Option<AbortHandle>>,
     /// Kept so `reconnect` can dial the next relay on the runtime the call runs on.
     runtime: Arc<dyn Runtime>,
+    /// Kept so `reconnect` dials through the same hook; dropping it would send the rest of the
+    /// call direct.
+    dialer: Option<Arc<dyn DatagramDialer>>,
 }
 
 impl RelayMediaChannel {
@@ -522,8 +719,7 @@ impl RelayMediaChannel {
 /// Connect the full media stack to one relay endpoint.
 ///
 /// Returns once the driver reports the media channel open, so a caller holding the `Ok` can send on
-/// it. The multi-step setup is kept on `anyhow` for per-step `.context()`; the factory wraps the
-/// aggregate, since a connect failure is fatal for the call.
+/// it. The error retains the failing setup step and its source.
 pub async fn connect_relay_media(
     relay_addr: SocketAddr,
     runtime: Arc<dyn Runtime>,
@@ -531,6 +727,22 @@ pub async fn connect_relay_media(
     RelayMediaChannel,
     async_channel::Receiver<RelayTransportEvent>,
 )> {
+    connect_relay_media_via(relay_addr, runtime, None).await
+}
+
+/// [`connect_relay_media`] over the flow `dialer` supplies, or a direct UDP socket without one.
+async fn connect_relay_media_via(
+    relay_addr: SocketAddr,
+    runtime: Arc<dyn Runtime>,
+    dialer: Option<Arc<dyn DatagramDialer>>,
+) -> Result<(
+    RelayMediaChannel,
+    async_channel::Receiver<RelayTransportEvent>,
+)> {
+    if let Some(dialer) = dialer {
+        let flow = dialer.dial(relay_addr).await.map_err(dialer_failure)?;
+        return start_relay_media(flow, relay_addr, runtime, Some(dialer)).await;
+    }
     // Bind in the relay's address family so an IPv6 relay is reachable (WA relays are IPv4 today,
     // but the unspecified bind must match to connect).
     let bind_addr = if relay_addr.is_ipv6() {
@@ -538,12 +750,32 @@ pub async fn connect_relay_media(
     } else {
         "0.0.0.0:0"
     };
-    let socket = UdpSocket::bind(bind_addr).await.context("bind udp")?;
+    let socket = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(NativeRelayError::BindUdp)?;
     socket
         .connect(relay_addr)
         .await
-        .context("connect udp to relay")?;
-    let local_addr = socket.local_addr().context("local udp addr")?;
+        .map_err(NativeRelayError::ConnectUdp)?;
+    start_relay_media(socket, relay_addr, runtime, None).await
+}
+
+/// Run the media stack over an already connected `socket` until the channel opens.
+///
+/// Generic rather than boxed so the default path drives the bare `UdpSocket`; only a dialled flow
+/// pays for dynamic dispatch.
+async fn start_relay_media<S: DialDatagram + 'static>(
+    socket: S,
+    relay_addr: SocketAddr,
+    runtime: Arc<dyn Runtime>,
+    dialer: Option<Arc<dyn DatagramDialer>>,
+) -> Result<(
+    RelayMediaChannel,
+    async_channel::Receiver<RelayTransportEvent>,
+)> {
+    let local_addr = socket
+        .local_addr()
+        .map_err(NativeRelayError::LocalAddress)?;
     let stack = RelayStack::connect(local_addr, relay_addr, now())?;
 
     let (outbound_tx, outbound_rx) = async_channel::bounded(RELAY_SEND_CAP);
@@ -564,22 +796,21 @@ pub async fn connect_relay_media(
         finished: finished_rx,
         driver: std::sync::Mutex::new(Some(driver)),
         runtime,
+        dialer,
     };
 
     // The driver reports the open channel here and, separately, as the `Connected` event the call
     // loop expects to read off the stream, so waiting here does not consume that event.
     match open_rx.recv().await {
         Ok(Ok(())) => Ok((channel, events_rx)),
-        Ok(Err(e)) => Err(anyhow!("{e}")),
-        Err(_) => Err(anyhow!(
-            "relay media driver stopped before the channel opened"
-        )),
+        Ok(Err(error)) => Err(NativeRelayError::Handshake(error)),
+        Err(_) => Err(NativeRelayError::DriverStopped),
     }
 }
 
 #[async_trait]
 impl RelayTransport for RelayMediaChannel {
-    async fn send(&self, data: Bytes) -> Result<()> {
+    async fn send(&self, data: Bytes) -> RelayResult<()> {
         match self.outbound.try_send(data) {
             Ok(()) => Ok(()),
             // The same trade the inbound side makes, in the other direction: a full queue means the
@@ -590,11 +821,13 @@ impl RelayTransport for RelayMediaChannel {
                     self.outbound
                         .send(data)
                         .await
-                        .map_err(|_| anyhow!("relay media channel closed"))?;
+                        .map_err(|_| RelayTransportError::new(RelayTransportErrorKind::Closed))?;
                 }
                 Ok(())
             }
-            Err(async_channel::TrySendError::Closed(_)) => bail!("relay media channel closed"),
+            Err(async_channel::TrySendError::Closed(_)) => {
+                Err(RelayTransportError::new(RelayTransportErrorKind::Closed))
+            }
         }
     }
 
@@ -617,13 +850,17 @@ impl RelayTransport for RelayMediaChannel {
     async fn reconnect(
         &self,
         endpoint: SocketAddr,
-    ) -> Result<(
+    ) -> RelayResult<(
         Arc<dyn RelayTransport>,
         async_channel::Receiver<RelayTransportEvent>,
     )> {
-        RelayMediaChannelFactory::new(endpoint, self.runtime.clone())
-            .connect()
-            .await
+        RelayMediaChannelFactory {
+            addr: endpoint,
+            runtime: self.runtime.clone(),
+            dialer: self.dialer.clone(),
+        }
+        .connect()
+        .await
     }
 }
 
@@ -659,11 +896,23 @@ const RELAY_DISCONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub struct RelayMediaChannelFactory {
     addr: SocketAddr,
     runtime: Arc<dyn Runtime>,
+    dialer: Option<Arc<dyn DatagramDialer>>,
 }
 
 impl RelayMediaChannelFactory {
     pub fn new(addr: SocketAddr, runtime: Arc<dyn Runtime>) -> Self {
-        Self { addr, runtime }
+        Self {
+            addr,
+            runtime,
+            dialer: None,
+        }
+    }
+
+    /// Dial every candidate, and every later reconnect of the channel this returns, through
+    /// `dialer` instead of a direct UDP socket. See [`DatagramDialer`].
+    pub fn with_dialer(mut self, dialer: Arc<dyn DatagramDialer>) -> Self {
+        self.dialer = Some(dialer);
+        self
     }
 }
 
@@ -691,70 +940,199 @@ type DialedRelay = (
     async_channel::Receiver<RelayTransportEvent>,
 );
 
+/// How long a relay that answered first on its advertised port is held back for the web-client
+/// port, when both are being dialled.
+///
+/// The preference is a local hypothesis; see [`WEB_CLIENT_RELAY_PORT`] for the evidence and limits.
+/// WA Web does not use this preference window. The wait gives the second handshake time to finish;
+/// `connect` logs which port was kept and why so a real call can test the hypothesis.
+const WEB_CLIENT_PORT_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How far into the dial the grace may run. A relay that answers on its advertised port later than
+/// this is kept at once, and one that answers earlier is never held past it.
+///
+/// The grace must never turn a connected relay into a failed call, so a completed dial has to come
+/// back inside every deadline its callers put on it: `RELAY_CONNECT_TIMEOUT` here (12 s) and the
+/// call driver's relay reconnect (10 s), the smallest. This leaves two seconds under that one.
+const WEB_CLIENT_PORT_GRACE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Why a relay dial kept the port it did. Logged with the port, because which port answered and
+/// which was kept are no longer the same question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortChoice {
+    /// Only one port was dialled: the relay advertised the web-client port itself.
+    OnlyCandidate,
+    /// The web-client port completed its handshake first.
+    WebClientFirst,
+    /// Both ports completed their handshakes; the web-client port was preferred.
+    BothAnsweredPreferredWebClient,
+    /// The advertised port failed, and the web-client port answered.
+    AdvertisedFailed,
+    /// The web-client port failed, and the advertised port answered.
+    WebClientFailed,
+    /// The advertised port answered and the web-client port did not within the grace.
+    GraceExpired,
+    /// The web-client port had not answered by [`WEB_CLIENT_PORT_GRACE_CUTOFF`], which cut the
+    /// grace short or left none at all.
+    CutoffReached,
+}
+
+impl PortChoice {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::OnlyCandidate => "the only port dialled",
+            Self::WebClientFirst => "the web-client port answered first",
+            Self::BothAnsweredPreferredWebClient => {
+                "both ports answered; preferred the web-client port"
+            }
+            Self::AdvertisedFailed => "the advertised port failed",
+            Self::WebClientFailed => "the web-client port failed; kept the advertised port",
+            Self::GraceExpired => {
+                "the web-client port did not answer within the grace; kept the advertised port"
+            }
+            Self::CutoffReached => {
+                "the web-client port had not answered by the grace cutoff; kept the advertised port"
+            }
+        }
+    }
+}
+
+/// The line `connect` logs once a relay is up: the port kept, the port advertised, and why.
+fn connected_message(kept: SocketAddr, advertised: SocketAddr, choice: PortChoice) -> String {
+    format!(
+        "voip: relay media connected on {kept} (advertised {advertised}): {}",
+        choice.reason()
+    )
+}
+
+/// Races the dial of the advertised port against the dial of the web-client port, and keeps the
+/// web-client port whenever it answers within [`WEB_CLIENT_PORT_GRACE`] of the advertised one, but
+/// never waits past [`WEB_CLIENT_PORT_GRACE_CUTOFF`] from the start of the dial. Dropping the one
+/// not kept aborts it.
+async fn prefer_web_client_port<T, A, W>(
+    runtime: &dyn Runtime,
+    advertised: A,
+    web_client: W,
+) -> Result<(T, PortChoice)>
+where
+    A: Future<Output = Result<T>> + Unpin,
+    W: Future<Output = Result<T>> + Unpin,
+{
+    use futures::future::Either;
+    // Both dials start on this future's first poll, so the cutoff is measured from here.
+    let started = tokio::time::Instant::now();
+    match futures::future::select(advertised, web_client).await {
+        Either::Right((Ok(web_client), _advertised)) => {
+            Ok((web_client, PortChoice::WebClientFirst))
+        }
+        Either::Right((Err(web_error), advertised)) => advertised
+            .await
+            .map(|advertised| (advertised, PortChoice::WebClientFailed))
+            .map_err(|error| NativeRelayError::BothFailed {
+                last: wacore::error::BoxedErrorSource::new(error),
+                other: Box::new(web_error),
+            }),
+        Either::Left((Err(advertised_error), web_client)) => web_client
+            .await
+            .map(|web_client| (web_client, PortChoice::AdvertisedFailed))
+            .map_err(|error| NativeRelayError::BothFailed {
+                last: wacore::error::BoxedErrorSource::new(error),
+                other: Box::new(advertised_error),
+            }),
+        Either::Left((Ok(advertised), web_client)) => {
+            let left = WEB_CLIENT_PORT_GRACE_CUTOFF.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok((advertised, PortChoice::CutoffReached));
+            }
+            // Dropping the channel not kept aborts its driver.
+            match wacore::runtime::timeout(runtime, WEB_CLIENT_PORT_GRACE.min(left), web_client)
+                .await
+            {
+                Ok(Ok(web_client)) => Ok((web_client, PortChoice::BothAnsweredPreferredWebClient)),
+                Ok(Err(_)) => Ok((advertised, PortChoice::WebClientFailed)),
+                Err(_) if left < WEB_CLIENT_PORT_GRACE => {
+                    Ok((advertised, PortChoice::CutoffReached))
+                }
+                Err(_) => Ok((advertised, PortChoice::GraceExpired)),
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl RelayTransportFactory for RelayMediaChannelFactory {
     async fn connect(
         &self,
-    ) -> Result<(
+    ) -> RelayResult<(
         Arc<dyn RelayTransport>,
         async_channel::Receiver<RelayTransportEvent>,
     )> {
-        // Race every candidate port (see `dial_candidates`) and keep whichever completes the
-        // handshake. `select_ok` discards the losers' errors and drops their futures, aborting those
-        // dials. Cost when the advertised port is the right one is a second UDP socket for the
-        // duration of the handshake; trying serially would instead add a full RELAY_CONNECT_TIMEOUT
-        // to every call on the other relay family.
-        let dialed = dial_candidates(self.addr);
-        // Whichever candidate wins is the only record of whether this relay honoured the port it
-        // advertised, and `select_ok` yields just the winner's output - so carry the address through
-        // rather than reconstruct it. Also tags each error with its address: `select_ok` propagates
-        // only the LAST error, which without this would name no endpoint at all.
-        let candidates: Vec<Pin<Box<dyn Future<Output = Result<DialedRelay>> + Send>>> = dialed
-            .iter()
-            .map(|&addr| {
-                let runtime = self.runtime.clone();
-                Box::pin(async move {
-                    match connect_relay_media(addr, runtime).await {
-                        Ok((chan, events)) => Ok((addr, chan, events)),
-                        Err(e) => Err(anyhow!("{addr}: {e}")),
-                    }
-                }) as Pin<Box<dyn Future<Output = _> + Send>>
-            })
-            .collect();
-        let tried = dialed
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        // Bound the UDP+DTLS+SCTP+DataChannel handshake: a relay whose UDP is reachable but whose
-        // DTLS/SCTP wedges (black-holed endpoint) would otherwise park the caller forever with no
-        // failure surfaced. Matches the old connect_and_allocate's 12s timeout.
-        let (winner, chan, events) = wacore::runtime::timeout(
-            &*self.runtime,
-            RELAY_CONNECT_TIMEOUT,
-            futures::future::select_ok(candidates),
-        )
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "relay connect timed out after {RELAY_CONNECT_TIMEOUT:?} \
-                 (DTLS/SCTP didn't complete); tried {tried}"
-            )
-        })?
-        .map_err(|e| anyhow!("relay connect: {e}; tried {tried}"))?
-        .0;
-        // The advertised port and the port that answered diverge per host and per session, so this
-        // is the only place that fact is observable in production.
-        debug!(
-            "voip: relay media connected on {winner} (advertised {}){}",
-            self.addr,
-            if winner == self.addr {
-                ""
-            } else {
-                " - relay did NOT serve its advertised port"
-            }
-        );
-        Ok((Arc::new(chan) as Arc<dyn RelayTransport>, events))
+        // Race every candidate port (see `dial_candidates`). The losers' futures are dropped,
+        // aborting those dials. Cost when the advertised port is the right one is a second UDP
+        // socket for the duration of the handshake; trying serially would instead add a full
+        // RELAY_CONNECT_TIMEOUT to every call on the other relay family.
+        let result: Result<_> = async {
+            let dialed = dial_candidates(self.addr);
+            // Whichever candidate is kept is the only record of whether this relay honoured the port it
+            // advertised, so carry the address through rather than reconstruct it. Also tags each error
+            // with its address, which would otherwise name no endpoint at all.
+            let mut candidates: Vec<Pin<Box<dyn Future<Output = Result<DialedRelay>> + Send>>> =
+                dialed
+                    .iter()
+                    .map(|&addr| {
+                        let runtime = self.runtime.clone();
+                        let dialer = self.dialer.clone();
+                        Box::pin(async move {
+                            match connect_relay_media_via(addr, runtime, dialer).await {
+                                Ok((chan, events)) => Ok((addr, chan, events)),
+                                Err(source) => Err(NativeRelayError::Candidate {
+                                    addr,
+                                    source: wacore::error::BoxedErrorSource::new(source),
+                                }),
+                            }
+                        }) as Pin<Box<dyn Future<Output = _> + Send>>
+                    })
+                    .collect();
+            let tried = dialed
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            // With the web-client port raced beside the advertised one, the first to answer is not
+            // necessarily the one to keep; see `WEB_CLIENT_PORT_GRACE`.
+            let race: Pin<Box<dyn Future<Output = Result<(DialedRelay, PortChoice)>> + Send + '_>> =
+                match (candidates.pop(), candidates.pop()) {
+                    (Some(web_client), Some(advertised)) if candidates.is_empty() => Box::pin(
+                        prefer_web_client_port(&*self.runtime, advertised, web_client),
+                    ),
+                    (last, previous) => Box::pin(async move {
+                        let all: Vec<_> =
+                            candidates.into_iter().chain(previous).chain(last).collect();
+                        futures::future::select_ok(all)
+                            .await
+                            .map(|(won, _)| (won, PortChoice::OnlyCandidate))
+                    }),
+                };
+            // Bound the UDP+DTLS+SCTP+DataChannel handshake: a relay whose UDP is reachable but whose
+            // DTLS/SCTP wedges (black-holed endpoint) would otherwise park the caller forever with no
+            // failure surfaced. Matches the old connect_and_allocate's 12s timeout.
+            let ((kept, chan, events), choice) =
+                wacore::runtime::timeout(&*self.runtime, RELAY_CONNECT_TIMEOUT, race)
+                    .await
+                    .map_err(|_| NativeRelayError::Timeout {
+                        tried: tried.clone(),
+                    })?
+                    .map_err(|source| NativeRelayError::AllCandidatesFailed {
+                        source: wacore::error::BoxedErrorSource::new(source),
+                        tried,
+                    })?;
+            // Which ports answered and which was kept diverge per host and per session, so this is the
+            // only place that is observable in production.
+            debug!("{}", connected_message(kept, self.addr, choice));
+            Ok((Arc::new(chan) as Arc<dyn RelayTransport>, events))
+        }
+        .await;
+        result.map_err(RelayTransportError::adapter)
     }
 }
 
@@ -768,8 +1146,8 @@ impl RelayTransportFactory for RelayMediaChannelFactory {
 ///
 /// It ends when the relay closes, the socket errors, the outbound queue closes (a local hang-up), or
 /// the call drops its event receiver.
-async fn relay_driver(
-    socket: UdpSocket,
+async fn relay_driver<S: DialDatagram>(
+    socket: S,
     mut stack: RelayStack,
     outbound: async_channel::Receiver<Bytes>,
     events: async_channel::Sender<RelayTransportEvent>,
@@ -777,21 +1155,41 @@ async fn relay_driver(
     open: async_channel::Sender<Result<(), String>>,
 ) {
     let mut buf = vec![0u8; RELAY_DATAGRAM_BUF];
+    // The stack's remote, not the flow's peer: behind a dialer the flow may be connected to a
+    // proxy, and the relay is the endpoint this channel is about.
+    let mut tally = InboundTally::new(Some(stack.remote));
     let mut announced = false;
     // Media discarded under backpressure since the last report. See `deliver`.
     let mut dropped_inbound = 0u32;
+    // `hung_up` is the outbound queue closing; `said_goodbye` is the close that follows once the
+    // media taken off it has been acknowledged.
     let mut hung_up = false;
+    let mut said_goodbye = false;
+    // The datagram the flow could not take yet. A dialled flow may push back (a proxy, a tunnel),
+    // so waiting for it is a branch of the select below rather than a block in front of it: reads
+    // and timers keep running. Nothing is flushed past it, so wire order holds, and nothing more is
+    // taken off the outbound queue until it goes, so a stalled flow backs up into the bounded queue
+    // (where the caller drops media) rather than into the stack.
+    let mut unsent: Option<BytesMut> = None;
     loop {
         // Flush, deliver, announce: everything the stack produced since the last wakeup, before
         // parking on the next one.
-        while let Some(datagram) = stack.poll_transmit() {
-            if let Err(e) = socket.send(&datagram).await {
-                let reason = RelayDisconnectReason::ReadError(format!("relay socket send: {e}"));
-                finish(&events, &open, announced, dropped_inbound, reason).await;
-                return;
+        while unsent.is_none()
+            && let Some(datagram) = stack.poll_transmit()
+        {
+            match std::future::poll_fn(|cx| Poll::Ready(socket.poll_send(cx, &datagram))).await {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => {
+                    let reason =
+                        RelayDisconnectReason::ReadError(format!("relay socket send: {e}"));
+                    finish(&events, &open, announced, dropped_inbound, reason).await;
+                    return;
+                }
+                Poll::Pending => unsent = Some(datagram),
             }
         }
         while let Some(packet) = stack.poll_inbound() {
+            tally.count(&packet);
             if !deliver(&events, packet, &mut dropped_inbound).await {
                 return; // the call dropped its receiver
             }
@@ -803,7 +1201,15 @@ async fn relay_driver(
             // of `connect_relay_media`.
             let _ = events.try_send(RelayTransportEvent::Connected);
         }
-        if hung_up {
+        // Media taken off the queue and a goodbye held behind a datagram are both still owed: keep
+        // going until the relay has the one and the flow takes the other, which `disconnect`'s
+        // deadline bounds.
+        if hung_up && !said_goodbye && unsent.is_none() && !stack.has_unacked_media() {
+            stack.close(now());
+            said_goodbye = true;
+            continue; // the top of the loop flushes the goodbye
+        }
+        if said_goodbye && unsent.is_none() {
             // `try_send`, unlike the terminal send in `finish`, because this close was asked for
             // locally: the call already knows, and by the time `disconnect` runs it has left its
             // receive loop, so nothing is draining this channel. Awaiting a slot that only the
@@ -818,29 +1224,95 @@ async fn relay_driver(
 
         let deadline = stack.poll_timeout();
         let step = tokio::select! {
-            read = socket.recv(&mut buf) => match read {
+            read = recv_datagram(&socket, &mut buf) => match read {
                 Ok(n) => stack.handle_datagram(now(), &buf[..n]),
                 // A connected UDP socket surfaces ICMP unreachable here, which is how a relay that
                 // went away is noticed rather than waited out.
                 Err(e) => Err(StackError::Failed(format!("relay socket recv: {e}"))),
             },
-            queued = outbound.recv() => match queued {
+            queued = outbound.recv(), if unsent.is_none() && !hung_up => match queued {
                 Ok(packet) => stack.write_media(now(), &packet),
-                // `disconnect` closed the queue: say goodbye on the wire, then let the top of the
-                // loop flush it before ending.
+                // `disconnect` closed the queue and it is now empty: the top of the loop says
+                // goodbye once the relay has acknowledged the media.
                 Err(_) => {
-                    stack.close(now());
                     hung_up = true;
                     Ok(())
                 }
             },
             () = sleep_until(deadline) => stack.handle_timeout(now()),
+            sent = send_datagram(&socket, unsent.as_deref().unwrap_or_default()),
+                if unsent.is_some() =>
+            {
+                unsent = None;
+                sent.map(drop)
+                    .map_err(|e| StackError::Failed(format!("relay socket send: {e}")))
+            }
         };
 
         if let Err(e) = step {
             debug!("voip: relay media channel ended: {e}");
             finish(&events, &open, announced, dropped_inbound, e.into()).await;
             return;
+        }
+    }
+}
+
+/// What a relay channel received, by kind, counted as it leaves the DTLS/SCTP stack and before the
+/// engine decrypts any of it. The engine's `rtp_received` counts only packets that pass SRTP, so this
+/// is what tells "the relay sent nothing on this port" apart from "it sent packets the call could
+/// not use". Logged once, when the driver ends or is aborted, including a losing candidate's.
+struct InboundTally {
+    peer: Option<SocketAddr>,
+    stun: u64,
+    rtp: u64,
+    rtcp: u64,
+    other: u64,
+}
+
+impl InboundTally {
+    fn new(peer: Option<SocketAddr>) -> Self {
+        Self {
+            peer,
+            stun: 0,
+            rtp: 0,
+            rtcp: 0,
+            other: 0,
+        }
+    }
+
+    fn count(&mut self, packet: &[u8]) {
+        // Match the engine's demux before SRTP authentication, including group media.
+        let kind = unwrap_group_forwarding_packet(packet)
+            .map(|packet| classify_relay_packet(packet.payload))
+            .unwrap_or(RelayPacketKind::Other);
+        let slot = match kind {
+            RelayPacketKind::Stun => &mut self.stun,
+            RelayPacketKind::Rtp => &mut self.rtp,
+            RelayPacketKind::Rtcp => &mut self.rtcp,
+            RelayPacketKind::Other => &mut self.other,
+        };
+        *slot = slot.saturating_add(1);
+    }
+}
+
+impl Drop for InboundTally {
+    fn drop(&mut self) {
+        let Self {
+            stun,
+            rtp,
+            rtcp,
+            other,
+            ..
+        } = self;
+        match self.peer {
+            Some(peer) => debug!(
+                "voip: relay channel on {peer} received {rtp} RTP, {rtcp} RTCP, {stun} STUN and \
+                 {other} other packets before decryption"
+            ),
+            None => debug!(
+                "voip: relay channel received {rtp} RTP, {rtcp} RTCP, {stun} STUN and {other} \
+                 other packets before decryption"
+            ),
         }
     }
 }
@@ -932,6 +1404,21 @@ async fn finish(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dialer_failure_preserves_nested_diagnostics_and_source() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("proxy connection failed")]
+        struct ProxyError(#[source] io::Error);
+        let error = dialer_failure(RelayTransportError::adapter(ProxyError(io::Error::other(
+            "route refused",
+        ))));
+        assert_eq!(
+            error.to_string(),
+            "datagram dialer: proxy connection failed: route refused"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
     /// A relay that advertises 3478 must still be tried on the web client port, since which of the
     /// two a host actually serves is not visible in the offer.
     #[test]
@@ -952,6 +1439,256 @@ mod tests {
     fn dial_candidates_does_not_duplicate_the_web_client_port() {
         let advertised: SocketAddr = "170.78.54.98:3480".parse().unwrap();
         assert_eq!(dial_candidates(advertised), vec![advertised]);
+    }
+
+    /// A dial that answers after `ms`, as `answer`.
+    fn dial(
+        ms: u64,
+        answer: Result<&'static str>,
+    ) -> Pin<Box<dyn Future<Output = Result<&'static str>> + Send>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            answer
+        })
+    }
+
+    // This pins selection policy. Media routing still needs the same-host measurement described
+    // by `WEB_CLIENT_RELAY_PORT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_serving_both_ports_is_kept_on_the_web_client_port() {
+        let runtime = crate::runtime_impl::TokioRuntime;
+        let kept = prefer_web_client_port(
+            &runtime,
+            dial(80, Ok("advertised")),
+            dial(140, Ok("web client")),
+        )
+        .await
+        .expect("a relay");
+        assert_eq!(
+            kept,
+            ("web client", PortChoice::BothAnsweredPreferredWebClient)
+        );
+    }
+
+    /// Both handshakes completed, so the log must not claim the advertised port went unserved.
+    #[test]
+    fn the_log_says_both_ports_answered_when_the_web_client_port_was_preferred() {
+        let advertised: SocketAddr = "57.144.43.57:3478".parse().unwrap();
+        let kept: SocketAddr = "57.144.43.57:3480".parse().unwrap();
+        let line = connected_message(kept, advertised, PortChoice::BothAnsweredPreferredWebClient);
+        assert_eq!(
+            line,
+            "voip: relay media connected on 57.144.43.57:3480 (advertised 57.144.43.57:3478): \
+             both ports answered; preferred the web-client port"
+        );
+        assert!(!line.contains("NOT serve"), "{line}");
+        let line = connected_message(kept, advertised, PortChoice::AdvertisedFailed);
+        assert!(line.ends_with("the advertised port failed"), "{line}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_advertised_port_is_kept_when_the_web_client_port_does_not_answer() {
+        let runtime = crate::runtime_impl::TokioRuntime;
+        // Silent: answers long after the grace, as a host not serving it at all would never.
+        let kept = prefer_web_client_port(
+            &runtime,
+            dial(80, Ok("advertised")),
+            dial(60_000, Ok("web client")),
+        )
+        .await
+        .expect("a relay");
+        assert_eq!(kept, ("advertised", PortChoice::GraceExpired));
+        let kept = prefer_web_client_port(
+            &runtime,
+            dial(80, Ok("advertised")),
+            dial(200, Err(NativeRelayError::Handshake("refused".into()))),
+        )
+        .await
+        .expect("a relay");
+        assert_eq!(kept, ("advertised", PortChoice::WebClientFailed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn either_port_alone_is_enough_and_both_failing_names_both() {
+        let runtime = crate::runtime_impl::TokioRuntime;
+        let kept = prefer_web_client_port(
+            &runtime,
+            dial(
+                10,
+                Err(NativeRelayError::Handshake("advertised: timed out".into())),
+            ),
+            dial(300, Ok("web client")),
+        )
+        .await
+        .expect("a relay");
+        assert_eq!(kept, ("web client", PortChoice::AdvertisedFailed));
+        let kept = prefer_web_client_port(
+            &runtime,
+            dial(90, Ok("advertised")),
+            dial(10, Ok("web client")),
+        )
+        .await
+        .expect("a relay");
+        assert_eq!(
+            kept,
+            ("web client", PortChoice::WebClientFirst),
+            "the web-client port answering first is kept at once"
+        );
+        let error = prefer_web_client_port::<&str, _, _>(
+            &runtime,
+            dial(
+                10,
+                Err(NativeRelayError::Handshake("advertised: refused".into())),
+            ),
+            dial(
+                20,
+                Err(NativeRelayError::Handshake("web client: refused".into())),
+            ),
+        )
+        .await
+        .expect_err("no relay");
+        let message = error.to_string();
+        assert!(
+            message.contains("advertised") && message.contains("web client"),
+            "{message}"
+        );
+    }
+
+    /// A packet that would fail its SRTP tag still counts as RTP before decryption.
+    #[test]
+    fn the_inbound_tally_counts_each_kind_before_decryption() {
+        let mut tally = InboundTally::new(None);
+        let mut rtp = [0u8; 12]; // payload type 120, never decrypted here
+        rtp[0] = 0x80;
+        rtp[1] = 0x78;
+        let mut rtcp = [0u8; 8]; // receiver report
+        rtcp[0] = 0x81;
+        rtcp[1] = 0xc9;
+        tally.count(&[0x00, 0x01, 0x00, 0x00]); // STUN Binding Request
+        tally.count(&rtp);
+        tally.count(&rtp);
+        tally.count(&rtcp);
+        tally.count(&[0x80]); // too short to classify
+        assert_eq!(
+            (tally.stun, tally.rtp, tally.rtcp, tally.other),
+            (1, 2, 1, 1)
+        );
+    }
+
+    #[test]
+    fn the_inbound_tally_unwraps_group_media_before_classifying() {
+        let mut tally = InboundTally::new(None);
+        for (format, header_len) in [(2, 8), (4, 12), (7, 18)] {
+            for payload_type in [120, 201] {
+                let mut packet = vec![0; header_len + 12];
+                packet[0] = 0x09;
+                packet[1] = format;
+                packet[header_len] = 0x80;
+                packet[header_len + 1] = payload_type;
+                tally.count(&packet);
+            }
+        }
+        assert_eq!(
+            (tally.stun, tally.rtp, tally.rtcp, tally.other),
+            (0, 3, 3, 0)
+        );
+    }
+
+    #[test]
+    fn the_inbound_tally_counts_malformed_group_envelopes_as_other() {
+        let mut tally = InboundTally::new(None);
+        for packet in [
+            &[0x09][..],
+            &[0x09, 3],
+            &[0x09, 2, 0, 0, 0, 0, 0, 0],
+            &[0x09, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 120],
+            &[
+                0x09, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ] {
+            tally.count(packet);
+        }
+        assert_eq!(
+            (tally.stun, tally.rtp, tally.rtcp, tally.other),
+            (0, 0, 0, 5)
+        );
+    }
+
+    /// From review: the call driver gives a relay reconnect 10 s, and the factory's own deadline is
+    /// 12 s. An advertised port that answers at 9 s used to be returned at 9 s; the grace must not
+    /// hold it past either deadline, or a relay that was up ends the call.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_is_returned_inside_the_reconnect_deadline() {
+        let runtime = crate::runtime_impl::TokioRuntime;
+        let started = tokio::time::Instant::now();
+        let native = wacore::runtime::timeout(
+            &runtime,
+            RELAY_CONNECT_TIMEOUT,
+            prefer_web_client_port(
+                &runtime,
+                dial(9_000, Ok("advertised")),
+                dial(60_000, Ok("web client")),
+            ),
+        );
+        let result =
+            wacore::runtime::timeout(&runtime, std::time::Duration::from_secs(10), native).await;
+        let kept = result
+            .expect("inside the reconnect deadline")
+            .expect("inside the factory deadline")
+            .expect("a relay");
+        assert_eq!(kept, ("advertised", PortChoice::CutoffReached));
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_secs(9),
+            "kept at once"
+        );
+    }
+
+    /// The factory's own deadline on its own: the advertised port answers at 11 s, inside the 12 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_is_returned_inside_the_connect_deadline() {
+        let runtime = crate::runtime_impl::TokioRuntime;
+        let kept = wacore::runtime::timeout(
+            &runtime,
+            RELAY_CONNECT_TIMEOUT,
+            prefer_web_client_port(
+                &runtime,
+                dial(11_000, Ok("advertised")),
+                dial(60_000, Ok("web client")),
+            ),
+        )
+        .await
+        .expect("inside the factory deadline")
+        .expect("a relay");
+        assert_eq!(kept, ("advertised", PortChoice::CutoffReached));
+    }
+
+    /// An answer shortly before the cutoff gets only what is left of the grace, so the dial still
+    /// comes back by the cutoff; the web-client port is still preferred if it answers by then.
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_is_cut_short_at_the_cutoff() {
+        let runtime = crate::runtime_impl::TokioRuntime;
+        let started = tokio::time::Instant::now();
+        let kept = prefer_web_client_port(
+            &runtime,
+            dial(7_500, Ok("advertised")),
+            dial(60_000, Ok("web client")),
+        )
+        .await
+        .expect("a relay");
+        assert_eq!(kept, ("advertised", PortChoice::CutoffReached));
+        assert_eq!(started.elapsed(), WEB_CLIENT_PORT_GRACE_CUTOFF);
+        let kept = prefer_web_client_port(
+            &runtime,
+            dial(7_500, Ok("advertised")),
+            dial(7_900, Ok("web client")),
+        )
+        .await
+        .expect("a relay");
+        assert_eq!(
+            kept,
+            ("web client", PortChoice::BothAnsweredPreferredWebClient)
+        );
     }
 
     /// The channel type WA Web opens the media channel with has to decompose into the SCTP send
@@ -1262,6 +1999,15 @@ mod stack {
         assert!(!pair.client.is_open());
     }
 
+    /// A closed stack asks for no more timer wakeups. `handle_timeout` ignores a stopped stack, so a
+    /// deadline left over from the close (SCTP's shutdown timer) would never move on.
+    #[test]
+    fn a_closed_stack_wants_no_timer() {
+        let mut pair = Pair::connected();
+        pair.client.close(pair.now);
+        assert_eq!(pair.client.poll_timeout(), None);
+    }
+
     /// A relay that hangs up properly (SCTP SHUTDOWN, then DTLS close_notify) is reported as a clean
     /// close, not as a read error the call would surface as a failure.
     #[test]
@@ -1275,6 +2021,12 @@ mod stack {
             RelayDisconnectReason::from(e),
             RelayDisconnectReason::Closed
         ));
+        assert!(!pair.client.is_open());
+        assert!(
+            pair.client
+                .write_media(pair.now, &Bytes::from_static(b"closed"))
+                .is_err()
+        );
     }
 
     /// Garbage on the wire is one lost datagram, not a lost call: the socket is connected to the
@@ -1716,6 +2468,1011 @@ mod relay_failures {
         tokio::time::timeout(Duration::from_secs(30), body)
             .await
             .expect("the vanished-relay round-trip must complete within the bound");
+    }
+}
+
+/// The datagram dialer hook: every dial the native transport makes -- each raced candidate and every
+/// reconnect -- has to go through an installed [`DatagramDialer`], and a dialer that refuses must
+/// fail the dial rather than let it go direct. The advertised relays are documentation addresses
+/// (RFC 5737) that nothing answers on, so a dial that bypassed the hook could only time out.
+#[cfg(test)]
+mod datagram_dialer {
+    use super::loopback_relay::{accept_relay, next_packet};
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// A real UDP socket that counts the datagrams that cross it in each direction.
+    struct CountingFlow {
+        socket: UdpSocket,
+        sent: Arc<AtomicUsize>,
+        received: Arc<AtomicUsize>,
+    }
+
+    impl DialDatagram for CountingFlow {
+        fn poll_send(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let sent = ready!(self.socket.poll_send(cx, buf));
+            if sent.is_ok() {
+                self.sent.fetch_add(1, Ordering::SeqCst);
+            }
+            Poll::Ready(sent)
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let received = ready!(self.socket.poll_recv(cx, buf));
+            if received.is_ok() {
+                self.received.fetch_add(1, Ordering::SeqCst);
+            }
+            Poll::Ready(received)
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
+    /// Connects each requested relay to the loopback socket `routes` maps it to, and refuses the
+    /// rest. Records what it was asked for and the local address of every flow it opened.
+    #[derive(Default)]
+    struct RoutingDialer {
+        routes: Mutex<HashMap<SocketAddr, SocketAddr>>,
+        dialed: Mutex<Vec<SocketAddr>>,
+        locals: Mutex<Vec<SocketAddr>>,
+        sent: Arc<AtomicUsize>,
+        received: Arc<AtomicUsize>,
+    }
+
+    impl RoutingDialer {
+        fn route(&self, relay: SocketAddr, to: SocketAddr) {
+            self.routes.lock().unwrap().insert(relay, to);
+        }
+
+        fn dialed(&self) -> Vec<SocketAddr> {
+            self.dialed.lock().unwrap().clone()
+        }
+
+        fn locals(&self) -> Vec<SocketAddr> {
+            self.locals.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DatagramDialer for RoutingDialer {
+        async fn dial(&self, relay: SocketAddr) -> RelayResult<BoxedDatagram> {
+            self.dialed.lock().unwrap().push(relay);
+            let Some(to) = self.routes.lock().unwrap().get(&relay).copied() else {
+                return Err(RelayTransportError::adapter(io::Error::other(format!(
+                    "no route to {relay}"
+                ))));
+            };
+            let socket = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .map_err(RelayTransportError::adapter)?;
+            socket
+                .connect(to)
+                .await
+                .map_err(RelayTransportError::adapter)?;
+            self.locals
+                .lock()
+                .unwrap()
+                .push(socket.local_addr().map_err(RelayTransportError::adapter)?);
+            Ok(Box::new(CountingFlow {
+                socket,
+                sent: self.sent.clone(),
+                received: self.received.clone(),
+            }))
+        }
+    }
+
+    /// A loopback relay that accepts the first client to write to it, reporting where that client
+    /// wrote from.
+    async fn spawn_relay() -> (
+        SocketAddr,
+        tokio::task::JoinHandle<(SocketAddr, loopback_relay::AcceptedRelay)>,
+    ) {
+        let relay_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_udp.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut peek = [0u8; RELAY_DATAGRAM_BUF];
+            let (_, client) = relay_udp.peek_from(&mut peek).await.unwrap();
+            relay_udp.connect(client).await.unwrap();
+            (client, accept_relay(relay_udp).await)
+        });
+        (relay_addr, task)
+    }
+
+    /// One media packet each way over an open channel.
+    async fn round_trip(
+        chan: &dyn RelayTransport,
+        events: &async_channel::Receiver<RelayTransportEvent>,
+        relay: &loopback_relay::AcceptedRelay,
+    ) {
+        chan.send(Bytes::from_static(&[0x90, 0x78, 1, 1]))
+            .await
+            .expect("client writes into the open channel");
+        assert_eq!(
+            next_packet(relay).await.as_deref(),
+            Some(&[0x90, 0x78, 1, 1][..]),
+            "the relay reads what the client wrote"
+        );
+        relay
+            .outbound
+            .send(Bytes::from_static(&[0x90, 0x78, 2, 2]))
+            .await
+            .expect("relay writes into the open channel");
+        loop {
+            match events.recv().await.expect("client event stream open") {
+                RelayTransportEvent::PacketReceived(p) => {
+                    assert_eq!(
+                        &p[..],
+                        &[0x90, 0x78, 2, 2],
+                        "the client reads what the relay wrote"
+                    );
+                    break;
+                }
+                RelayTransportEvent::Disconnected(reason) => {
+                    panic!("channel ended before the relay's packet arrived: {reason:?}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Both raced candidates are offered to the dialer, the one it routes carries the whole
+    /// handshake and the media, and the relay sees only the dialer's socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_candidate_and_all_media_go_through_the_dialer() {
+        let body = async {
+            let (relay_addr, relay_task) = spawn_relay().await;
+            let advertised: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+            let dialer = Arc::new(RoutingDialer::default());
+            // Only the advertised port is routed: the web-client candidate is refused, which must
+            // fail that candidate alone and leave the other to win.
+            dialer.route(advertised, relay_addr);
+
+            let (chan, events) = RelayMediaChannelFactory::new(
+                advertised,
+                Arc::new(crate::runtime_impl::TokioRuntime),
+            )
+            .with_dialer(dialer.clone())
+            .connect()
+            .await
+            .expect("relay connect through the dialer");
+            let (client_seen, relay) = relay_task.await.unwrap();
+
+            assert_eq!(
+                dialer.dialed(),
+                dial_candidates(advertised),
+                "both candidates are dialled through the hook, advertised port first"
+            );
+            assert_eq!(
+                dialer.locals(),
+                vec![client_seen],
+                "the relay only ever hears from the socket the dialer opened"
+            );
+            round_trip(&*chan, &events, &relay).await;
+            assert!(
+                dialer.sent.load(Ordering::SeqCst) > 0,
+                "nothing was sent through the dialer"
+            );
+            assert!(
+                dialer.received.load(Ordering::SeqCst) > 0,
+                "nothing was received through the dialer"
+            );
+
+            chan.disconnect().await;
+            relay.driver.abort();
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the dialled round-trip must complete within the bound");
+    }
+
+    /// A reconnect is a new dial, and it has to reach the same dialer: losing it here would put the
+    /// rest of the call on a direct socket without anyone having asked for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_dials_the_new_relay_through_the_same_dialer() {
+        let body = async {
+            let (first_addr, first_task) = spawn_relay().await;
+            let (second_addr, second_task) = spawn_relay().await;
+            // Both on the web-client port, so each connect is a single dial and the record below
+            // is exactly one address per connect.
+            let first: SocketAddr = "192.0.2.1:3480".parse().unwrap();
+            let second: SocketAddr = "192.0.2.2:3480".parse().unwrap();
+            let dialer = Arc::new(RoutingDialer::default());
+            dialer.route(first, first_addr);
+            dialer.route(second, second_addr);
+
+            let (chan, _events) =
+                RelayMediaChannelFactory::new(first, Arc::new(crate::runtime_impl::TokioRuntime))
+                    .with_dialer(dialer.clone())
+                    .connect()
+                    .await
+                    .expect("first relay connect");
+            let (_, first_relay) = first_task.await.unwrap();
+
+            let sent_before = dialer.sent.load(Ordering::SeqCst);
+            let received_before = dialer.received.load(Ordering::SeqCst);
+            let (moved, moved_events) = chan
+                .reconnect(second)
+                .await
+                .expect("reconnect through the dialer");
+            let (client_seen, second_relay) = second_task.await.unwrap();
+
+            assert_eq!(dialer.dialed(), vec![first, second]);
+            assert_eq!(
+                dialer.locals().last(),
+                Some(&client_seen),
+                "the new relay only hears from the dialer's new socket"
+            );
+            round_trip(&*moved, &moved_events, &second_relay).await;
+            assert!(dialer.sent.load(Ordering::SeqCst) > sent_before);
+            assert!(dialer.received.load(Ordering::SeqCst) > received_before);
+
+            chan.disconnect().await;
+            moved.disconnect().await;
+            first_relay.driver.abort();
+            second_relay.driver.abort();
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the reconnect round-trip must complete within the bound");
+    }
+
+    /// Fail closed: a dialer that refuses every candidate fails the connect at once, naming the
+    /// relay and the dialer's reason, and nothing reaches the relay directly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusing_dialer_fails_the_connect_without_a_direct_dial() {
+        let relay_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_udp.local_addr().unwrap();
+        let dialer = Arc::new(RoutingDialer::default());
+
+        let factory =
+            RelayMediaChannelFactory::new(relay_addr, Arc::new(crate::runtime_impl::TokioRuntime))
+                .with_dialer(dialer.clone());
+        let connect = factory.connect();
+        // Far inside `RELAY_CONNECT_TIMEOUT`: a refusal is immediate, so only a fallback dial
+        // could still be running.
+        let outcome = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .expect("a refused dial must fail at once, not run out the connect timeout");
+        let error = match outcome {
+            Ok(_) => panic!("a refusing dialer must not yield a channel"),
+            Err(error) => error.to_string(),
+        };
+
+        assert!(
+            error.contains(&format!(
+                "{relay_addr}: datagram dialer: no route to {relay_addr}"
+            )),
+            "the error names the relay and keeps the dialer's reason, got: {error}"
+        );
+        assert_eq!(dialer.dialed(), dial_candidates(relay_addr));
+        let mut buf = [0u8; RELAY_DATAGRAM_BUF];
+        assert_eq!(
+            relay_udp.try_recv_from(&mut buf).map_err(|e| e.kind()),
+            Err(io::ErrorKind::WouldBlock),
+            "nothing may reach the relay outside the dialer"
+        );
+    }
+
+    /// Counts how many of one kind of thing were made and how many are still alive: an [`Alive`]
+    /// guard is made with each and dropped with it.
+    #[derive(Default)]
+    struct Census {
+        started: AtomicUsize,
+        live: AtomicUsize,
+    }
+
+    impl Census {
+        fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+
+        fn live(&self) -> usize {
+            self.live.load(Ordering::SeqCst)
+        }
+    }
+
+    /// One live instance on a [`Census`], for as long as it is held.
+    struct Alive(Arc<Census>);
+
+    impl Alive {
+        fn new(census: &Arc<Census>) -> Self {
+            census.started.fetch_add(1, Ordering::SeqCst);
+            census.live.fetch_add(1, Ordering::SeqCst);
+            Self(census.clone())
+        }
+    }
+
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// How [`InstrumentedDialer`] answers a dial for one address.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        /// The dial never completes.
+        Never,
+        /// The dial opens a flow that takes every datagram and never yields one: a relay that does
+        /// not answer.
+        Silently,
+        /// The dial opens a real UDP flow to this loopback address.
+        Via(SocketAddr),
+    }
+
+    /// The flow [`Answer::Silently`] opens.
+    struct SilentFlow {
+        _alive: Alive,
+    }
+
+    impl DialDatagram for SilentFlow {
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 9)))
+        }
+    }
+
+    /// The flow [`Answer::Via`] opens: a connected UDP socket, counted while it lives.
+    struct LiveFlow {
+        socket: UdpSocket,
+        _alive: Alive,
+    }
+
+    impl DialDatagram for LiveFlow {
+        fn poll_send(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.socket.poll_send(cx, buf)
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.socket.poll_recv(cx, buf)
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
+    /// Answers each address as told, and counts the dial futures and the flows it makes and how many
+    /// of each are still alive, so a test can see what a race or a timeout left behind.
+    struct InstrumentedDialer {
+        answers: HashMap<SocketAddr, Answer>,
+        dials: Arc<Census>,
+        flows: Arc<Census>,
+    }
+
+    impl InstrumentedDialer {
+        fn answering(answers: impl IntoIterator<Item = (SocketAddr, Answer)>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: answers.into_iter().collect(),
+                dials: Arc::default(),
+                flows: Arc::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl DatagramDialer for InstrumentedDialer {
+        async fn dial(&self, relay: SocketAddr) -> RelayResult<BoxedDatagram> {
+            // Lives exactly as long as this future: dropped when the dial returns or is cancelled.
+            let _dialing = Alive::new(&self.dials);
+            match self.answers.get(&relay).copied() {
+                None => Err(RelayTransportError::adapter(io::Error::other(format!(
+                    "no route to {relay}"
+                )))),
+                Some(Answer::Never) => std::future::pending().await,
+                Some(Answer::Silently) => Ok(Box::new(SilentFlow {
+                    _alive: Alive::new(&self.flows),
+                })),
+                Some(Answer::Via(to)) => {
+                    let socket = UdpSocket::bind("127.0.0.1:0")
+                        .await
+                        .map_err(RelayTransportError::adapter)?;
+                    socket
+                        .connect(to)
+                        .await
+                        .map_err(RelayTransportError::adapter)?;
+                    Ok(Box::new(LiveFlow {
+                        socket,
+                        _alive: Alive::new(&self.flows),
+                    }))
+                }
+            }
+        }
+    }
+
+    /// The race lets go of whatever the losing candidate still holds once it stops mattering: a dial
+    /// that is still pending, or a flow it opened that never answered. Run from both sides of the
+    /// race -- the web-client port winning outright, and the advertised port winning once the grace
+    /// for the web-client port runs out -- so both places the race drops a loser are covered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_losing_candidate_leaves_no_dial_or_flow_behind() {
+        let body = async {
+            let advertised: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+            let web_client = SocketAddr::new(advertised.ip(), WEB_CLIENT_RELAY_PORT);
+            for (loser, answer) in [
+                (advertised, Answer::Never),
+                (advertised, Answer::Silently),
+                (web_client, Answer::Never),
+                (web_client, Answer::Silently),
+            ] {
+                let winner = if loser == advertised {
+                    web_client
+                } else {
+                    advertised
+                };
+                let (relay_addr, relay_task) = spawn_relay().await;
+                let dialer = InstrumentedDialer::answering([
+                    (winner, Answer::Via(relay_addr)),
+                    (loser, answer),
+                ]);
+
+                let (chan, events) = RelayMediaChannelFactory::new(
+                    advertised,
+                    Arc::new(crate::runtime_impl::TokioRuntime),
+                )
+                .with_dialer(dialer.clone())
+                .connect()
+                .await
+                .expect("relay connect with the losing candidate left hanging");
+                let (_, relay) = relay_task.await.unwrap();
+
+                assert_eq!(dialer.dials.started(), 2, "both candidates are dialled");
+                assert_eq!(
+                    dialer.dials.live(),
+                    0,
+                    "no dial future outlives the race; the loser {loser} answered {answer:?}"
+                );
+                let opened = 1 + usize::from(matches!(answer, Answer::Silently));
+                assert_eq!(
+                    dialer.flows.started(),
+                    opened,
+                    "every candidate that completed its dial opened a flow"
+                );
+                // A loser's flow lives in its driver task, which the race aborts rather than drops in
+                // place, so the abort gets its turn before the count is read.
+                loopback_relay::wait_for(
+                    || dialer.flows.live() == 1,
+                    "every flow but the winner's to be dropped",
+                )
+                .await;
+                // And the one left alive is the winner's.
+                round_trip(&*chan, &events, &relay).await;
+
+                chan.disconnect().await;
+                loopback_relay::wait_for(
+                    || dialer.flows.live() == 0,
+                    "the winner's flow to be dropped after the hang-up",
+                )
+                .await;
+                relay.driver.abort();
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the cancelled-candidate races must complete within the bound");
+    }
+
+    /// A connect that no candidate ever answers -- one dial that never completes, one flow that never
+    /// hears back -- fails at `RELAY_CONNECT_TIMEOUT` rather than parking the caller, and leaves
+    /// neither the dial nor the flow running. Real time, not a paused clock: the stack's own timers
+    /// read the std clock, which a paused Tokio clock does not move.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connect_timeout_drops_every_pending_dial_and_flow() {
+        let body = async {
+            let advertised: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+            let dialer = InstrumentedDialer::answering([
+                (advertised, Answer::Never),
+                (
+                    SocketAddr::new(advertised.ip(), WEB_CLIENT_RELAY_PORT),
+                    Answer::Silently,
+                ),
+            ]);
+
+            let started = tokio::time::Instant::now();
+            let factory = RelayMediaChannelFactory::new(
+                advertised,
+                Arc::new(crate::runtime_impl::TokioRuntime),
+            )
+            .with_dialer(dialer.clone());
+            let outcome = tokio::time::timeout(
+                RELAY_CONNECT_TIMEOUT + Duration::from_secs(3),
+                factory.connect(),
+            )
+            .await
+            .expect("connect must give up at its own timeout, not park the caller");
+            let took = started.elapsed();
+            let error = match outcome {
+                Ok(_) => panic!("a connect nothing answered must not yield a channel"),
+                Err(error) => error.to_string(),
+            };
+
+            assert!(
+                error.contains("relay connect timed out"),
+                "the connect ends on its timeout, got: {error}"
+            );
+            assert!(
+                took >= RELAY_CONNECT_TIMEOUT,
+                "the connect gave up after {took:?}, before its {RELAY_CONNECT_TIMEOUT:?} timeout"
+            );
+            assert_eq!(dialer.dials.started(), 2, "both candidates are dialled");
+            assert_eq!(
+                dialer.flows.started(),
+                1,
+                "the web-client candidate opened its silent flow"
+            );
+            assert_eq!(
+                dialer.dials.live(),
+                0,
+                "the dial that never completed is dropped with the connect"
+            );
+            loopback_relay::wait_for(
+                || dialer.flows.live() == 0,
+                "the silent flow to be dropped after the timeout",
+            )
+            .await;
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the timed-out connect must complete within the bound");
+    }
+
+    /// Lets a test hold a flow's sends back, the way a proxy under pressure answers `Pending`.
+    #[derive(Default)]
+    struct SendGate {
+        /// Whether sends are held, and the sender to wake on release. One lock, so a release
+        /// cannot slip between a send's check and its waker registration.
+        state: Mutex<(bool, Option<std::task::Waker>)>,
+        held: AtomicUsize,
+    }
+
+    impl SendGate {
+        fn hold(&self) {
+            self.state.lock().unwrap().0 = true;
+        }
+
+        fn release(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.0 = false;
+            if let Some(waker) = state.1.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct GatedFlow {
+        socket: UdpSocket,
+        gate: Arc<SendGate>,
+    }
+
+    impl DialDatagram for GatedFlow {
+        fn poll_send(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            {
+                let mut state = self.gate.state.lock().unwrap();
+                if state.0 {
+                    state.1 = Some(cx.waker().clone());
+                    self.gate.held.fetch_add(1, Ordering::SeqCst);
+                    return Poll::Pending;
+                }
+            }
+            self.socket.poll_send(cx, buf)
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.socket.poll_recv(cx, buf)
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
+    struct GatedDialer {
+        to: SocketAddr,
+        gate: Arc<SendGate>,
+    }
+
+    #[async_trait]
+    impl DatagramDialer for GatedDialer {
+        async fn dial(&self, _relay: SocketAddr) -> RelayResult<BoxedDatagram> {
+            let socket = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .map_err(RelayTransportError::adapter)?;
+            socket
+                .connect(self.to)
+                .await
+                .map_err(RelayTransportError::adapter)?;
+            Ok(Box::new(GatedFlow {
+                socket,
+                gate: self.gate.clone(),
+            }))
+        }
+    }
+
+    /// A flow that cannot take a datagram yet must not stall the driver: the relay's packet is
+    /// still read and delivered while the client's send waits, and the held datagram goes out,
+    /// not lost, once the flow takes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_the_flow_holds_back_does_not_stall_the_driver() {
+        let body = async {
+            let (relay_addr, relay_task) = spawn_relay().await;
+            let gate = Arc::new(SendGate::default());
+            // The web-client port, so the connect is a single dial.
+            let (chan, events) = RelayMediaChannelFactory::new(
+                "192.0.2.1:3480".parse().unwrap(),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+            )
+            .with_dialer(Arc::new(GatedDialer {
+                to: relay_addr,
+                gate: gate.clone(),
+            }))
+            .connect()
+            .await
+            .expect("relay connect through the dialer");
+            let (_, relay) = relay_task.await.unwrap();
+
+            gate.hold();
+            chan.send(Bytes::from_static(&[0x90, 0x78, 1, 1]))
+                .await
+                .expect("client writes into the open channel");
+            loopback_relay::wait_for(
+                || gate.held.load(Ordering::SeqCst) > 0,
+                "the driver to offer its datagram to the held flow",
+            )
+            .await;
+
+            relay
+                .outbound
+                .send(Bytes::from_static(&[0x90, 0x78, 2, 2]))
+                .await
+                .expect("relay writes into the open channel");
+            let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match events.recv().await.expect("client event stream open") {
+                        RelayTransportEvent::PacketReceived(p) => break p,
+                        RelayTransportEvent::Disconnected(reason) => {
+                            panic!("channel ended while its send was held: {reason:?}")
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the driver kept reading while its send was held");
+            assert_eq!(&delivered[..], &[0x90, 0x78, 2, 2]);
+
+            gate.release();
+            assert_eq!(
+                next_packet(&relay).await.as_deref(),
+                Some(&[0x90, 0x78, 1, 1][..]),
+                "the held datagram goes out once the flow takes it"
+            );
+
+            chan.disconnect().await;
+            relay.driver.abort();
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the held-send round-trip must complete within the bound");
+    }
+
+    /// While a datagram is held the driver takes nothing more off the outbound queue: media backs
+    /// up there, at its bound, for `send` to drop, instead of piling up inside the stack.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_send_leaves_media_in_the_bounded_queue() {
+        let body = async {
+            let (relay_addr, relay_task) = spawn_relay().await;
+            let gate = Arc::new(SendGate::default());
+            let dialer = Arc::new(GatedDialer {
+                to: relay_addr,
+                gate: gate.clone(),
+            });
+            let (chan, _events) = connect_relay_media_via(
+                "192.0.2.1:3480".parse().unwrap(),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                Some(dialer),
+            )
+            .await
+            .expect("relay connect through the dialer");
+            let (_, relay) = relay_task.await.unwrap();
+
+            gate.hold();
+            chan.send(Bytes::from_static(&[0x90, 0x78, 1, 1]))
+                .await
+                .expect("client writes into the open channel");
+            loopback_relay::wait_for(
+                || gate.held.load(Ordering::SeqCst) > 0,
+                "the driver to offer its datagram to the held flow",
+            )
+            .await;
+            for _ in 0..2 * RELAY_SEND_CAP {
+                chan.send(Bytes::from_static(&[0x90, 0x78, 3, 3]))
+                    .await
+                    .expect("a full queue drops media rather than failing the send");
+            }
+            // Time for a driver that still drained the queue to empty it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                chan.outbound.len(),
+                RELAY_SEND_CAP,
+                "nothing is taken off the queue while a datagram is held"
+            );
+
+            gate.release();
+            chan.disconnect().await;
+            relay.driver.abort();
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the held-queue check must complete within the bound");
+    }
+
+    /// A hang-up that lands while the flow holds a datagram and the outbound queue behind it is full
+    /// still delivers all of that media before the goodbye: once the flow takes the held datagram,
+    /// the driver drains the closed queue in order, then closes, and `disconnect` returns inside its
+    /// deadline. Closing the queue is how `disconnect` asks for the hang-up, so it must not cost the
+    /// media already accepted into it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hang_up_behind_held_media_drains_the_queue_before_goodbye() {
+        let body = async {
+            let (relay_addr, relay_task) = spawn_relay().await;
+            let gate = Arc::new(SendGate::default());
+            let dialer = Arc::new(GatedDialer {
+                to: relay_addr,
+                gate: gate.clone(),
+            });
+            let (chan, _events) = connect_relay_media_via(
+                "192.0.2.1:3480".parse().unwrap(),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                Some(dialer),
+            )
+            .await
+            .expect("relay connect through the dialer");
+            let chan = Arc::new(chan);
+            let (_, relay) = relay_task.await.unwrap();
+            // Read the relay side as it arrives: its event queue is no deeper than the outbound one,
+            // so leaving it unread would drop media at the relay and blame the client for it.
+            let received = tokio::spawn(async move {
+                let mut got = Vec::new();
+                while let Some(packet) = next_packet(&relay).await {
+                    got.push(packet);
+                }
+                relay.driver.abort();
+                got
+            });
+            let media = |n: u16| {
+                let [hi, lo] = n.to_be_bytes();
+                Bytes::from(vec![0x90, 0x78, hi, lo])
+            };
+
+            gate.hold();
+            chan.send(media(0))
+                .await
+                .expect("client writes into the open channel");
+            loopback_relay::wait_for(
+                || gate.held.load(Ordering::SeqCst) > 0,
+                "the driver to offer its datagram to the held flow",
+            )
+            .await;
+            for n in 1..=RELAY_SEND_CAP as u16 {
+                chan.send(media(n))
+                    .await
+                    .expect("the queue takes media up to its bound");
+            }
+            assert_eq!(
+                chan.outbound.len(),
+                RELAY_SEND_CAP,
+                "the outbound queue is full behind the held datagram"
+            );
+
+            let started = tokio::time::Instant::now();
+            let hang_up = tokio::spawn({
+                let chan = chan.clone();
+                async move { chan.disconnect().await }
+            });
+            loopback_relay::wait_for(
+                || chan.outbound.is_closed(),
+                "disconnect to close the outbound queue",
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !hang_up.is_finished(),
+                "disconnect waits for the held media rather than abandoning it"
+            );
+            assert_eq!(
+                chan.outbound.len(),
+                RELAY_SEND_CAP,
+                "closing the queue for the hang-up keeps the media already in it"
+            );
+
+            gate.release();
+            let got = tokio::time::timeout(RELAY_DISCONNECT_TIMEOUT, received)
+                .await
+                .expect("the relay sees the channel close once the queue has drained")
+                .unwrap();
+            let expected: Vec<Bytes> = (0..=RELAY_SEND_CAP as u16).map(media).collect();
+            assert_eq!(
+                got.len(),
+                expected.len(),
+                "the relay reads the held datagram and every queued packet before the close"
+            );
+            assert!(
+                got == expected,
+                "the relay reads the held datagram first, then the queued packets in order"
+            );
+            hang_up.await.unwrap();
+            assert!(
+                started.elapsed() < RELAY_DISCONNECT_TIMEOUT,
+                "disconnect returns once the queue has drained and the goodbye is out, not at its \
+                 deadline"
+            );
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the hang-up behind held media must complete within the bound");
+    }
+
+    /// A hang-up whose goodbye the flow holds back still reaches the relay once the flow takes it,
+    /// and `disconnect` returns as soon as it has, well inside its deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hang_up_held_by_the_flow_still_says_goodbye() {
+        let body = async {
+            let (relay_addr, relay_task) = spawn_relay().await;
+            let gate = Arc::new(SendGate::default());
+            let (chan, _events) = RelayMediaChannelFactory::new(
+                "192.0.2.1:3480".parse().unwrap(),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+            )
+            .with_dialer(Arc::new(GatedDialer {
+                to: relay_addr,
+                gate: gate.clone(),
+            }))
+            .connect()
+            .await
+            .expect("relay connect through the dialer");
+            let (_, relay) = relay_task.await.unwrap();
+
+            gate.hold();
+            let started = tokio::time::Instant::now();
+            let hang_up = tokio::spawn({
+                let chan = chan.clone();
+                async move { chan.disconnect().await }
+            });
+            loopback_relay::wait_for(
+                || gate.held.load(Ordering::SeqCst) > 0,
+                "the driver to offer its goodbye to the held flow",
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !hang_up.is_finished(),
+                "the driver waits for the held goodbye"
+            );
+
+            gate.release();
+            let goodbye = tokio::time::timeout(Duration::from_secs(1), next_packet(&relay)).await;
+            assert_eq!(
+                goodbye.expect("the relay hears the goodbye once the flow takes it"),
+                None,
+                "the relay sees the channel close, with no media in between"
+            );
+            hang_up.await.unwrap();
+            assert!(
+                started.elapsed() < RELAY_DISCONNECT_TIMEOUT,
+                "disconnect returns once the goodbye is out, not at its deadline"
+            );
+            relay.driver.abort();
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the held-goodbye hang-up must complete within the bound");
+    }
+
+    /// A goodbye held past the close's own timers (SCTP's shutdown timer is due after 1 s) must not
+    /// turn the wait into a busy loop: the driver offers the held datagram again only when woken,
+    /// not on every pass of a timer that already fired.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_goodbye_does_not_spin_the_driver() {
+        let body = async {
+            let (relay_addr, relay_task) = spawn_relay().await;
+            let gate = Arc::new(SendGate::default());
+            let (chan, _events) = RelayMediaChannelFactory::new(
+                "192.0.2.1:3480".parse().unwrap(),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+            )
+            .with_dialer(Arc::new(GatedDialer {
+                to: relay_addr,
+                gate: gate.clone(),
+            }))
+            .connect()
+            .await
+            .expect("relay connect through the dialer");
+            let (_, relay) = relay_task.await.unwrap();
+
+            gate.hold();
+            let hang_up = tokio::spawn({
+                let chan = chan.clone();
+                async move { chan.disconnect().await }
+            });
+            loopback_relay::wait_for(
+                || gate.held.load(Ordering::SeqCst) > 0,
+                "the driver to offer its goodbye to the held flow",
+            )
+            .await;
+            // Past the shutdown timer, inside `disconnect`'s deadline.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let offers = gate.held.load(Ordering::SeqCst);
+            assert!(
+                offers < 50,
+                "the held goodbye was offered {offers} times: the driver is spinning"
+            );
+
+            gate.release();
+            let goodbye = tokio::time::timeout(Duration::from_secs(1), next_packet(&relay)).await;
+            assert_eq!(
+                goodbye.expect("the relay hears the goodbye once the flow takes it"),
+                None,
+                "the relay sees the channel close after the held goodbye"
+            );
+            hang_up.await.unwrap();
+            relay.driver.abort();
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the held-goodbye wait must complete within the bound");
     }
 }
 

@@ -27,9 +27,11 @@ struct CountingHttp(AtomicUsize);
 
 #[async_trait::async_trait]
 impl HttpClient for CountingHttp {
-    async fn execute(&self, _: HttpRequest) -> Result<HttpResponse, anyhow::Error> {
+    async fn execute(&self, _: HttpRequest) -> Result<HttpResponse, crate::http::HttpError> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        anyhow::bail!("picture mutations must not add an HTTP upload")
+        Err(crate::http::HttpError::adapter(std::io::Error::other(
+            "picture mutations must not add an HTTP upload",
+        )))
     }
 }
 
@@ -61,7 +63,7 @@ async fn fixture() -> (Arc<Client>, Arc<CapturingMockTransport>, Arc<CountingHtt
     );
     *client.noise_socket.lock().unwrap() = Some(Arc::new(socket));
     client.set_connected_for_test(true);
-    client.is_running.store(true, Ordering::Release);
+    client.set_driver_running_for_test(true, Ordering::Release);
     client.enter_live_mode_for_tests();
     (client, transport, http)
 }

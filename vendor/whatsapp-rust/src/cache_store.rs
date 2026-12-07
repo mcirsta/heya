@@ -14,7 +14,17 @@ use std::time::Duration;
 use crate::cache::Cache;
 use serde::{Serialize, de::DeserializeOwned};
 
-pub use wacore::store::cache::CacheStore;
+pub use wacore::store::cache::{CacheError, CacheResult, CacheStore};
+
+// Share JSON decoding independently of the cache's key and borrowed-key types.
+#[inline(never)]
+fn decode_cached_value<V: DeserializeOwned>(namespace: &str, key: &str, bytes: &[u8]) -> Option<V> {
+    serde_json::from_slice(bytes)
+        .inspect_err(|e| {
+            log::warn!("TypedCache[{namespace}]: deserialise failed for {key}: {e}");
+        })
+        .ok()
+}
 
 // ── Internal storage variant ──────────────────────────────────────────────────
 
@@ -44,10 +54,35 @@ where
     K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
+    #[cfg(test)]
+    pub(crate) fn local_for_tests(&self) -> Option<&Cache<K, V>> {
+        match &self.inner {
+            Inner::Local(cache) => Some(cache),
+            Inner::Custom { .. } => None,
+        }
+    }
+
+    pub(crate) fn on_runtime(mut self, runtime: &Arc<dyn wacore::runtime::Runtime>) -> Self {
+        self.inner = match self.inner {
+            Inner::Local(cache) => Inner::Local(cache.on_runtime(runtime)),
+            other => other,
+        };
+        self
+    }
+
     /// Wrap an in-process [`Cache`] (zero overhead vs. using the cache directly).
     pub fn from_local(cache: Cache<K, V>) -> Self {
         Self {
             inner: Inner::Local(cache),
+        }
+    }
+
+    /// Populate the in-process tier without invoking host code. Durable registry
+    /// reads use this while ordered with publication; custom stores are populated
+    /// only by authoritative writes, whose workers retain their ACK ownership.
+    pub(crate) async fn insert_local(&self, key: K, value: V) {
+        if let Inner::Local(cache) = &self.inner {
+            cache.insert(key, value).await;
         }
     }
 }
@@ -95,13 +130,7 @@ where
             } => {
                 let key_str = key.to_string();
                 match store.get(namespace, &key_str).await {
-                    Ok(Some(bytes)) => serde_json::from_slice(&bytes)
-                        .inspect_err(|e| {
-                            log::warn!(
-                                "TypedCache[{namespace}]: deserialise failed for {key_str}: {e}"
-                            );
-                        })
-                        .ok(),
+                    Ok(Some(bytes)) => decode_cached_value(namespace, &key_str, &bytes),
                     Ok(None) => None,
                     Err(e) => {
                         log::warn!("TypedCache[{namespace}]: get({key_str}) error: {e}");
@@ -109,6 +138,21 @@ where
                     }
                 }
             }
+        }
+    }
+
+    /// Publication must distinguish confirmed absence from an unavailable host
+    /// cache. Any stored bytes count as present, including malformed values.
+    pub(crate) async fn contains_key_checked<Q>(&self, key: &Q) -> CacheResult<bool>
+    where
+        K: Borrow<Q>,
+        Q: std::hash::Hash + Eq + Display + ?Sized,
+    {
+        match &self.inner {
+            Inner::Local(cache) => Ok(cache.get(key).await.is_some()),
+            Inner::Custom {
+                store, namespace, ..
+            } => Ok(store.get(namespace, &key.to_string()).await?.is_some()),
         }
     }
 
@@ -145,17 +189,28 @@ where
         K: Borrow<Q>,
         Q: std::hash::Hash + Eq + Display + ?Sized,
     {
+        let _ = self.try_invalidate(key).await;
+    }
+
+    /// Trust replacement must observe a failed host-cache deletion.
+    pub(crate) async fn try_invalidate<Q>(&self, key: &Q) -> CacheResult<()>
+    where
+        K: Borrow<Q>,
+        Q: std::hash::Hash + Eq + Display + ?Sized,
+    {
         match &self.inner {
             Inner::Local(cache) => cache.invalidate(key).await,
             Inner::Custom {
                 store, namespace, ..
             } => {
                 let key_str = key.to_string();
-                if let Err(e) = store.delete(namespace, &key_str).await {
-                    log::warn!("TypedCache[{namespace}]: delete({key_str}) error: {e}");
+                if let Err(error) = store.delete(namespace, &key_str).await {
+                    log::warn!("TypedCache[{namespace}]: delete({key_str}) error: {error}");
+                    return Err(error);
                 }
             }
         }
+        Ok(())
     }
 
     /// Remove all entries, awaiting completion for custom backends.

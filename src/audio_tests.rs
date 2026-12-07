@@ -8,7 +8,7 @@ use crate::{
 };
 use whatsapp_rust::{
     prelude::wa,
-    waproto::{buffa::MessageField, codec},
+    waproto::{codec, protobuf::MessageField},
 };
 
 #[path = "audio_lifecycle_tests.rs"]

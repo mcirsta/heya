@@ -6,7 +6,6 @@
 
 use core::mem::size_of;
 
-use anyhow::{Result, anyhow, bail};
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeRef, Server};
 
@@ -15,7 +14,7 @@ use crate::types::group_call::{
     CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, GROUP_CALL_MAX_PARTICIPANTS,
     GroupCallDevice, GroupCallEncRekey, GroupCallParticipant, GroupCallRelay,
     GroupCallRelayEndpoint, GroupCallUpdate, ScreenShare, ScreenShareState, WaitingRoom,
-    WaitingRoomUser,
+    WaitingRoomUser, group_call_min_remote_participants,
 };
 
 use super::call::{
@@ -28,6 +27,150 @@ const MAX_RELAY_TOKENS: usize = 64;
 // Call links may queue more users for approval than the 32 endpoints that can be connected at once.
 const MAX_WAITING_ROOM_USERS: usize = 128;
 const MAX_WAITING_ROOM_RETAINED_BYTES: usize = 1024 * 1024;
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum GroupCallBuildError {
+    #[error("call id is required")]
+    MissingCallId,
+    #[error("call stanza id is required")]
+    MissingStanzaId,
+    #[error("call creator is required")]
+    MissingCreator,
+    #[error("group-bound offer requires self and at least one remote participant")]
+    GroupOfferNeedsRemote,
+    #[error("group offer requires self and at least two remote participants")]
+    OfferNeedsTwoRemotes,
+    #[error("group offer has {actual} participants, maximum is {max}", max = GROUP_CALL_MAX_PARTICIPANTS)]
+    TooManyParticipants { actual: usize },
+    #[error("group offer audio rate must be non-zero")]
+    InvalidAudioRate,
+    #[error("group offer group_jid must use @g.us")]
+    InvalidGroupJid,
+    #[error("group invite target is required")]
+    MissingInviteTarget,
+    #[error("group invite requires at least one target device")]
+    MissingInviteDevices,
+    #[error("group invite requires an active roster")]
+    MissingInviteRoster,
+    #[error("group invite device orientation must be quarter turns in 0..=3")]
+    InvalidOrientation,
+    #[error("participant {participant} has no jid")]
+    MissingParticipantJid { participant: usize },
+    #[error("participant {participant} has no devices")]
+    MissingParticipantDevices { participant: usize },
+    #[error("participant {participant} device {device} has no jid")]
+    MissingParticipantDeviceJid { participant: usize, device: usize },
+    #[error("{0}")]
+    DeviceIdentity(#[from] crate::send::DeviceIdentityError),
+    #[error("group epoch transaction id must be non-zero")]
+    MissingTransactionId,
+    #[error("group epoch ciphertext target does not match stanza target")]
+    EpochTargetMismatch,
+    #[error("group epoch ciphertext is empty")]
+    EmptyEpochCiphertext,
+    #[error("unsupported group epoch encryption type")]
+    UnsupportedEpochEncryption,
+    #[error("pre-key group epoch requires device identity")]
+    MissingDeviceIdentity,
+    #[error("call-link token is required")]
+    MissingLinkToken,
+    #[error("call-link capability is required")]
+    MissingLinkCapability,
+    #[error("call request id is required")]
+    MissingRequestId,
+    #[error("waiting-room user is required")]
+    MissingWaitingRoomUser,
+    #[error("raise-hand target is required")]
+    MissingRaiseHandTarget,
+    #[error("screen-share target is required")]
+    MissingScreenShareTarget,
+}
+
+debug_as_display!(GroupCallBuildError);
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum GroupCallParseError {
+    #[error("group_update is missing group_info")]
+    MissingGroupInfo,
+    #[error("unexpected group snapshot envelope")]
+    InvalidSnapshotEnvelope,
+    #[error("group offer rejected with error {0}")]
+    OfferRejected(String),
+    #[error("group_info group-jid does not match offer")]
+    GroupJidMismatch,
+    #[error("group_info call-id does not match offer")]
+    CallIdMismatch,
+    #[error("group_info call-creator does not match offer")]
+    CreatorMismatch,
+    #[error("expected an enc_rekey stanza")]
+    ExpectedEncRekey,
+    #[error("enc_rekey is missing encopt")]
+    MissingEncopt,
+    #[error("enc_rekey is missing enc")]
+    MissingEnc,
+    #[error("unsupported group epoch encryption")]
+    UnsupportedEpochEncryption,
+    #[error("enc_rekey has no ciphertext")]
+    MissingCiphertext,
+    #[error("requested call-link token is empty")]
+    EmptyRequestedToken,
+    #[error("<link_join> ack has neither waiting_room nor group_info")]
+    MissingJoinResult,
+    #[error("waiting-room token differs from the requested call link")]
+    WaitingRoomTokenMismatch,
+    #[error("<link_join> waiting-room-only ack is not enabled")]
+    WaitingRoomNotEnabled,
+    #[error("waiting-room and admitted group identities differ")]
+    WaitingRoomIdentityMismatch,
+    #[error("waiting-room and admitted group media modes differ")]
+    WaitingRoomMediaMismatch,
+    #[error("expected a waiting_room_update stanza")]
+    ExpectedWaitingRoomUpdate,
+    #[error("waiting_room_update is missing waiting_room")]
+    MissingWaitingRoom,
+    #[error("waiting-room update identity mismatch")]
+    WaitingRoomUpdateMismatch,
+    #[error("expected a waiting_room stanza")]
+    ExpectedWaitingRoom,
+    #[error("waiting-room snapshot exceeds the user limit")]
+    WaitingRoomUserLimit,
+    #[error("waiting-room snapshot exceeds the retained-byte limit")]
+    WaitingRoomByteLimit,
+    #[error("expected a user_action stanza")]
+    ExpectedUserAction,
+    #[error("unsupported group user action")]
+    UnsupportedUserAction,
+    #[error("user_action is missing raise_hand")]
+    MissingRaiseHand,
+    #[error("invalid raise-hand-state")]
+    InvalidRaiseHandState,
+    #[error("expected a screen_share stanza")]
+    ExpectedScreenShare,
+    #[error("unsupported screen-share state")]
+    UnsupportedScreenShareState,
+    #[error("unexpected {expected} ack envelope")]
+    InvalidAckEnvelope { expected: String },
+    #[error("{expected} rejected with error {error}")]
+    AckRejected { expected: String, error: String },
+    #[error("<ack type={expected}> missing payload")]
+    MissingAckPayload { expected: String },
+    #[error("unsupported call-link media")]
+    UnsupportedLinkMedia,
+    #[error("unexpected group-call attributes")]
+    UnexpectedAttributes,
+    #[error("missing group-call string attribute")]
+    MissingStringAttribute,
+    #[error("missing or invalid group-call jid")]
+    MissingJidAttribute,
+    #[error("missing group-call integer attribute")]
+    MissingIntegerAttribute,
+    #[error("invalid group-call integer attribute")]
+    InvalidIntegerAttribute,
+}
+
+debug_as_display!(GroupCallParseError);
 
 // Group signaling is control-plane traffic. Marking its entry points cold keeps fat LTO from
 // expanding parser and builder error paths into the default call handler.
@@ -74,7 +217,7 @@ pub fn build_active_group_preaccept(
     call_creator: &Jid,
     request_id: &str,
     video: bool,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, call_creator)?;
     Ok(build_preaccept(
         call_id,
@@ -93,7 +236,7 @@ pub fn build_active_group_accept(
     call_creator: &Jid,
     request_id: &str,
     video: bool,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, call_creator)?;
     Ok(build_accept(&AcceptParams {
         call_id,
@@ -113,19 +256,24 @@ pub fn build_active_group_accept(
 
 /// Build an initial group offer in the server-enforced child order.
 #[cold]
-pub fn build_initial_group_offer(params: &InitialGroupOfferParams<'_>) -> Result<Node> {
+pub fn build_initial_group_offer(
+    params: &InitialGroupOfferParams<'_>,
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(params.call_id, params.id, params.call_creator)?;
-    if params.participants.len() < 3 {
-        bail!("group offer requires self and at least two remote participants");
+    let min_remote = group_call_min_remote_participants(params.group_jid.is_some());
+    if params.participants.len() < 1 + min_remote {
+        if params.group_jid.is_some() {
+            return Err(GroupCallBuildError::GroupOfferNeedsRemote);
+        }
+        return Err(GroupCallBuildError::OfferNeedsTwoRemotes);
     }
     if params.participants.len() > GROUP_CALL_MAX_PARTICIPANTS {
-        bail!(
-            "group offer has {} participants, maximum is {GROUP_CALL_MAX_PARTICIPANTS}",
-            params.participants.len()
-        );
+        return Err(GroupCallBuildError::TooManyParticipants {
+            actual: params.participants.len(),
+        });
     }
     if params.audio_rate == 0 {
-        bail!("group offer audio rate must be non-zero");
+        return Err(GroupCallBuildError::InvalidAudioRate);
     }
 
     let users = build_group_users(params.participants, Some(params.call_creator), params.video)?;
@@ -142,7 +290,7 @@ pub fn build_initial_group_offer(params: &InitialGroupOfferParams<'_>) -> Result
     let mut action = call_action("offer", params.call_id, params.call_creator, children);
     if let Some(group_jid) = params.group_jid {
         if group_jid.server != Server::Group {
-            bail!("group offer group_jid must use @g.us");
+            return Err(GroupCallBuildError::InvalidGroupJid);
         }
         action.attrs.insert("group-jid", group_jid);
     }
@@ -155,20 +303,22 @@ pub fn build_initial_group_offer(params: &InitialGroupOfferParams<'_>) -> Result
 
 /// Build a singular offer for a participant joining an already-active call.
 #[cold]
-pub fn build_group_invite_offer(params: &GroupInviteOfferParams<'_>) -> Result<Node> {
+pub fn build_group_invite_offer(
+    params: &GroupInviteOfferParams<'_>,
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(params.call_id, params.id, params.call_creator)?;
     if params.to.user.is_empty() {
-        bail!("group invite target is required");
+        return Err(GroupCallBuildError::MissingInviteTarget);
     }
     if params.target_devices.is_empty() {
-        bail!("group invite requires at least one target device");
+        return Err(GroupCallBuildError::MissingInviteDevices);
     }
     if params.participants.is_empty() {
-        bail!("group invite requires an active roster");
+        return Err(GroupCallBuildError::MissingInviteRoster);
     }
 
     if params.device_orientation > 3 {
-        bail!("group invite device orientation must be quarter turns in 0..=3");
+        return Err(GroupCallBuildError::InvalidOrientation);
     }
 
     let mut children = vec![audio_opus("16000")];
@@ -193,15 +343,19 @@ pub fn build_group_invite_offer(params: &GroupInviteOfferParams<'_>) -> Result<N
 
 #[cold]
 #[inline(never)]
-fn validate_call_identity(call_id: &str, id: &str, creator: &Jid) -> Result<()> {
+fn validate_call_identity(
+    call_id: &str,
+    id: &str,
+    creator: &Jid,
+) -> Result<(), GroupCallBuildError> {
     if call_id.is_empty() {
-        bail!("call id is required");
+        return Err(GroupCallBuildError::MissingCallId);
     }
     if id.is_empty() {
-        bail!("call stanza id is required");
+        return Err(GroupCallBuildError::MissingStanzaId);
     }
     if creator.user.is_empty() {
-        bail!("call creator is required");
+        return Err(GroupCallBuildError::MissingCreator);
     }
     Ok(())
 }
@@ -212,19 +366,26 @@ fn build_group_users(
     participants: &[GroupCallParticipant],
     video_creator: Option<&Jid>,
     video: bool,
-) -> Result<Vec<Node>> {
+) -> Result<Vec<Node>, GroupCallBuildError> {
     let mut users = Vec::with_capacity(participants.len());
     for (participant_index, participant) in participants.iter().enumerate() {
         if participant.jid.user.is_empty() {
-            bail!("participant {participant_index} has no jid");
+            return Err(GroupCallBuildError::MissingParticipantJid {
+                participant: participant_index,
+            });
         }
         if participant.devices.is_empty() {
-            bail!("participant {participant_index} has no devices");
+            return Err(GroupCallBuildError::MissingParticipantDevices {
+                participant: participant_index,
+            });
         }
         let mut devices = Vec::with_capacity(participant.devices.len());
         for (device_index, device) in participant.devices.iter().enumerate() {
             if device.jid.user.is_empty() {
-                bail!("participant {participant_index} device {device_index} has no jid");
+                return Err(GroupCallBuildError::MissingParticipantDeviceJid {
+                    participant: participant_index,
+                    device: device_index,
+                });
             }
             let mut builder = NodeBuilder::new("device").attr("jid", &device.jid);
             if !device.capability.is_empty() {
@@ -261,20 +422,24 @@ fn build_group_users(
 
 /// Parse the group snapshot embedded in an active-call invitation.
 #[cold]
-pub fn parse_group_invite_snapshot(offer: &NodeRef<'_>) -> Result<Option<GroupCallUpdate>> {
+pub fn parse_group_invite_snapshot(
+    offer: &NodeRef<'_>,
+) -> Result<Option<GroupCallUpdate>, GroupCallParseError> {
     parse_group_snapshot(offer, GroupSnapshotEnvelope::Offer)
 }
 
 /// Parse an authoritative `<group_update>` action.
 #[cold]
-pub fn parse_group_update(node: &NodeRef<'_>) -> Result<GroupCallUpdate> {
+pub fn parse_group_update(node: &NodeRef<'_>) -> Result<GroupCallUpdate, GroupCallParseError> {
     parse_group_snapshot(node, GroupSnapshotEnvelope::Update)?
-        .ok_or_else(|| group_stanza_error("group_update is missing group_info"))
+        .ok_or(GroupCallParseError::MissingGroupInfo)
 }
 
 /// Parse the group snapshot returned by an initial offer or link join.
 #[cold]
-pub fn parse_initial_group_call_ack(node: &NodeRef<'_>) -> Result<Option<GroupCallUpdate>> {
+pub fn parse_initial_group_call_ack(
+    node: &NodeRef<'_>,
+) -> Result<Option<GroupCallUpdate>, GroupCallParseError> {
     parse_group_snapshot(node, GroupSnapshotEnvelope::Ack)
 }
 
@@ -285,27 +450,75 @@ enum GroupSnapshotEnvelope {
     Ack,
 }
 
+/// How the call service answered an initial group offer.
+///
+/// The initial offer ack is the only snapshot whose parser does not run through
+/// `validate_call_ack`, so its `error` attribute is classified here instead of being read as a
+/// whole-call refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OfferAckStatus {
+    /// No `error` attribute, an empty one, or `0`: the action was served.
+    Success,
+    /// `207`, multi-status: the ack itself was served while individual participants failed, so
+    /// the snapshot beside it still describes the call and carries their per-entry errors.
+    MultiStatus,
+    /// Any other code the service named: the action was refused.
+    Refused(String),
+}
+
+/// Classify a group-call ack's top-level `error` as a status. An absent attribute is `0`, which
+/// is the value WA Web dispatches (`maybeAttrString("error") ?? "0"` in
+/// `WAWebVoipSendSignalingXmpp`), and the service's own offer-ack deserializer continues for `0`
+/// and `207` only — every other code stops the action there. This is the ack's status alone:
+/// a failing participant reports its own code on its roster entry, and the two never substitute
+/// for one another.
+fn offer_ack_status(node: &NodeRef<'_>) -> OfferAckStatus {
+    let Some(status) = node
+        .get_attr("error")
+        .map(|value| value.as_str().into_owned())
+        .filter(|status| !status.is_empty())
+    else {
+        return OfferAckStatus::Success;
+    };
+    match status.as_str() {
+        "0" => OfferAckStatus::Success,
+        "207" => OfferAckStatus::MultiStatus,
+        _ => OfferAckStatus::Refused(status),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn parse_group_snapshot(
     node: &NodeRef<'_>,
     envelope: GroupSnapshotEnvelope,
-) -> Result<Option<GroupCallUpdate>> {
+) -> Result<Option<GroupCallUpdate>, GroupCallParseError> {
     let expected_tag = match envelope {
         GroupSnapshotEnvelope::Offer => CallActionTag::Offer.as_str(),
         GroupSnapshotEnvelope::Update => CallActionTag::GroupUpdate.as_str(),
         GroupSnapshotEnvelope::Ack => "ack",
     };
     if node.tag != expected_tag {
-        return Err(group_stanza_error("unexpected group snapshot envelope"));
+        return Err(GroupCallParseError::InvalidSnapshotEnvelope);
+    }
+    // The ack's `error` is a status, not by itself a refusal of the whole call: `0` serves the
+    // action and `207` serves it while individual participants fail, and both still deliver the
+    // snapshot — and each entry's own error — below. Only another code stops the action, and it
+    // surfaces here with its code so a real refusal such as `427` stays visible; without this a
+    // successful ack would be read as a refusal and a `207` would discard the roster it carries.
+    if matches!(envelope, GroupSnapshotEnvelope::Ack) {
+        match offer_ack_status(node) {
+            OfferAckStatus::Success | OfferAckStatus::MultiStatus => {}
+            OfferAckStatus::Refused(code) => {
+                return Err(GroupCallParseError::OfferRejected(code));
+            }
+        }
     }
 
     let group_info = node.get_optional_child("group_info");
     let Some(group_info) = group_info else {
         return match envelope {
-            GroupSnapshotEnvelope::Update => {
-                Err(group_stanza_error("group_update is missing group_info"))
-            }
+            GroupSnapshotEnvelope::Update => Err(GroupCallParseError::MissingGroupInfo),
             GroupSnapshotEnvelope::Offer | GroupSnapshotEnvelope::Ack => Ok(None),
         };
     };
@@ -321,7 +534,7 @@ fn parse_group_snapshot(
         finish_attrs(&attrs)?;
     }
 
-    let mut update = parse_group_info(group_info, call_id, call_creator)?;
+    let mut update = parse_group_info(group_info, envelope, call_id, call_creator)?;
     match envelope {
         GroupSnapshotEnvelope::Offer => {
             if let Some(group_jid) = attrs.optional_jid("group-jid") {
@@ -330,7 +543,7 @@ fn parse_group_snapshot(
                     .as_ref()
                     .is_some_and(|nested| nested != &group_jid)
                 {
-                    bail!("group_info group-jid does not match offer");
+                    return Err(GroupCallParseError::GroupJidMismatch);
                 }
                 update.group_jid = Some(group_jid);
             }
@@ -338,12 +551,12 @@ fn parse_group_snapshot(
             if let Some(group_call_id) = group_attrs.optional_string("call-id")
                 && group_call_id != update.call_id
             {
-                bail!("group_info call-id does not match offer");
+                return Err(GroupCallParseError::CallIdMismatch);
             }
             if let Some(group_creator) = group_attrs.optional_jid("call-creator")
                 && group_creator != update.call_creator
             {
-                bail!("group_info call-creator does not match offer");
+                return Err(GroupCallParseError::CreatorMismatch);
             }
             if let Some(joinable) = attrs.optional_string("joinable") {
                 update.joinable = joinable.as_ref() == "1";
@@ -374,14 +587,29 @@ fn parse_group_snapshot(
 #[inline(never)]
 fn parse_group_info(
     node: &NodeRef<'_>,
+    envelope: GroupSnapshotEnvelope,
     call_id: String,
     call_creator: Jid,
-) -> Result<GroupCallUpdate> {
+) -> Result<GroupCallUpdate, GroupCallParseError> {
     let mut attrs = node.attrs();
     let group_jid = attrs.optional_jid("group-jid");
     let media = required_string(&mut attrs, "media")?;
-    let transaction_id = required_u32(&mut attrs, "transaction-id")?;
-    let connected_limit = required_u32(&mut attrs, "connected-limit")?;
+    // The initial offer's ack carries the authoritative roster as a partial snapshot: identity,
+    // media and participants. The ordering `transaction-id` and the `connected-limit` are
+    // update-plane state and arrive on the first `group_update`, so an ack that omits them is not
+    // malformed and must not be refused. Zero is exactly the state a freshly acked offer is in:
+    // no ordering transaction has been applied yet, and zero already means "no connected limit".
+    // The signed `offer`/`group_update` envelopes still require both.
+    let (transaction_id, connected_limit) = match envelope {
+        GroupSnapshotEnvelope::Ack => (
+            optional_u32(&mut attrs, "transaction-id")?.unwrap_or(0),
+            optional_u32(&mut attrs, "connected-limit")?.unwrap_or(0),
+        ),
+        GroupSnapshotEnvelope::Offer | GroupSnapshotEnvelope::Update => (
+            required_u32(&mut attrs, "transaction-id")?,
+            required_u32(&mut attrs, "connected-limit")?,
+        ),
+    };
     let joinable = attrs.optional_string("joinable").as_deref() == Some("1");
     let rekey_requested = attrs.optional_string("rekey").as_deref() == Some("1");
     let mut participants = Vec::new();
@@ -406,7 +634,9 @@ fn parse_group_info(
 
 #[cold]
 #[inline(never)]
-fn parse_group_participant(node: &NodeRef<'_>) -> Result<GroupCallParticipant> {
+fn parse_group_participant(
+    node: &NodeRef<'_>,
+) -> Result<GroupCallParticipant, GroupCallParseError> {
     let mut attrs = node.attrs();
     let jid = required_jid(&mut attrs, "jid")?;
     let pn = attrs.optional_jid("user_pn");
@@ -417,6 +647,10 @@ fn parse_group_participant(node: &NodeRef<'_>) -> Result<GroupCallParticipant> {
     let participant_type = attrs
         .optional_string("type")
         .map(|value| value.into_owned());
+    // The service's NACK code for this entry (`<user error="...">`). It rides on the roster entry
+    // itself, never on the ack, which is what keeps a `207` ack's success and this participant's
+    // failure as two separate, separately preserved facts.
+    let error = optional_u32(&mut attrs, "error")?;
     let mut devices = Vec::new();
     for child in node.children().unwrap_or_default() {
         if child.tag == "device" {
@@ -428,13 +662,14 @@ fn parse_group_participant(node: &NodeRef<'_>) -> Result<GroupCallParticipant> {
         .maybe_pn(pn)
         .maybe_state(state)
         .maybe_participant_type(participant_type)
+        .maybe_error(error)
         .devices(devices)
         .build())
 }
 
 #[cold]
 #[inline(never)]
-fn parse_group_device(node: &NodeRef<'_>) -> Result<GroupCallDevice> {
+fn parse_group_device(node: &NodeRef<'_>) -> Result<GroupCallDevice, GroupCallParseError> {
     let mut attrs = node.attrs();
     let jid = required_jid(&mut attrs, "jid")?;
     let platform = attrs
@@ -462,7 +697,7 @@ fn parse_group_device(node: &NodeRef<'_>) -> Result<GroupCallDevice> {
 
 #[cold]
 #[inline(never)]
-fn parse_group_relay(node: &NodeRef<'_>) -> Result<GroupCallRelay> {
+fn parse_group_relay(node: &NodeRef<'_>) -> Result<GroupCallRelay, GroupCallParseError> {
     let mut attrs = node.attrs();
     let transaction_id = optional_u32(&mut attrs, "transaction-id")?;
     let self_pid = optional_u32(&mut attrs, "self_pid")?;
@@ -502,7 +737,9 @@ fn parse_group_relay(node: &NodeRef<'_>) -> Result<GroupCallRelay> {
 
 #[cold]
 #[inline(never)]
-fn parse_group_relay_endpoint(node: &NodeRef<'_>) -> Result<GroupCallRelayEndpoint> {
+fn parse_group_relay_endpoint(
+    node: &NodeRef<'_>,
+) -> Result<GroupCallRelayEndpoint, GroupCallParseError> {
     let mut attrs = node.attrs();
     let relay_id = required_u32(&mut attrs, "relay_id")?;
     let token_id = required_u32(&mut attrs, "token_id")?;
@@ -562,22 +799,42 @@ fn parse_indexed_tokens(children: &[NodeRef<'_>], tag: &str) -> Vec<Vec<u8>> {
 
 /// Build one keygen-v2 group epoch delivery.
 #[cold]
-pub fn build_group_enc_rekey(params: &GroupEncRekeyParams<'_>) -> Result<Node> {
+pub fn build_group_enc_rekey(
+    params: &GroupEncRekeyParams<'_>,
+) -> Result<Node, GroupCallBuildError> {
+    build_group_enc_rekey_for_role(params, crate::send::SenderIdentityRole::Companion)
+}
+
+/// Build with an explicitly validated sender role. Primary ADV omission follows
+/// the same source-qualified policy as message and direct-call encryption.
+pub fn build_group_enc_rekey_for_role(
+    params: &GroupEncRekeyParams<'_>,
+    sender_role: crate::send::SenderIdentityRole,
+) -> Result<Node, GroupCallBuildError> {
+    use crate::send::{PrimaryDeviceIdentityPolicy, SenderIdentityRole};
+    sender_role.validate()?;
+    let device_identity = match sender_role {
+        SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit) => None,
+        _ => params.device_identity,
+    };
     validate_call_identity(params.call_id, params.id, params.call_creator)?;
     if params.transaction_id == 0 {
-        bail!("group epoch transaction id must be non-zero");
+        return Err(GroupCallBuildError::MissingTransactionId);
     }
     if params.device_key.device_jid != *params.to {
-        bail!("group epoch ciphertext target does not match stanza target");
+        return Err(GroupCallBuildError::EpochTargetMismatch);
     }
     if params.device_key.ciphertext.is_empty() {
-        bail!("group epoch ciphertext is empty");
+        return Err(GroupCallBuildError::EmptyEpochCiphertext);
     }
     if !matches!(params.device_key.enc_type.as_str(), "msg" | "pkmsg") {
-        bail!("unsupported group epoch encryption type");
+        return Err(GroupCallBuildError::UnsupportedEpochEncryption);
     }
-    if params.device_key.enc_type == "pkmsg" && params.device_identity.is_none() {
-        bail!("pre-key group epoch requires device identity");
+    if params.device_key.enc_type == "pkmsg"
+        && device_identity.is_none()
+        && sender_role == SenderIdentityRole::Companion
+    {
+        return Err(GroupCallBuildError::MissingDeviceIdentity);
     }
     let mut children = vec![
         NodeBuilder::new("encopt").attr("keygen", "2").build(),
@@ -588,7 +845,7 @@ pub fn build_group_enc_rekey(params: &GroupEncRekeyParams<'_>) -> Result<Node> {
             .bytes(params.device_key.ciphertext.clone())
             .build(),
     ];
-    if let Some(identity) = params.device_identity {
+    if let Some(identity) = device_identity {
         children.push(
             NodeBuilder::new("device-identity")
                 .bytes(identity.to_vec())
@@ -606,9 +863,9 @@ pub fn build_group_enc_rekey(params: &GroupEncRekeyParams<'_>) -> Result<Node> {
 
 /// Parse one keygen-v2 group epoch delivery.
 #[cold]
-pub fn parse_group_enc_rekey(node: &NodeRef<'_>) -> Result<GroupCallEncRekey> {
+pub fn parse_group_enc_rekey(node: &NodeRef<'_>) -> Result<GroupCallEncRekey, GroupCallParseError> {
     if node.tag.as_ref() != CallActionTag::EncRekey.as_str() {
-        return Err(group_stanza_error("expected an enc_rekey stanza"));
+        return Err(GroupCallParseError::ExpectedEncRekey);
     }
     let mut attrs = node.attrs();
     let call_id = required_string(&mut attrs, "call-id")?;
@@ -617,10 +874,10 @@ pub fn parse_group_enc_rekey(node: &NodeRef<'_>) -> Result<GroupCallEncRekey> {
     finish_attrs(&attrs)?;
     let encopt = node
         .get_optional_child("encopt")
-        .ok_or_else(|| group_stanza_error("enc_rekey is missing encopt"))?;
+        .ok_or(GroupCallParseError::MissingEncopt)?;
     let enc = node
         .get_optional_child("enc")
-        .ok_or_else(|| group_stanza_error("enc_rekey is missing enc"))?;
+        .ok_or(GroupCallParseError::MissingEnc)?;
     let mut encopt_attrs = encopt.attrs();
     let key_generation = required_u32(&mut encopt_attrs, "keygen")?;
     let mut enc_attrs = enc.attrs();
@@ -630,12 +887,12 @@ pub fn parse_group_enc_rekey(node: &NodeRef<'_>) -> Result<GroupCallEncRekey> {
         || encryption_version != 2
         || !matches!(encryption_type.as_str(), "msg" | "pkmsg")
     {
-        bail!("unsupported group epoch encryption");
+        return Err(GroupCallParseError::UnsupportedEpochEncryption);
     }
     let ciphertext = enc
         .content_bytes()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| group_stanza_error("enc_rekey has no ciphertext"))?
+        .ok_or(GroupCallParseError::MissingCiphertext)?
         .to_vec();
     Ok(GroupCallEncRekey::builder()
         .call_id(call_id)
@@ -650,7 +907,10 @@ pub fn parse_group_enc_rekey(node: &NodeRef<'_>) -> Result<GroupCallEncRekey> {
 
 /// Build a call-link creation request.
 #[cold]
-pub fn build_call_link_create(media: CallLinkMedia, request_id: &str) -> Result<Node> {
+pub fn build_call_link_create(
+    media: CallLinkMedia,
+    request_id: &str,
+) -> Result<Node, GroupCallBuildError> {
     build_call_service_request(
         request_id,
         NodeBuilder::new("link_create")
@@ -661,9 +921,13 @@ pub fn build_call_link_create(media: CallLinkMedia, request_id: &str) -> Result<
 
 /// Build a call-link preview request.
 #[cold]
-pub fn build_call_link_query(token: &str, media: CallLinkMedia, request_id: &str) -> Result<Node> {
+pub fn build_call_link_query(
+    token: &str,
+    media: CallLinkMedia,
+    request_id: &str,
+) -> Result<Node, GroupCallBuildError> {
     if token.trim().is_empty() {
-        bail!("call-link token is required");
+        return Err(GroupCallBuildError::MissingLinkToken);
     }
     build_call_service_request(
         request_id,
@@ -676,7 +940,11 @@ pub fn build_call_link_query(token: &str, media: CallLinkMedia, request_id: &str
 
 /// Build a call-link join request with the media capabilities of this client.
 #[cold]
-pub fn build_call_link_join(token: &str, media: CallLinkMedia, request_id: &str) -> Result<Node> {
+pub fn build_call_link_join(
+    token: &str,
+    media: CallLinkMedia,
+    request_id: &str,
+) -> Result<Node, GroupCallBuildError> {
     let capability = if media == CallLinkMedia::Video {
         &CAPABILITY_VIDEO_OFFER
     } else {
@@ -692,12 +960,12 @@ pub fn build_call_link_join_with_capability(
     media: CallLinkMedia,
     request_id: &str,
     capability: &[u8],
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     if token.trim().is_empty() {
-        bail!("call-link token is required");
+        return Err(GroupCallBuildError::MissingLinkToken);
     }
     if capability.is_empty() {
-        bail!("call-link capability is required");
+        return Err(GroupCallBuildError::MissingLinkCapability);
     }
     let mut children = vec![audio_opus("16000")];
     if media == CallLinkMedia::Video {
@@ -728,16 +996,16 @@ pub fn build_call_link_join_with_capability(
 
 #[cold]
 #[inline(never)]
-fn build_call_service_request(request_id: &str, action: Node) -> Result<Node> {
+fn build_call_service_request(request_id: &str, action: Node) -> Result<Node, GroupCallBuildError> {
     if request_id.is_empty() {
-        bail!("call request id is required");
+        return Err(GroupCallBuildError::MissingRequestId);
     }
     Ok(call_wrap(&Jid::new("", Server::Call), request_id, action))
 }
 
 /// Parse a link-creation response.
 #[cold]
-pub fn parse_call_link_create_ack(node: &NodeRef<'_>) -> Result<CallLink> {
+pub fn parse_call_link_create_ack(node: &NodeRef<'_>) -> Result<CallLink, GroupCallParseError> {
     let child = validated_call_ack_child(node, "link_create")?;
     let mut attrs = child.attrs();
     let token = required_string(&mut attrs, "token")?;
@@ -747,7 +1015,9 @@ pub fn parse_call_link_create_ack(node: &NodeRef<'_>) -> Result<CallLink> {
 
 /// Parse a link-preview response.
 #[cold]
-pub fn parse_call_link_query_ack(node: &NodeRef<'_>) -> Result<CallLinkPreview> {
+pub fn parse_call_link_query_ack(
+    node: &NodeRef<'_>,
+) -> Result<CallLinkPreview, GroupCallParseError> {
     let child = validated_call_ack_child(node, "link_query")?;
     let mut attrs = child.attrs();
     let token = required_string(&mut attrs, "token")?;
@@ -774,9 +1044,12 @@ pub fn parse_call_link_query_ack(node: &NodeRef<'_>) -> Result<CallLinkPreview> 
 
 /// Parse a link join that either admitted this endpoint or placed it in a waiting room.
 #[cold]
-pub fn parse_call_link_join_ack(node: &NodeRef<'_>, requested_token: &str) -> Result<CallLinkJoin> {
+pub fn parse_call_link_join_ack(
+    node: &NodeRef<'_>,
+    requested_token: &str,
+) -> Result<CallLinkJoin, GroupCallParseError> {
     if requested_token.is_empty() {
-        bail!("requested call-link token is empty");
+        return Err(GroupCallParseError::EmptyRequestedToken);
     }
     validate_call_ack(node, "link_join")?;
     let waiting = node
@@ -799,26 +1072,26 @@ pub fn parse_call_link_join_ack(node: &NodeRef<'_>, requested_token: &str) -> Re
             false,
             false,
         ),
-        (None, None) => bail!("<link_join> ack has neither waiting_room nor group_info"),
+        (None, None) => return Err(GroupCallParseError::MissingJoinResult),
     };
     if waiting
         .as_ref()
         .is_some_and(|waiting| waiting.link_token != requested_token)
     {
-        bail!("waiting-room token differs from the requested call link");
+        return Err(GroupCallParseError::WaitingRoomTokenMismatch);
     }
     if group.is_none() && !waiting_room_enabled {
-        bail!("<link_join> waiting-room-only ack is not enabled");
+        return Err(GroupCallParseError::WaitingRoomNotEnabled);
     }
     if let Some(group) = &group
         && (group.call_id != call_id || group.call_creator != call_creator)
     {
-        bail!("waiting-room and admitted group identities differ");
+        return Err(GroupCallParseError::WaitingRoomIdentityMismatch);
     }
     if let Some(group) = &group
         && group.media != media.as_str()
     {
-        bail!("waiting-room and admitted group media modes differ");
+        return Err(GroupCallParseError::WaitingRoomMediaMismatch);
     }
     Ok(CallLinkJoin {
         token: requested_token.to_string(),
@@ -838,7 +1111,7 @@ pub fn parse_call_link_join_ack(node: &NodeRef<'_>, requested_token: &str) -> Re
 /// The read loop uses this to bind pre-registration controls to the exact call while the request
 /// task is still asleep. Full token, media, roster, and creator validation remains in
 /// [`parse_call_link_join_ack`].
-pub fn parse_call_link_join_call_id(node: &NodeRef<'_>) -> Result<String> {
+pub fn parse_call_link_join_call_id(node: &NodeRef<'_>) -> Result<String, GroupCallParseError> {
     validate_call_ack(node, "link_join")?;
     let waiting_call_id = node
         .get_optional_child("waiting_room")
@@ -850,17 +1123,17 @@ pub fn parse_call_link_join_call_id(node: &NodeRef<'_>) -> Result<String> {
         .transpose()?;
     match (waiting_call_id, group_call_id) {
         (Some(waiting), Some(group)) if waiting == group => Ok(waiting),
-        (Some(_), Some(_)) => bail!("waiting-room and admitted group identities differ"),
+        (Some(_), Some(_)) => Err(GroupCallParseError::WaitingRoomIdentityMismatch),
         (Some(call_id), None) | (None, Some(call_id)) => Ok(call_id),
-        (None, None) => bail!("<link_join> ack has neither waiting_room nor group_info"),
+        (None, None) => Err(GroupCallParseError::MissingJoinResult),
     }
 }
 
 /// Parse one authoritative waiting-room update action.
 #[cold]
-pub fn parse_waiting_room_update(node: &NodeRef<'_>) -> Result<WaitingRoom> {
+pub fn parse_waiting_room_update(node: &NodeRef<'_>) -> Result<WaitingRoom, GroupCallParseError> {
     if node.tag.as_ref() != CallActionTag::WaitingRoomUpdate.as_str() {
-        return Err(group_stanza_error("expected a waiting_room_update stanza"));
+        return Err(GroupCallParseError::ExpectedWaitingRoomUpdate);
     }
     let mut attrs = node.attrs();
     let call_id = required_string(&mut attrs, "call-id")?;
@@ -868,19 +1141,19 @@ pub fn parse_waiting_room_update(node: &NodeRef<'_>) -> Result<WaitingRoom> {
     finish_attrs(&attrs)?;
     let waiting = node
         .get_optional_child("waiting_room")
-        .ok_or_else(|| group_stanza_error("waiting_room_update is missing waiting_room"))?;
+        .ok_or(GroupCallParseError::MissingWaitingRoom)?;
     let room = parse_waiting_room(waiting)?;
     if room.call_id != call_id || room.call_creator != creator {
-        bail!("waiting-room update identity mismatch");
+        return Err(GroupCallParseError::WaitingRoomUpdateMismatch);
     }
     Ok(room)
 }
 
 #[cold]
 #[inline(never)]
-fn parse_waiting_room(node: &NodeRef<'_>) -> Result<WaitingRoom> {
+fn parse_waiting_room(node: &NodeRef<'_>) -> Result<WaitingRoom, GroupCallParseError> {
     if node.tag != "waiting_room" {
-        return Err(group_stanza_error("expected a waiting_room stanza"));
+        return Err(GroupCallParseError::ExpectedWaitingRoom);
     }
     let mut attrs = node.attrs();
     let call_id = required_string(&mut attrs, "call-id")?;
@@ -897,7 +1170,7 @@ fn parse_waiting_room(node: &NodeRef<'_>) -> Result<WaitingRoom> {
             continue;
         }
         if users.len() >= MAX_WAITING_ROOM_USERS {
-            bail!("waiting-room snapshot exceeds the user limit");
+            return Err(GroupCallParseError::WaitingRoomUserLimit);
         }
         let mut attrs = child.attrs();
         let user = WaitingRoomUser::builder()
@@ -910,7 +1183,7 @@ fn parse_waiting_room(node: &NodeRef<'_>) -> Result<WaitingRoom> {
             .saturating_add(size_of::<WaitingRoomUser>())
             .saturating_add(user.heap_bytes());
         if retained_bytes > MAX_WAITING_ROOM_RETAINED_BYTES {
-            bail!("waiting-room snapshot exceeds the retained-byte limit");
+            return Err(GroupCallParseError::WaitingRoomByteLimit);
         }
         users.push(user);
     }
@@ -933,7 +1206,7 @@ pub fn build_waiting_room_toggle(
     creator: &Jid,
     enabled: bool,
     request_id: &str,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, creator)?;
     Ok(build_waiting_room_request(
         "waiting_room_toggle",
@@ -951,7 +1224,7 @@ pub fn build_waiting_room_heartbeat(
     call_id: &str,
     creator: &Jid,
     request_id: &str,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, creator)?;
     Ok(build_waiting_room_request(
         "heartbeat",
@@ -970,7 +1243,7 @@ pub fn build_waiting_room_admit(
     creator: &Jid,
     user: &Jid,
     request_id: &str,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, creator)?;
     build_waiting_room_user_action("waiting_room_admit", call_id, creator, user, request_id)
 }
@@ -982,23 +1255,23 @@ pub fn build_waiting_room_deny(
     creator: &Jid,
     user: &Jid,
     request_id: &str,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, creator)?;
     build_waiting_room_user_action("waiting_room_deny", call_id, creator, user, request_id)
 }
 
 /// Validate the service acknowledgement for a waiting-room approval toggle.
-pub fn parse_waiting_room_toggle_ack(node: &NodeRef<'_>) -> Result<()> {
+pub fn parse_waiting_room_toggle_ack(node: &NodeRef<'_>) -> Result<(), GroupCallParseError> {
     validate_call_ack(node, "waiting_room_toggle")
 }
 
 /// Validate the service acknowledgement for admitting one waiting user.
-pub fn parse_waiting_room_admit_ack(node: &NodeRef<'_>) -> Result<()> {
+pub fn parse_waiting_room_admit_ack(node: &NodeRef<'_>) -> Result<(), GroupCallParseError> {
     validate_call_ack(node, "waiting_room_admit")
 }
 
 /// Validate the service acknowledgement for denying one waiting user.
-pub fn parse_waiting_room_deny_ack(node: &NodeRef<'_>) -> Result<()> {
+pub fn parse_waiting_room_deny_ack(node: &NodeRef<'_>) -> Result<(), GroupCallParseError> {
     validate_call_ack(node, "waiting_room_deny")
 }
 
@@ -1010,9 +1283,9 @@ fn build_waiting_room_user_action(
     creator: &Jid,
     user: &Jid,
     request_id: &str,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     if user.user.is_empty() {
-        bail!("waiting-room user is required");
+        return Err(GroupCallBuildError::MissingWaitingRoomUser);
     }
     Ok(build_waiting_room_request(
         tag,
@@ -1054,10 +1327,10 @@ pub fn build_raise_hand(
     creator: &Jid,
     request_id: &str,
     raised: bool,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, creator)?;
     if to.user.is_empty() {
-        bail!("raise-hand target is required");
+        return Err(GroupCallBuildError::MissingRaiseHandTarget);
     }
     Ok(call_wrap(
         to,
@@ -1075,9 +1348,9 @@ pub fn build_raise_hand(
 
 /// Parse a persistent raise/lower-hand transition.
 #[cold]
-pub fn parse_raise_hand(node: &NodeRef<'_>) -> Result<bool> {
+pub fn parse_raise_hand(node: &NodeRef<'_>) -> Result<bool, GroupCallParseError> {
     if node.tag.as_ref() != CallActionTag::RaiseHand.as_str() {
-        return Err(group_stanza_error("expected a user_action stanza"));
+        return Err(GroupCallParseError::ExpectedUserAction);
     }
     let mut attrs = node.attrs();
     let action = required_string(&mut attrs, "action")?;
@@ -1085,17 +1358,17 @@ pub fn parse_raise_hand(node: &NodeRef<'_>) -> Result<bool> {
     let _ = required_jid(&mut attrs, "call-creator")?;
     finish_attrs(&attrs)?;
     if action != "raise_hand" {
-        return Err(group_stanza_error("unsupported group user action"));
+        return Err(GroupCallParseError::UnsupportedUserAction);
     }
     let state = node
         .get_optional_child("raise_hand")
-        .ok_or_else(|| group_stanza_error("user_action is missing raise_hand"))?
+        .ok_or(GroupCallParseError::MissingRaiseHand)?
         .attrs()
         .optional_string("raise-hand-state");
     match state.as_deref() {
         Some("1") => Ok(true),
         Some("0") => Ok(false),
-        _ => bail!("invalid raise-hand-state"),
+        _ => Err(GroupCallParseError::InvalidRaiseHandState),
     }
 }
 
@@ -1108,10 +1381,10 @@ pub fn build_screen_share(
     request_id: &str,
     state: ScreenShareState,
     screen_share_id: Option<u32>,
-) -> Result<Node> {
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, creator)?;
     if to.user.is_empty() {
-        bail!("screen-share target is required");
+        return Err(GroupCallBuildError::MissingScreenShareTarget);
     }
     let mut action = NodeBuilder::new(CallActionTag::ScreenShare.as_str())
         .attr("call-id", call_id)
@@ -1126,18 +1399,18 @@ pub fn build_screen_share(
 
 /// Parse one versioned screen-share transition.
 #[cold]
-pub fn parse_screen_share(node: &NodeRef<'_>) -> Result<ScreenShare> {
+pub fn parse_screen_share(node: &NodeRef<'_>) -> Result<ScreenShare, GroupCallParseError> {
     if node.tag.as_ref() != CallActionTag::ScreenShare.as_str() {
-        return Err(group_stanza_error("expected a screen_share stanza"));
+        return Err(GroupCallParseError::ExpectedScreenShare);
     }
     let mut attrs = node.attrs();
     let _ = required_string(&mut attrs, "call-id")?;
     let _ = required_jid(&mut attrs, "call-creator")?;
     let state_value = required_u32(&mut attrs, "screenshare_state")?;
-    let state_code = i32::try_from(state_value)
-        .map_err(|_| group_stanza_error("unsupported screen-share state"))?;
+    let state_code =
+        i32::try_from(state_value).map_err(|_| GroupCallParseError::UnsupportedScreenShareState)?;
     let state = ScreenShareState::try_from(state_code)
-        .map_err(|_| group_stanza_error("unsupported screen-share state"))?;
+        .map_err(|_| GroupCallParseError::UnsupportedScreenShareState)?;
     let version = required_u32(&mut attrs, "version")?;
     let screen_share_id = optional_u32(&mut attrs, "screen_share_id")?;
     finish_attrs(&attrs)?;
@@ -1156,21 +1429,26 @@ pub fn build_call_control_ack(original: &NodeRef<'_>, action_type: &str) -> Opti
 
 #[cold]
 #[inline(never)]
-fn validate_call_ack(node: &NodeRef<'_>, expected_type: &str) -> Result<()> {
+fn validate_call_ack(node: &NodeRef<'_>, expected_type: &str) -> Result<(), GroupCallParseError> {
     let class = node.get_attr("class").map(|value| value.as_str());
     let response_type = node.get_attr("type").map(|value| value.as_str());
     if node.tag != "ack"
         || class.as_deref() != Some("call")
         || response_type.as_deref() != Some(expected_type)
     {
-        bail!("unexpected {expected_type} ack envelope");
+        return Err(GroupCallParseError::InvalidAckEnvelope {
+            expected: expected_type.to_owned(),
+        });
     }
     if let Some(error) = node
         .get_attr("error")
         .map(|value| value.as_str())
         .filter(|error| !error.is_empty())
     {
-        bail!("{expected_type} rejected with error {error}");
+        return Err(GroupCallParseError::AckRejected {
+            expected: expected_type.to_owned(),
+            error: error.to_string(),
+        });
     }
     Ok(())
 }
@@ -1179,16 +1457,17 @@ fn validate_call_ack(node: &NodeRef<'_>, expected_type: &str) -> Result<()> {
 fn validated_call_ack_child<'a, 'b>(
     node: &'b NodeRef<'a>,
     expected_type: &str,
-) -> Result<&'b NodeRef<'a>> {
+) -> Result<&'b NodeRef<'a>, GroupCallParseError> {
     validate_call_ack(node, expected_type)?;
     node.get_optional_child(expected_type)
-        .ok_or_else(|| anyhow!("<ack type={expected_type}> missing payload"))
+        .ok_or_else(|| GroupCallParseError::MissingAckPayload {
+            expected: expected_type.to_owned(),
+        })
 }
 
 #[inline(never)]
-fn parse_call_link_media(value: String) -> Result<CallLinkMedia> {
-    CallLinkMedia::try_from(value.as_str())
-        .map_err(|_| group_stanza_error("unsupported call-link media"))
+fn parse_call_link_media(value: String) -> Result<CallLinkMedia, GroupCallParseError> {
+    CallLinkMedia::try_from(value.as_str()).map_err(|_| GroupCallParseError::UnsupportedLinkMedia)
 }
 
 #[inline(never)]
@@ -1197,46 +1476,51 @@ fn bool_attr(attrs: &mut wacore_binary::AttrParserRef<'_>, name: &str) -> bool {
 }
 
 #[inline(never)]
-fn finish_attrs(attrs: &wacore_binary::AttrParserRef<'_>) -> Result<()> {
+fn finish_attrs(attrs: &wacore_binary::AttrParserRef<'_>) -> Result<(), GroupCallParseError> {
     attrs
         .finish()
-        .map_err(|_| group_stanza_error("unexpected group-call attributes"))
+        .map_err(|_| GroupCallParseError::UnexpectedAttributes)
 }
 
-fn required_string(attrs: &mut wacore_binary::AttrParserRef<'_>, name: &str) -> Result<String> {
+fn required_string(
+    attrs: &mut wacore_binary::AttrParserRef<'_>,
+    name: &str,
+) -> Result<String, GroupCallParseError> {
     attrs
         .optional_string(name)
         .filter(|value| !value.is_empty())
         .map(|value| value.into_owned())
-        .ok_or_else(|| group_stanza_error("missing group-call string attribute"))
+        .ok_or(GroupCallParseError::MissingStringAttribute)
 }
 
 #[inline(never)]
-fn required_jid(attrs: &mut wacore_binary::AttrParserRef<'_>, name: &str) -> Result<Jid> {
+fn required_jid(
+    attrs: &mut wacore_binary::AttrParserRef<'_>,
+    name: &str,
+) -> Result<Jid, GroupCallParseError> {
     attrs
         .optional_jid(name)
-        .ok_or_else(|| group_stanza_error("missing or invalid group-call jid"))
+        .ok_or(GroupCallParseError::MissingJidAttribute)
 }
 
 #[inline(never)]
-fn required_u32(attrs: &mut wacore_binary::AttrParserRef<'_>, name: &str) -> Result<u32> {
-    optional_u32(attrs, name)?
-        .ok_or_else(|| group_stanza_error("missing group-call integer attribute"))
+fn required_u32(
+    attrs: &mut wacore_binary::AttrParserRef<'_>,
+    name: &str,
+) -> Result<u32, GroupCallParseError> {
+    optional_u32(attrs, name)?.ok_or(GroupCallParseError::MissingIntegerAttribute)
 }
 
-fn optional_u32(attrs: &mut wacore_binary::AttrParserRef<'_>, name: &str) -> Result<Option<u32>> {
+fn optional_u32(
+    attrs: &mut wacore_binary::AttrParserRef<'_>,
+    name: &str,
+) -> Result<Option<u32>, GroupCallParseError> {
     let Some(raw) = attrs.optional_string(name) else {
         return Ok(None);
     };
     raw.parse::<u32>()
         .map(Some)
-        .map_err(|_| group_stanza_error("invalid group-call integer attribute"))
-}
-
-#[cold]
-#[inline(never)]
-fn group_stanza_error(message: &'static str) -> anyhow::Error {
-    anyhow::Error::msg(message)
+        .map_err(|_| GroupCallParseError::InvalidIntegerAttribute)
 }
 
 #[cold]
@@ -1250,11 +1534,13 @@ fn audio_opus(rate: &str) -> Node {
 
 #[cold]
 #[inline(never)]
+/// Use the same codec names as the direct-call advertisement. The native
+/// `fill_video` reader compares `enc` with `h.264`, while `dec` is a capability
+/// string using `H264`. See `stanza::call` for the codec contract.
 fn video_offer_node(device_orientation: u8) -> Node {
     NodeBuilder::new("video")
-        .attr("enc", "h264")
-        .attr("dec", "h264")
-        .attr("orientation", "0")
+        .attr("enc", "h.264")
+        .attr("dec", "H264")
         .attr("screen_width", "1920")
         .attr("screen_height", "1080")
         .attr("device_orientation", device_orientation.to_string())
@@ -1307,6 +1593,7 @@ mod tests {
             pn: None,
             state: None,
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: jid(user, device),
                 platform: None,
@@ -1369,6 +1656,10 @@ mod tests {
         let action_children = action_ref.children().expect("group offer children");
         let audio = &action_children[0];
         assert_eq!(audio.attrs().optional_u64("rate"), Some(16_000));
+        let mut video = action_children[1].attrs();
+        assert_eq!(video.optional_string("enc").as_deref(), Some("h.264"));
+        assert_eq!(video.optional_string("dec").as_deref(), Some("H264"));
+        assert!(video.optional_string("orientation").is_none());
         assert_eq!(
             action
                 .attrs
@@ -1532,6 +1823,59 @@ mod tests {
                 video: false,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn a_group_bound_offer_may_ring_one_other_member() {
+        let creator = jid("100001", 1);
+        let pair = [
+            participant("100001", 1, &CAPABILITY_OFFER),
+            participant("200002", 2, &CAPABILITY_OFFER),
+        ];
+        let group = Jid::new("1234567890-1111111111", Server::Group);
+        let params = |group_jid, participants| InitialGroupOfferParams {
+            call_id: "00aabbccddeeff001122334455667788",
+            id: "REQ-1",
+            call_creator: &creator,
+            group_jid,
+            participants,
+            audio_rate: 16_000,
+            video: false,
+        };
+
+        let node = build_initial_group_offer(&params(Some(&group), &pair))
+            .expect("a two-person group's call is a group offer");
+        let offer = action(&node);
+        assert_eq!(
+            offer
+                .attrs
+                .get("group-jid")
+                .and_then(|value| value.to_jid()),
+            Some(group.clone())
+        );
+        let node_ref = node.as_node_ref();
+        let users = node_ref.children().expect("call action")[0]
+            .get_optional_child("group_info")
+            .expect("group info")
+            .children()
+            .expect("group users")
+            .len();
+        assert_eq!(users, 2, "self and the one other member");
+
+        let err = build_initial_group_offer(&params(None, &pair))
+            .expect_err("an ad-hoc call to one person is a 1:1 call");
+        assert!(matches!(err, GroupCallBuildError::OfferNeedsTwoRemotes));
+        assert_eq!(
+            err.to_string(),
+            "group offer requires self and at least two remote participants"
+        );
+        let err = build_initial_group_offer(&params(Some(&group), &pair[..1]))
+            .expect_err("a group-bound call still rings someone");
+        assert!(matches!(err, GroupCallBuildError::GroupOfferNeedsRemote));
+        assert_eq!(
+            err.to_string(),
+            "group-bound offer requires self and at least one remote participant"
         );
     }
 
@@ -1708,6 +2052,318 @@ mod tests {
         assert!(update.joinable);
     }
 
+    /// The live call service answers an initial group offer with an ack whose `group_info` is a
+    /// partial snapshot: identity, media and roster, but none of the update-plane integers. Those
+    /// arrive on the first `group_update`, so such an ack must parse rather than be refused as a
+    /// missing integer, with the ordering transaction at zero and no connected limit.
+    #[test]
+    fn group_offer_ack_without_update_plane_integers_parses() {
+        let creator = jid("100001", 1);
+        let ack = NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "offer")
+            .attr("id", "REQ-1")
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "CID")
+                .attr("call-creator", &creator)
+                .attr("media", "audio")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", &creator)
+                    .children([NodeBuilder::new("device")
+                        .attr("jid", jid("100001", 1))
+                        .build()])
+                    .build()])
+                .build()])
+            .build();
+
+        let update = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect("a partial ack snapshot parses")
+            .expect("group snapshot");
+        assert_eq!(update.call_id, "CID");
+        assert_eq!(update.call_creator, creator);
+        assert_eq!(update.media, "audio");
+        assert_eq!(update.transaction_id, 0);
+        assert_eq!(update.connected_limit, 0);
+        assert_eq!(update.participants.len(), 1);
+    }
+
+    /// An ack that does carry the update-plane integers keeps them: the ack envelope tolerates
+    /// their absence, it does not discard what the service actually sent.
+    #[test]
+    fn group_offer_ack_keeps_update_plane_integers_when_present() {
+        let creator = jid("100001", 1);
+        let ack = NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "offer")
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "CID")
+                .attr("call-creator", &creator)
+                .attr("media", "audio")
+                .attr("transaction-id", "13")
+                .attr("connected-limit", "32")
+                .build()])
+            .build();
+
+        let update = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect("an ack carrying the update-plane integers parses")
+            .expect("group snapshot");
+        assert_eq!(update.transaction_id, 13);
+        assert_eq!(update.connected_limit, 32);
+    }
+
+    /// The service refuses a group offer it will not serve by naming an error code on the ack
+    /// instead of returning a snapshot; 427 is the code it returns where group calling from a
+    /// linked device is not enabled for the account. The refusal must be reported as one, not read
+    /// as a malformed snapshot or a missing integer.
+    #[test]
+    fn group_offer_ack_naming_error_427_is_a_refusal() {
+        let creator = jid("100001", 1);
+        let ack = NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "offer")
+            .attr("error", "427")
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "CID")
+                .attr("call-creator", &creator)
+                .attr("media", "audio")
+                .build()])
+            .build();
+        let error = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect_err("a refusal is not a snapshot");
+        assert!(matches!(&error, GroupCallParseError::OfferRejected(code) if code == "427"));
+        assert!(
+            error.to_string().contains("rejected with error 427"),
+            "unexpected parse error: {error:#}"
+        );
+    }
+
+    /// Only the ack relaxes the two update-plane integers. An empty `error` attribute is not a
+    /// refusal either, so a partial ack that the service left an empty code on still parses.
+    #[test]
+    fn group_offer_ack_treats_an_empty_error_as_no_refusal() {
+        let creator = jid("100001", 1);
+        let ack = NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "offer")
+            .attr("error", "")
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "CID")
+                .attr("call-creator", &creator)
+                .attr("media", "audio")
+                .build()])
+            .build();
+        let update = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect("an empty error code is not a refusal")
+            .expect("group snapshot");
+        assert_eq!(update.transaction_id, 0);
+    }
+
+    /// The synthetic ack the status cases share: a complete `group_info` beside whatever
+    /// top-level `error` and per-entry `error` the case under test needs.
+    fn synthetic_status_ack(status: Option<&str>, participant_error: Option<&str>) -> Node {
+        let creator = jid("100001", 1);
+        let mut user = NodeBuilder::new("user")
+            .attr("jid", &creator)
+            .children([NodeBuilder::new("device")
+                .attr("jid", jid("100001", 1))
+                .build()]);
+        if let Some(code) = participant_error {
+            user = user.attr("error", code);
+        }
+        let mut ack = NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "offer")
+            .attr("id", "REQ-1")
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "SYNTHETIC")
+                .attr("call-creator", &creator)
+                .attr("media", "audio")
+                .attr("transaction-id", "1")
+                .attr("connected-limit", "32")
+                .children([user.build()])
+                .build()]);
+        if let Some(code) = status {
+            ack = ack.attr("error", code);
+        }
+        ack.build()
+    }
+
+    /// No `error` attribute is status `0` — the default WA Web dispatches — so the ack's
+    /// snapshot is processed instead of being read as a refusal.
+    #[test]
+    fn an_offer_ack_without_a_status_is_a_success() {
+        let update = parse_initial_group_call_ack(&synthetic_status_ack(None, None).as_node_ref())
+            .expect("a status-less ack parses")
+            .expect("group snapshot");
+        assert_eq!(update.call_id, "SYNTHETIC");
+        assert_eq!(update.transaction_id, 1);
+        assert_eq!(update.connected_limit, 32);
+        assert_eq!(update.participants.len(), 1);
+    }
+
+    /// `error="0"` is an explicit success: the complete snapshot beside it is processed.
+    #[test]
+    fn an_offer_ack_with_status_zero_is_a_success() {
+        let ack = synthetic_status_ack(Some("0"), None);
+        let update = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect("status 0 is a success")
+            .expect("group snapshot");
+        assert_eq!(update.call_id, "SYNTHETIC");
+        assert_eq!(update.transaction_id, 1);
+        assert_eq!(update.connected_limit, 32);
+    }
+
+    /// `error="207"` is multi-status: the ack was served while individual participants failed,
+    /// so the snapshot beside it is still processed rather than refused as a whole-call error.
+    #[test]
+    fn an_offer_ack_with_status_207_keeps_its_snapshot() {
+        let ack = synthetic_status_ack(Some("207"), None);
+        let update = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect("multi-status is not a refusal")
+            .expect("group snapshot");
+        assert_eq!(update.call_id, "SYNTHETIC");
+        assert_eq!(update.media, "audio");
+        assert_eq!(update.participants.len(), 1);
+    }
+
+    /// On a `207` ack the two errors stay apart: the ack's status says the call was served, and
+    /// the failing participant's code rides on that participant's own entry.
+    #[test]
+    fn a_207_ack_keeps_its_status_and_its_participant_errors_separate() {
+        let ack = synthetic_status_ack(Some("207"), Some("487"));
+        let update = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect("multi-status still delivers the call's snapshot")
+            .expect("group snapshot");
+        assert_eq!(update.call_id, "SYNTHETIC", "the ack itself was served");
+        assert_eq!(update.participants.len(), 1);
+        assert_eq!(
+            update.participants[0].error,
+            Some(487),
+            "the participant's own failure is preserved on its entry, not folded into the ack"
+        );
+    }
+
+    /// An unknown status is never silently a success: the code the service named comes back as a
+    /// refusal with that code intact, exactly like a known one.
+    #[test]
+    fn an_offer_ack_with_an_unknown_status_is_not_a_success() {
+        let ack = synthetic_status_ack(Some("500"), None);
+        let error = parse_initial_group_call_ack(&ack.as_node_ref())
+            .expect_err("an unknown status must not be read as success");
+        assert!(
+            error.to_string().contains("rejected with error 500"),
+            "unexpected parse error: {error:#}"
+        );
+    }
+
+    /// A served status says nothing about the snapshot's integrity: `group_info` that is broken
+    /// or absent is still refused under `0` and `207` alike, and no snapshot is fabricated.
+    #[test]
+    fn a_success_status_does_not_warrant_a_broken_snapshot() {
+        let creator = jid("100001", 1);
+        for status in ["0", "207"] {
+            let no_identity = NodeBuilder::new("ack")
+                .attr("class", "call")
+                .attr("type", "offer")
+                .attr("error", status)
+                .children([NodeBuilder::new("group_info")
+                    .attr("call-creator", &creator)
+                    .attr("media", "audio")
+                    .build()])
+                .build();
+            assert!(
+                parse_initial_group_call_ack(&no_identity.as_node_ref()).is_err(),
+                "status {status} must not warrant a snapshot without its identity"
+            );
+
+            let no_media = NodeBuilder::new("ack")
+                .attr("class", "call")
+                .attr("type", "offer")
+                .attr("error", status)
+                .children([NodeBuilder::new("group_info")
+                    .attr("call-id", "SYNTHETIC")
+                    .attr("call-creator", &creator)
+                    .build()])
+                .build();
+            assert!(
+                parse_initial_group_call_ack(&no_media.as_node_ref()).is_err(),
+                "status {status} must not warrant a snapshot without its media"
+            );
+
+            let bare = NodeBuilder::new("ack")
+                .attr("class", "call")
+                .attr("type", "offer")
+                .attr("error", status)
+                .build();
+            assert_eq!(
+                parse_initial_group_call_ack(&bare.as_node_ref()).expect("a bare ack parses"),
+                None,
+                "status {status} must not fabricate the group snapshot it does not carry"
+            );
+        }
+    }
+
+    /// The signed `offer` snapshot and the `group_update` envelope still require both update-plane
+    /// integers: the relaxation is scoped to the ack, not applied to the protocol at large.
+    #[test]
+    fn only_the_ack_relaxes_the_update_plane_integers() {
+        let creator = jid("100001", 1);
+        let offer = NodeBuilder::new(CallActionTag::Offer.as_str())
+            .attr("call-id", "CID")
+            .attr("call-creator", &creator)
+            .children([NodeBuilder::new("group_info")
+                .attr("media", "audio")
+                .build()])
+            .build();
+        assert!(
+            parse_group_invite_snapshot(&offer.as_node_ref()).is_err(),
+            "an offer snapshot without the update-plane integers is still malformed"
+        );
+    }
+
+    /// An ack whose present integer is not a number, and an ack-shaped node sent to the strict
+    /// `group_update` parser, are both refused rather than parsed into a snapshot.
+    #[test]
+    fn group_offer_ack_rejects_malformed_integers_and_a_wrong_envelope() {
+        let creator = jid("100001", 1);
+        let malformed = NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "offer")
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "CID")
+                .attr("call-creator", &creator)
+                .attr("media", "audio")
+                .attr("transaction-id", "not-a-number")
+                .build()])
+            .build();
+        assert!(parse_initial_group_call_ack(&malformed.as_node_ref()).is_err());
+
+        let no_media = NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "offer")
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "CID")
+                .attr("call-creator", &creator)
+                .build()])
+            .build();
+        assert!(parse_initial_group_call_ack(&no_media.as_node_ref()).is_err());
+
+        let update = NodeBuilder::new(CallActionTag::GroupUpdate.as_str())
+            .attr("call-id", "CID")
+            .attr("call-creator", &creator)
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "CID")
+                .attr("call-creator", &creator)
+                .attr("media", "audio")
+                .build()])
+            .build();
+        assert!(
+            parse_initial_group_call_ack(&update.as_node_ref()).is_err(),
+            "a group_update is not an ack envelope"
+        );
+        assert!(parse_group_update(&update.as_node_ref()).is_err());
+    }
+
     #[test]
     fn group_participant_state_is_optional_and_empty_is_absent() {
         let creator = jid("100001", 1);
@@ -1793,6 +2449,62 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn primary_group_epoch_identity_profiles_are_explicit_and_unknown_fails_closed() {
+        use crate::send::{
+            PrimaryDeviceIdentityPolicy::{AttachWhenAvailable, Omit},
+            SenderIdentityRole,
+        };
+        let creator = jid("100001", 0);
+        let target = jid("200002", 2);
+        let identity = [7, 8, 9];
+        for enc_type in ["pkmsg", "msg"] {
+            let key = OfferDeviceKey {
+                device_jid: target.clone(),
+                ciphertext: vec![4, 5, 6],
+                enc_type: enc_type.into(),
+            };
+            for supplied in [None, Some(identity.as_slice())] {
+                let params = GroupEncRekeyParams {
+                    call_id: "CID",
+                    id: "REQ",
+                    to: &target,
+                    call_creator: &creator,
+                    transaction_id: 10,
+                    device_key: &key,
+                    device_identity: supplied,
+                };
+                assert!(
+                    build_group_enc_rekey_for_role(&params, SenderIdentityRole::Unknown).is_err()
+                );
+                for policy in [Omit, AttachWhenAvailable] {
+                    let node = build_group_enc_rekey_for_role(
+                        &params,
+                        SenderIdentityRole::MobilePrimary(policy),
+                    )
+                    .expect("explicit primary profile");
+                    let rekey = action(&node).as_node_ref();
+                    assert_eq!(
+                        rekey
+                            .get_optional_child("enc")
+                            .unwrap()
+                            .attrs()
+                            .optional_string("type")
+                            .as_deref(),
+                        Some(enc_type)
+                    );
+                    let encoded_identity = rekey
+                        .get_optional_child("device-identity")
+                        .and_then(|node| node.content_bytes());
+                    assert_eq!(
+                        encoded_identity,
+                        if policy == Omit { None } else { supplied }
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -346,7 +346,11 @@ mod tests {
                     .call_creator_jid(creator)
                     .call_id("00placed".into())
                     .from_me(true)
-                    .timestamp(chrono::Utc::now() + chrono::Duration::seconds(5))
+                    .timestamp(
+                        whatsapp_rust::time::now_utc()
+                            .checked_add(std::time::Duration::from_secs(5))
+                            .unwrap(),
+                    )
                     .record(Box::new(synced))
                     .from_full_sync(false)
                     .build(),

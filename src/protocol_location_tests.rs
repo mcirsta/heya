@@ -1,6 +1,6 @@
 //! Synthetic fixed locations; no real places, account data or network requests.
 use super::*;
-use whatsapp_rust::waproto::buffa::MessageField;
+use whatsapp_rust::waproto::protobuf::MessageField;
 
 fn location() -> wa::Message {
     let mut message = wa::Message::default();

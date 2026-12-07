@@ -8,7 +8,7 @@ use crate::{
 use whatsapp_rust::{
     prelude::{MessageExt, wa},
     wacore::poll,
-    waproto::{buffa::MessageField, codec},
+    waproto::{codec, protobuf::MessageField},
 };
 
 pub fn creation(message: &wa::Message) -> Option<&wa::message::PollCreationMessage> {

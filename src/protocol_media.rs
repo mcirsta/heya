@@ -89,7 +89,7 @@ async fn fetch(
 ) -> Result<Vec<u8>, Error> {
     let result = tokio::time::timeout(
         Duration::from_secs(seconds),
-        client.download_to_writer(media, writer),
+        client.download_to_writer(media, writer, Default::default()),
     )
     .await;
     match result {

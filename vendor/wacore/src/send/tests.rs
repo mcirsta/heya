@@ -7,6 +7,41 @@ use crate::types::jid::make_sender_key_name;
 use std::collections::HashMap;
 use wacore_binary::Jid;
 
+#[test]
+fn status_participants_preserve_distribution_and_append_uncovered_users_in_order() {
+    use wacore_binary::builder::NodeBuilder;
+
+    let covered: Jid = "123:2@s.whatsapp.net".parse().unwrap();
+    let first = Jid::pn("234");
+    let second = Jid::pn("345");
+    let encrypted = NodeBuilder::new("to")
+        .attr("jid", covered.clone())
+        .children([NodeBuilder::new("enc").bytes(vec![1, 2, 3]).build()])
+        .build();
+    let recipients = GroupRoutingInfo::new(
+        vec![first.clone(), covered.to_non_ad(), second.clone()],
+        Default::default(),
+    );
+    let existing = NodeBuilder::new("participants")
+        .children([encrypted.clone()])
+        .build();
+    let stanza = NodeBuilder::new("message").children([existing]).build();
+
+    let result = ensure_status_participants(stanza, &recipients);
+    let participants = result.children().unwrap()[0].children().unwrap();
+    assert_eq!(participants.len(), 3);
+    assert_eq!(participants[0], encrypted);
+    assert_eq!(
+        participants[1].attrs.get("jid").unwrap().to_jid(),
+        Some(first)
+    );
+    assert_eq!(
+        participants[2].attrs.get("jid").unwrap().to_jid(),
+        Some(second)
+    );
+    assert!(participants[1..].iter().all(|node| node.content.is_none()));
+}
+
 mod assemble_status_participants {
     use super::*;
 
@@ -56,6 +91,19 @@ mod assemble_status_participants {
     }
 
     #[test]
+    fn large_audience_keeps_first_occurrence_and_order() {
+        let own = lid("5000@lid");
+        let expected: Vec<_> = (0..140)
+            .map(|i| Jid::new((5000 + i).to_string(), wacore_binary::Server::Lid))
+            .collect();
+        let input = expected.iter().flat_map(|jid| {
+            let duplicate = Jid::new(jid.user.clone(), wacore_binary::Server::Pn);
+            [None, Some(jid.clone()), Some(duplicate)]
+        });
+        assert_eq!(assemble_status_participants(input, &own).unwrap(), expected);
+    }
+
+    #[test]
     fn errors_when_every_recipient_is_unresolvable() {
         // Regression guard for the original bug: a single LID-only
         // contact used to hard-abort the send with
@@ -101,15 +149,16 @@ mod peer_message_options {
     ) -> wa::Message {
         {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type =
                     Some(wa::message::protocol_message::Type::PeerDataOperationRequestMessage);
-                proto_.peer_data_operation_request_message = buffa::MessageField::some({
-                    let mut proto = wa::message::PeerDataOperationRequestMessage::default();
-                    proto.peer_data_operation_request_type = request_type;
-                    proto
-                });
+                proto_.peer_data_operation_request_message =
+                    waproto::protobuf::MessageField::some({
+                        let mut proto = wa::message::PeerDataOperationRequestMessage::default();
+                        proto.peer_data_operation_request_type = request_type;
+                        proto
+                    });
                 proto_
             });
             proto_
@@ -181,10 +230,10 @@ mod peer_message_options {
     fn non_pdo_and_unknown_pdo_keep_peer_defaults() {
         let app_state_key_request = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type = Some(wa::message::protocol_message::Type::AppStateSyncKeyRequest);
-                proto_.app_state_sync_key_request = buffa::MessageField::some({
+                proto_.app_state_sync_key_request = waproto::protobuf::MessageField::some({
                     let mut proto = wa::message::AppStateSyncKeyRequest::default();
                     proto.key_ids = Vec::new();
                     proto
@@ -209,7 +258,7 @@ mod status_carries_privacy_meta {
     fn true_for_text_post() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some("hi".into());
                 proto
@@ -223,7 +272,8 @@ mod status_carries_privacy_meta {
     fn true_for_image_post() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.image_message = buffa::MessageField::some(wa::message::ImageMessage::default());
+            proto.image_message =
+                waproto::protobuf::MessageField::some(wa::message::ImageMessage::default());
             proto
         };
         assert!(status_carries_privacy_meta(&msg));
@@ -233,7 +283,7 @@ mod status_carries_privacy_meta {
     fn false_for_reaction() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some({
+            proto.reaction_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ReactionMessage::default();
                 proto.text = Some("💚".into());
                 proto
@@ -250,7 +300,7 @@ mod status_carries_privacy_meta {
     fn false_for_enc_reaction() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.enc_reaction_message = buffa::MessageField::some(Default::default());
+            proto.enc_reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert!(!status_carries_privacy_meta(&msg));
@@ -260,7 +310,7 @@ mod status_carries_privacy_meta {
     fn false_for_revoke() {
         let msg = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type = Some(wa::message::protocol_message::Type::Revoke);
                 proto_
@@ -276,7 +326,7 @@ mod status_carries_privacy_meta {
         // reactions and aren't revokes — treat as posts for now.
         let msg = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type = Some(wa::message::protocol_message::Type::EphemeralSetting);
                 proto_
@@ -290,14 +340,14 @@ mod status_carries_privacy_meta {
     fn false_for_reaction_inside_ephemeral_wrapper() {
         let inner = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some(Default::default());
+            proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         let msg = {
             let mut proto = wa::Message::default();
-            proto.ephemeral_message = buffa::MessageField::some({
+            proto.ephemeral_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::FutureProofMessage::default();
-                proto.message = buffa::MessageField::some(inner);
+                proto.message = waproto::protobuf::MessageField::some(inner);
                 proto
             });
             proto
@@ -309,7 +359,7 @@ mod status_carries_privacy_meta {
     fn false_for_revoke_inside_device_sent_wrapper() {
         let inner = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type = Some(wa::message::protocol_message::Type::Revoke);
                 proto_
@@ -318,10 +368,10 @@ mod status_carries_privacy_meta {
         };
         let msg = {
             let mut proto = wa::Message::default();
-            proto.device_sent_message = buffa::MessageField::some({
+            proto.device_sent_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::DeviceSentMessage::default();
                 proto.destination_jid = Some(String::new());
-                proto.message = buffa::MessageField::some(inner);
+                proto.message = waproto::protobuf::MessageField::some(inner);
                 proto
             });
             proto
@@ -337,10 +387,10 @@ mod status_revoke_target_id {
     fn returns_embedded_target_for_revoke() {
         let msg = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type = Some(wa::message::protocol_message::Type::Revoke);
-                proto_.key = buffa::MessageField::some({
+                proto_.key = waproto::protobuf::MessageField::some({
                     let mut proto = wa::MessageKey::default();
                     proto.id = Some("target-id".into());
                     proto
@@ -357,10 +407,10 @@ mod status_revoke_target_id {
     fn ignores_other_or_incomplete_protocol_messages() {
         let non_revoke = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type = Some(wa::message::protocol_message::Type::EphemeralSetting);
-                proto_.key = buffa::MessageField::some({
+                proto_.key = waproto::protobuf::MessageField::some({
                     let mut proto = wa::MessageKey::default();
                     proto.id = Some("not-a-revoke".into());
                     proto
@@ -371,7 +421,7 @@ mod status_revoke_target_id {
         };
         let incomplete_revoke = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto_ = wa::message::ProtocolMessage::default();
                 proto_.r#type = Some(wa::message::protocol_message::Type::Revoke);
                 proto_
@@ -444,6 +494,7 @@ struct ChainLockProbe {
 
 /// Mock implementation of SendContextResolver for testing
 struct MockSendContextResolver {
+    sender_role: SenderIdentityRole,
     /// Pre-key bundles to return: JID -> Option<PreKeyBundle>
     prekey_bundles: HashMap<Jid, Option<PreKeyBundle>>,
     /// Devices to return from resolve_devices
@@ -465,6 +516,7 @@ struct MockSendContextResolver {
 impl MockSendContextResolver {
     fn new() -> Self {
         Self {
+            sender_role: SenderIdentityRole::Companion,
             prekey_bundles: HashMap::new(),
             devices: Vec::new(),
             phone_to_lid: HashMap::new(),
@@ -525,11 +577,25 @@ impl MockSendContextResolver {
 
 #[async_trait::async_trait]
 impl SendContextResolver for MockSendContextResolver {
-    async fn resolve_devices(&self, _jids: &[Jid]) -> Result<Vec<Jid>> {
+    fn sender_identity_role(&self) -> SenderIdentityRole {
+        self.sender_role
+    }
+    async fn lock_device_sessions(&self, _: &[Jid]) -> crate::client::context::SessionLockGuard {
+        // This fixture runs pairwise session operations sequentially.
+        crate::client::context::SessionLockGuard::none()
+    }
+
+    async fn resolve_devices(
+        &self,
+        _jids: &[Jid],
+    ) -> Result<Vec<Jid>, crate::client::context::SendContextError> {
         Ok(self.devices.clone())
     }
 
-    async fn fetch_prekeys(&self, jids: &[Jid]) -> Result<HashMap<Jid, PreKeyBundle>> {
+    async fn fetch_prekeys(
+        &self,
+        jids: &[Jid],
+    ) -> Result<HashMap<Jid, PreKeyBundle>, crate::client::context::SendContextError> {
         let mut result = HashMap::new();
         for jid in jids {
             if let Some(bundle_opt) = self.prekey_bundles.get(jid)
@@ -544,14 +610,16 @@ impl SendContextResolver for MockSendContextResolver {
     async fn fetch_prekeys_for_identity_check(
         &self,
         jids: &[Jid],
-    ) -> Result<crate::prekeys::PreKeyFetchOutcome> {
+    ) -> Result<crate::prekeys::PreKeyFetchOutcome, crate::client::context::SendContextError> {
         if let Some(code) = self.prekey_error_code {
-            return Err(anyhow::Error::new(crate::request::ServerErrorCode {
-                code,
-                text: "injected pre-key failure".to_string(),
-                error_type: None,
-                backoff: None,
-            }));
+            return Err(crate::client::context::SendContextError::Server(
+                crate::request::ServerErrorCode {
+                    code,
+                    text: "injected pre-key failure".to_string(),
+                    error_type: None,
+                    backoff: None,
+                },
+            ));
         }
         if let Some(probe) = &self.chain_lock_probe {
             probe
@@ -587,7 +655,7 @@ impl SendContextResolver for MockSendContextResolver {
     async fn resolve_group_routing_info(
         &self,
         _jid: &Jid,
-    ) -> Result<std::sync::Arc<GroupRoutingInfo>> {
+    ) -> Result<std::sync::Arc<GroupRoutingInfo>, crate::client::context::SendContextError> {
         unimplemented!("resolve_group_routing_info not needed for send.rs tests")
     }
 
@@ -1545,6 +1613,31 @@ mod metadata {
     }
 
     #[test]
+    fn metadata_combines_primary_attributes_and_view_once_in_order() {
+        let mut msg = build_member_label_message("synthetic".into(), 1_700_000_000);
+        let mut image = wa::message::ImageMessage::default();
+        image.view_once = Some(true);
+        msg.image_message = Some(image).into();
+
+        let node = message_meta_from_message(&msg).unwrap();
+        let keys: Vec<_> = node.attrs.iter().map(|(key, _)| key.as_ref()).collect();
+        assert_eq!(keys, ["appdata", "tag_reason", "view_once"]);
+        assert_eq!(
+            node.attrs().optional_string("tag_reason").unwrap(),
+            "user_update"
+        );
+
+        msg.event_message = Some(Default::default()).into();
+        let node = message_meta_from_message(&msg).unwrap();
+        let keys: Vec<_> = node.attrs.iter().map(|(key, _)| key.as_ref()).collect();
+        assert_eq!(keys, ["event_type", "view_once"]);
+        assert_eq!(
+            node.attrs().optional_string("event_type").unwrap(),
+            "creation"
+        );
+    }
+
+    #[test]
     fn metadata_traversal_is_bounded_without_changing_general_view_once_detection() {
         use crate::proto_helpers::MessageExt;
         let text = {
@@ -1572,7 +1665,7 @@ mod metadata {
             .into();
             proto
         };
-        for _ in 0..buffa::RECURSION_LIMIT {
+        for _ in 0..waproto::protobuf::RECURSION_LIMIT {
             nested = {
                 let mut proto = wa::Message::default();
                 proto.ephemeral_message = Some({
@@ -2393,6 +2486,10 @@ mod group_retry {
             )
             .await;
             let error = result.expect_err("invalid retry must be rejected");
+            assert!(match message_id {
+                "" => matches!(error, PairwiseRetryError::MissingMessageId),
+                _ => matches!(error, PairwiseRetryError::InvalidRetryCount(_)),
+            });
             assert!(
                 error.to_string().contains(expected_error),
                 "unexpected error for {message_id:?}/{retry_count}: {error:#}"
@@ -2572,6 +2669,94 @@ mod group_retry {
     }
 
     #[tokio::test]
+    async fn peer_primary_pkmsg_profiles_and_unknown_role() {
+        for (role, account_present, identity_expected) in [
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit),
+                false,
+                false,
+            ),
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit),
+                true,
+                false,
+            ),
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::AttachWhenAvailable),
+                false,
+                false,
+            ),
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::AttachWhenAvailable),
+                true,
+                true,
+            ),
+            (SenderIdentityRole::Companion, true, true),
+        ] {
+            let (mut sessions, mut identities, jid) = setup_session().await;
+            let address = jid.to_protocol_address();
+            let account = pkmsg_account_proto();
+            let node = prepare_peer_stanza_for_role(
+                &mut sessions,
+                &mut identities,
+                jid,
+                &address,
+                &wa::Message::default(),
+                "primary-peer",
+                account_present.then_some(&account),
+                role,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                node.get_optional_child("enc")
+                    .unwrap()
+                    .attrs()
+                    .optional_string("type")
+                    .as_deref(),
+                Some("pkmsg")
+            );
+            assert_eq!(
+                node.get_optional_child("device-identity").is_some(),
+                identity_expected
+            );
+        }
+        let (mut sessions, mut identities, jid) = setup_session().await;
+        let address = jid.to_protocol_address();
+        let before = sessions
+            .load_session(&address)
+            .await
+            .unwrap()
+            .unwrap()
+            .serialize()
+            .unwrap();
+        assert!(
+            prepare_peer_stanza_for_role(
+                &mut sessions,
+                &mut identities,
+                jid,
+                &address,
+                &wa::Message::default(),
+                "unknown-peer",
+                None,
+                SenderIdentityRole::Unknown
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            before,
+            sessions
+                .load_session(&address)
+                .await
+                .unwrap()
+                .unwrap()
+                .serialize()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn peer_pkmsg_includes_meta_and_device_identity() {
         let account = pkmsg_account_proto();
         let n = build_peer_stanza(Some(&account)).await;
@@ -2725,8 +2910,8 @@ mod group_retry {
         .await;
         let err = result.expect_err("must refuse before message_encrypt");
         assert!(
-            err.to_string().contains("device-identity"),
-            "error must name <device-identity>; got: {err}"
+            matches!(err, PeerStanzaError::MissingDeviceIdentity),
+            "error must identify the missing device identity; got: {err}"
         );
         assert!(
             !ss.has_session(&addr).await.unwrap(),
@@ -2934,7 +3119,7 @@ mod decrypt_fail {
     fn reaction() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some(Default::default());
+            proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert!(should_hide_decrypt_fail(&msg));
@@ -2944,7 +3129,7 @@ mod decrypt_fail {
     fn pin() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.pin_in_chat_message = buffa::MessageField::some(Default::default());
+            proto.pin_in_chat_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert!(should_hide_decrypt_fail(&msg));
@@ -2954,9 +3139,9 @@ mod decrypt_fail {
     fn poll_vote() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.poll_update_message = buffa::MessageField::some({
+            proto.poll_update_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::PollUpdateMessage::default();
-                proto.vote = buffa::MessageField::some(Default::default());
+                proto.vote = waproto::protobuf::MessageField::some(Default::default());
                 proto
             });
             proto
@@ -2968,7 +3153,7 @@ mod decrypt_fail {
     fn poll_update_without_vote() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.poll_update_message = buffa::MessageField::some(Default::default());
+            proto.poll_update_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert!(!should_hide_decrypt_fail(&msg));
@@ -2978,11 +3163,12 @@ mod decrypt_fail {
     fn reaction_inside_ephemeral_wrapper() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.ephemeral_message = buffa::MessageField::some({
+            proto.ephemeral_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::FutureProofMessage::default();
-                proto.message = buffa::MessageField::some({
+                proto.message = waproto::protobuf::MessageField::some({
                     let mut proto = wa::Message::default();
-                    proto.reaction_message = buffa::MessageField::some(Default::default());
+                    proto.reaction_message =
+                        waproto::protobuf::MessageField::some(Default::default());
                     proto
                 });
                 proto
@@ -2996,7 +3182,8 @@ mod decrypt_fail {
     fn conditional_reveal() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.conditional_reveal_message = buffa::MessageField::some(Default::default());
+            proto.conditional_reveal_message =
+                waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert!(should_hide_decrypt_fail(&msg));
@@ -3007,7 +3194,7 @@ mod decrypt_fail {
         use wa::message::secret_encrypted_message::SecretEncType;
         let msg = {
             let mut proto = wa::Message::default();
-            proto.secret_encrypted_message = buffa::MessageField::some({
+            proto.secret_encrypted_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::SecretEncryptedMessage::default();
                 proto.secret_enc_type = Some(SecretEncType::PollAddOption);
                 proto
@@ -3059,7 +3246,7 @@ mod decrypt_fail_for_send {
         // A reaction still hides on its own merits even under a revoke edit.
         let msg = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some(Default::default());
+            proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert!(should_hide_decrypt_fail_for_send(
@@ -3076,7 +3263,7 @@ mod stanza_type {
     fn secret(enc: SecretEncType) -> wa::Message {
         {
             let mut proto = wa::Message::default();
-            proto.secret_encrypted_message = buffa::MessageField::some({
+            proto.secret_encrypted_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::SecretEncryptedMessage::default();
                 proto.secret_enc_type = Some(enc);
                 proto
@@ -3105,7 +3292,7 @@ mod stanza_type {
     fn album_is_text() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.album_message = buffa::MessageField::some(Default::default());
+            proto.album_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(stanza_type_from_message(&msg), stanza::MSG_TYPE_TEXT);
@@ -3117,7 +3304,7 @@ mod stanza_type {
     fn fpm(inner: wa::Message) -> wa::message::FutureProofMessage {
         {
             let mut proto = wa::message::FutureProofMessage::default();
-            proto.message = buffa::MessageField::some(inner);
+            proto.message = waproto::protobuf::MessageField::some(inner);
             proto
         }
     }
@@ -3131,7 +3318,7 @@ mod stanza_type {
     fn image_inner() -> wa::Message {
         {
             let mut proto = wa::Message::default();
-            proto.image_message = buffa::MessageField::some(Default::default());
+            proto.image_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         }
     }
@@ -3140,7 +3327,8 @@ mod stanza_type {
     fn group_status_v2_classifies_by_inner() {
         let txt = {
             let mut proto = wa::Message::default();
-            proto.group_status_message_v2 = buffa::MessageField::some(fpm(text_inner()));
+            proto.group_status_message_v2 =
+                waproto::protobuf::MessageField::some(fpm(text_inner()));
             proto
         };
         assert_eq!(stanza_type_from_message(&txt), stanza::MSG_TYPE_TEXT);
@@ -3150,7 +3338,8 @@ mod stanza_type {
         // sends type="media" mediatype="image".
         let img = {
             let mut proto = wa::Message::default();
-            proto.group_status_message_v2 = buffa::MessageField::some(fpm(image_inner()));
+            proto.group_status_message_v2 =
+                waproto::protobuf::MessageField::some(fpm(image_inner()));
             proto
         };
         assert_eq!(stanza_type_from_message(&img), stanza::MSG_TYPE_MEDIA);
@@ -3164,7 +3353,8 @@ mod stanza_type {
         // to the media default in both WA Web and here.
         let m = {
             let mut proto = wa::Message::default();
-            proto.group_status_message_v2 = buffa::MessageField::some(Default::default());
+            proto.group_status_message_v2 =
+                waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(stanza_type_from_message(&m), stanza::MSG_TYPE_MEDIA);
@@ -3176,29 +3366,32 @@ mod stanza_type {
         let cases = [
             {
                 let mut proto = wa::Message::default();
-                proto.request_payment_message = buffa::MessageField::some(Default::default());
+                proto.request_payment_message =
+                    waproto::protobuf::MessageField::some(Default::default());
                 proto
             },
             {
                 let mut proto = wa::Message::default();
-                proto.send_payment_message = buffa::MessageField::some(Default::default());
+                proto.send_payment_message =
+                    waproto::protobuf::MessageField::some(Default::default());
                 proto
             },
             {
                 let mut proto = wa::Message::default();
                 proto.decline_payment_request_message =
-                    buffa::MessageField::some(Default::default());
+                    waproto::protobuf::MessageField::some(Default::default());
                 proto
             },
             {
                 let mut proto = wa::Message::default();
                 proto.cancel_payment_request_message =
-                    buffa::MessageField::some(Default::default());
+                    waproto::protobuf::MessageField::some(Default::default());
                 proto
             },
             {
                 let mut proto = wa::Message::default();
-                proto.payment_invite_message = buffa::MessageField::some(Default::default());
+                proto.payment_invite_message =
+                    waproto::protobuf::MessageField::some(Default::default());
                 proto
             },
         ];
@@ -3212,7 +3405,7 @@ mod stanza_type {
     fn rich_response_is_text() {
         let m = {
             let mut proto = wa::Message::default();
-            proto.rich_response_message = buffa::MessageField::some(Default::default());
+            proto.rich_response_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(media_type_from_message(&m), None);
@@ -3223,9 +3416,10 @@ mod stanza_type {
     fn bot_forwarded_classifies_by_inner() {
         let rich = {
             let mut proto = wa::Message::default();
-            proto.bot_forwarded_message = buffa::MessageField::some(fpm({
+            proto.bot_forwarded_message = waproto::protobuf::MessageField::some(fpm({
                 let mut proto = wa::Message::default();
-                proto.rich_response_message = buffa::MessageField::some(Default::default());
+                proto.rich_response_message =
+                    waproto::protobuf::MessageField::some(Default::default());
                 proto
             }));
             proto
@@ -3235,9 +3429,9 @@ mod stanza_type {
 
         let img = {
             let mut proto = wa::Message::default();
-            proto.bot_forwarded_message = buffa::MessageField::some(fpm({
+            proto.bot_forwarded_message = waproto::protobuf::MessageField::some(fpm({
                 let mut proto = wa::Message::default();
-                proto.image_message = buffa::MessageField::some(Default::default());
+                proto.image_message = waproto::protobuf::MessageField::some(Default::default());
                 proto
             }));
             proto
@@ -3247,7 +3441,7 @@ mod stanza_type {
 
         let vazio = {
             let mut proto = wa::Message::default();
-            proto.bot_forwarded_message = buffa::MessageField::some(Default::default());
+            proto.bot_forwarded_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(stanza_type_from_message(&vazio), stanza::MSG_TYPE_TEXT);
@@ -3257,9 +3451,10 @@ mod stanza_type {
     fn lottie_behind_bot_forwarded_stays_sticker() {
         let m = {
             let mut proto = wa::Message::default();
-            proto.bot_forwarded_message = buffa::MessageField::some(fpm({
+            proto.bot_forwarded_message = waproto::protobuf::MessageField::some(fpm({
                 let mut proto = wa::Message::default();
-                proto.lottie_sticker_message = buffa::MessageField::some(Default::default());
+                proto.lottie_sticker_message =
+                    waproto::protobuf::MessageField::some(Default::default());
                 proto
             }));
             proto
@@ -3271,14 +3466,15 @@ mod stanza_type {
     fn backfilled_wrappers_classify_by_inner() {
         let spoiler = {
             let mut proto = wa::Message::default();
-            proto.spoiler_message = buffa::MessageField::some(fpm(text_inner()));
+            proto.spoiler_message = waproto::protobuf::MessageField::some(fpm(text_inner()));
             proto
         };
         assert_eq!(stanza_type_from_message(&spoiler), stanza::MSG_TYPE_TEXT);
 
         let status_mention = {
             let mut proto = wa::Message::default();
-            proto.status_mention_message = buffa::MessageField::some(fpm(image_inner()));
+            proto.status_mention_message =
+                waproto::protobuf::MessageField::some(fpm(image_inner()));
             proto
         };
         assert_eq!(
@@ -3289,14 +3485,14 @@ mod stanza_type {
 
         let question = {
             let mut proto = wa::Message::default();
-            proto.question_message = buffa::MessageField::some(fpm(text_inner()));
+            proto.question_message = waproto::protobuf::MessageField::some(fpm(text_inner()));
             proto
         };
         assert_eq!(stanza_type_from_message(&question), stanza::MSG_TYPE_TEXT);
 
         let group_status_v1 = {
             let mut proto = wa::Message::default();
-            proto.group_status_message = buffa::MessageField::some(fpm(text_inner()));
+            proto.group_status_message = waproto::protobuf::MessageField::some(fpm(text_inner()));
             proto
         };
         assert_eq!(
@@ -3310,12 +3506,12 @@ mod stanza_type {
         // ephemeral { viewOnceV2 { image } } -> media + mediatype.
         let inner = {
             let mut proto = wa::Message::default();
-            proto.view_once_message_v2 = buffa::MessageField::some(fpm(image_inner()));
+            proto.view_once_message_v2 = waproto::protobuf::MessageField::some(fpm(image_inner()));
             proto
         };
         let m = {
             let mut proto = wa::Message::default();
-            proto.ephemeral_message = buffa::MessageField::some(fpm(inner));
+            proto.ephemeral_message = waproto::protobuf::MessageField::some(fpm(inner));
             proto
         };
         assert_eq!(stanza_type_from_message(&m), stanza::MSG_TYPE_MEDIA);
@@ -3326,21 +3522,22 @@ mod stanza_type {
     fn preserved_classifier_branches() {
         let r = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some(Default::default());
+            proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(stanza_type_from_message(&r), stanza::MSG_TYPE_REACTION);
 
         let ev = {
             let mut proto = wa::Message::default();
-            proto.event_message = buffa::MessageField::some(Default::default());
+            proto.event_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(stanza_type_from_message(&ev), stanza::MSG_TYPE_EVENT);
 
         let poll = {
             let mut proto = wa::Message::default();
-            proto.poll_creation_message_v3 = buffa::MessageField::some(Default::default());
+            proto.poll_creation_message_v3 =
+                waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(stanza_type_from_message(&poll), stanza::MSG_TYPE_POLL);
@@ -3356,14 +3553,14 @@ mod stanza_type {
 
         let proto = {
             let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some(Default::default());
+            proto_.protocol_message = waproto::protobuf::MessageField::some(Default::default());
             proto_
         };
         assert_eq!(stanza_type_from_message(&proto), stanza::MSG_TYPE_TEXT);
 
         let url = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.matched_text = Some("https://example.com".to_string());
                 proto
@@ -3379,7 +3576,7 @@ mod stanza_type {
         // omitting the attribute makes the server drop the type="media" stanza.
         let list = {
             let mut proto = wa::Message::default();
-            proto.list_message = buffa::MessageField::some(Default::default());
+            proto.list_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(stanza_type_from_message(&list), stanza::MSG_TYPE_MEDIA);
@@ -3387,7 +3584,7 @@ mod stanza_type {
 
         let list_response = {
             let mut proto = wa::Message::default();
-            proto.list_response_message = buffa::MessageField::some(Default::default());
+            proto.list_response_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(
@@ -3397,7 +3594,8 @@ mod stanza_type {
 
         let buttons_response = {
             let mut proto = wa::Message::default();
-            proto.buttons_response_message = buffa::MessageField::some(Default::default());
+            proto.buttons_response_message =
+                waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(
@@ -3407,21 +3605,22 @@ mod stanza_type {
 
         let order = {
             let mut proto = wa::Message::default();
-            proto.order_message = buffa::MessageField::some(Default::default());
+            proto.order_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(media_type_from_message(&order), Some("order"));
 
         let product = {
             let mut proto = wa::Message::default();
-            proto.product_message = buffa::MessageField::some(Default::default());
+            proto.product_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(media_type_from_message(&product), Some("product"));
 
         let interactive_response = {
             let mut proto = wa::Message::default();
-            proto.interactive_response_message = buffa::MessageField::some(Default::default());
+            proto.interactive_response_message =
+                waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(
@@ -3431,7 +3630,8 @@ mod stanza_type {
 
         let history_bundle = {
             let mut proto = wa::Message::default();
-            proto.message_history_bundle = buffa::MessageField::some(Default::default());
+            proto.message_history_bundle =
+                waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(
@@ -3447,7 +3647,7 @@ mod stanza_type {
         // is omitted. Adding a "buttons" mediatype would diverge from WA Web.
         let buttons = {
             let mut proto = wa::Message::default();
-            proto.buttons_message = buffa::MessageField::some(Default::default());
+            proto.buttons_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
         assert_eq!(media_type_from_message(&buttons), None);
@@ -3457,9 +3657,9 @@ mod stanza_type {
     fn ephemeral_wrapped_list_reaches_list_mediatype() {
         let m = {
             let mut proto = wa::Message::default();
-            proto.ephemeral_message = buffa::MessageField::some(fpm({
+            proto.ephemeral_message = waproto::protobuf::MessageField::some(fpm({
                 let mut proto = wa::Message::default();
-                proto.list_message = buffa::MessageField::some(Default::default());
+                proto.list_message = waproto::protobuf::MessageField::some(Default::default());
                 proto
             }));
             proto
@@ -3474,44 +3674,106 @@ mod stanza_type {
         // stanza-type path which unwraps it.
         let lottie = {
             let mut proto = wa::Message::default();
-            proto.lottie_sticker_message = buffa::MessageField::some(fpm(image_inner()));
+            proto.lottie_sticker_message =
+                waproto::protobuf::MessageField::some(fpm(image_inner()));
             proto
         };
         assert_eq!(media_type_from_message(&lottie), Some("sticker"));
+    }
+
+    #[test]
+    fn audio_sticker_classifies_by_inner_sticker() {
+        // Without the unwrap the stanza left as `media` with no mediatype,
+        // the shape the server drops.
+        let audio_sticker = {
+            let mut sticker = wa::Message::default();
+            sticker.sticker_message = waproto::protobuf::MessageField::some(Default::default());
+            let mut proto = wa::Message::default();
+            proto.audio_sticker_message = waproto::protobuf::MessageField::some(fpm(sticker));
+            proto
+        };
+        assert_eq!(
+            stanza_type_from_message(&audio_sticker),
+            stanza::MSG_TYPE_MEDIA
+        );
+        assert_eq!(media_type_from_message(&audio_sticker), Some("sticker"));
+        use crate::proto_helpers::MessageExt;
+        assert!(audio_sticker.get_base_message().sticker_message.is_set());
     }
 }
 
 #[cfg(test)]
 mod device_unregistered_tests {
-    use super::is_device_unregistered_error;
+    use super::SessionSetupError;
+    use crate::client::context::SendContextError;
     use crate::request::ServerErrorCode;
 
     #[test]
     fn detects_406_server_error_code() {
-        let err = anyhow::Error::new(ServerErrorCode {
+        let err = SessionSetupError::Resolver(SendContextError::Server(ServerErrorCode {
+            code: 406,
+            text: "not-acceptable".to_string(),
+            error_type: None,
+            backoff: None,
+        }));
+        assert_eq!(err.server_error().map(|server| server.code), Some(406));
+    }
+
+    #[test]
+    fn resolver_keeps_server_rejection_in_the_source_chain() {
+        let error = SendContextError::host(ServerErrorCode {
             code: 406,
             text: "not-acceptable".to_string(),
             error_type: None,
             backoff: None,
         });
-        assert!(is_device_unregistered_error(&err));
+        assert_eq!(error.server_error().map(|server| server.code), Some(406));
+        let error = SessionSetupError::Resolver(error);
+        assert_eq!(error.server_error().map(|server| server.code), Some(406));
+    }
+
+    #[test]
+    fn device_encryption_diagnostic_includes_signal_failure() {
+        let error = super::DeviceEncryptionError::Encrypt {
+            address: "synthetic-device".into(),
+            source: crate::libsignal::protocol::SignalProtocolError::InvalidState(
+                "load_session",
+                "session store is unavailable".into(),
+            ),
+        };
+        assert!(format!("{error:#}").contains("invalid state in load_session"));
+        assert!(format!("{error:?}").contains("invalid state in load_session"));
+    }
+
+    #[test]
+    fn group_error_preserves_missing_sender_key_for_recovery() {
+        let error = super::GroupStanzaError::GroupEncrypt(crate::error::BoxedErrorSource::new(
+            crate::libsignal::protocol::SignalProtocolError::NoSenderKeyState("synthetic".into()),
+        ));
+        assert!(matches!(
+            error.signal_error(),
+            Some(crate::libsignal::protocol::SignalProtocolError::NoSenderKeyState(_))
+        ));
+        assert!(format!("{error:?}").contains("sender key state missing"));
     }
 
     #[test]
     fn rejects_non_406_server_error() {
-        let err = anyhow::Error::new(ServerErrorCode {
+        let err = SessionSetupError::Resolver(SendContextError::Server(ServerErrorCode {
             code: 404,
             text: "not-found".to_string(),
             error_type: None,
             backoff: None,
-        });
-        assert!(!is_device_unregistered_error(&err));
+        }));
+        assert_eq!(err.server_error().map(|server| server.code), Some(404));
     }
 
     #[test]
     fn rejects_unrelated_error() {
-        let err = anyhow::anyhow!("some random error");
-        assert!(!is_device_unregistered_error(&err));
+        let err = SessionSetupError::Resolver(SendContextError::host(std::io::Error::other(
+            "some random error",
+        )));
+        assert!(err.server_error().is_none());
     }
 
     #[test]
@@ -3519,15 +3781,17 @@ mod device_unregistered_tests {
         // wacore::IqError::ServerError is NOT the same as ServerErrorCode.
         // This simulates the old bug: if someone wraps wacore IqError directly
         // without the ServerErrorCode wrapper, the check should not match.
-        let err = anyhow::Error::new(crate::request::IqError::ServerError {
-            code: 406,
-            text: "not-acceptable".to_string(),
-            error_type: None,
-            backoff: None,
-        });
+        let err = SessionSetupError::Resolver(SendContextError::host(
+            crate::request::IqError::ServerError {
+                code: 406,
+                text: "not-acceptable".to_string(),
+                error_type: None,
+                backoff: None,
+            },
+        ));
         // This would only match if we also checked IqError (we don't — we use ServerErrorCode)
         // The SendContextResolver impl is responsible for wrapping in ServerErrorCode
-        assert!(!is_device_unregistered_error(&err));
+        assert!(err.server_error().is_none());
     }
 }
 
@@ -3828,6 +4092,21 @@ mod mark_full_distribution_list {
         }
     }
 
+    #[tokio::test]
+    async fn peer_preflight_preserves_session_store_failure() {
+        let mut store = FailingSessionStore;
+        let address = Jid::pn("15550001000").to_protocol_address();
+        let error = pkmsg_would_be_emitted(&mut store, &address)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionPreflightError::Load(
+                crate::libsignal::protocol::SignalProtocolError::InvalidState("load_session", _)
+            )
+        ));
+    }
+
     #[derive(Clone)]
     struct MemIdentityStore {
         pair: IdentityKeyPair,
@@ -3958,12 +4237,10 @@ mod mark_full_distribution_list {
 
         let err = encrypt_group_message(&mut sks, &name, b"hi", &mut rng)
             .await
-            .expect_err("a missing sender key must error");
+            .err()
+            .expect("a missing sender key must error");
         assert!(
-            matches!(
-                err.downcast_ref::<SignalProtocolError>(),
-                Some(SignalProtocolError::NoSenderKeyState(_))
-            ),
+            matches!(err, SignalProtocolError::NoSenderKeyState(_)),
             "NoSenderKeyState must survive the delegation for the SKDM-redistribution retry, got: {err:#}"
         );
     }
@@ -4073,6 +4350,136 @@ mod mark_full_distribution_list {
             .unwrap();
         }
         (ss, is)
+    }
+
+    #[tokio::test]
+    async fn primary_group_pkmsg_omits_identity_for_explicit_profile() {
+        for (role, account_present, existing_sender_key) in [
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit),
+                true,
+                false,
+            ),
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit),
+                false,
+                false,
+            ),
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::AttachWhenAvailable),
+                true,
+                false,
+            ),
+            (
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::AttachWhenAvailable),
+                false,
+                false,
+            ),
+            (SenderIdentityRole::Companion, true, false),
+            (SenderIdentityRole::Unknown, true, false),
+            (SenderIdentityRole::Unknown, true, true),
+        ] {
+            let status = Jid::status_broadcast();
+            let own_pn: Jid = "12025550120@s.whatsapp.net".parse().unwrap();
+            let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+            let requester: Jid = "100000000000001:11@lid".parse().unwrap();
+            let (mut sessions, mut identities) = established_stores(&requester).await;
+            let mut sender_keys = MemSenderKeyStore::default();
+            if existing_sender_key {
+                let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+                let key = KeyPair::generate(&mut rng);
+                let mut record = SenderKeyRecord::new_empty();
+                record
+                    .add_sender_key_state(3, 1, 0, &[7; 32], key.public_key, Some(key.private_key))
+                    .unwrap();
+                sender_keys
+                    .records
+                    .insert(make_sender_key_name_for_jid(&status, &own_lid), record);
+            }
+            let sessions_before = sessions.0.lock().unwrap().clone();
+            let identities_before = identities.known.lock().unwrap().clone();
+            let sender_keys_before: HashMap<_, _> = sender_keys
+                .records
+                .iter()
+                .map(|(name, record)| (name.clone(), record.serialize().unwrap()))
+                .collect();
+            let mut prekeys = UnusedPreKeyStore;
+            let signed_prekeys = UnusedSignedPreKeyStore;
+            let mut stores = SignalStores {
+                sender_key_store: &mut sender_keys,
+                session_store: &mut sessions,
+                identity_store: &mut identities,
+                prekey_store: &mut prekeys,
+                signed_prekey_store: &signed_prekeys,
+            };
+            let group = GroupRoutingInfo::new(Vec::new(), AddressingMode::Lid);
+            let message = {
+                let mut proto = wa::Message::default();
+                proto.conversation = Some("status retry".into());
+                proto
+            };
+            let account = wa::ADVSignedDeviceIdentity::default();
+            let extension = NodeBuilder::new("custom-extension")
+                .attr("version", "1")
+                .build();
+
+            let mut resolver = MockSendContextResolver::new();
+            resolver.sender_role = role;
+            let outcome = prepare_group_stanza(
+                &TokioTestRuntime,
+                &mut stores,
+                &resolver,
+                GroupStanzaRequest {
+                    group: &group,
+                    own_jid: &own_pn,
+                    own_lid: &own_lid,
+                    account: account_present.then_some(&account),
+                    to: &status,
+                    message: &message,
+                    message_id: "STATUS-RETRY-1",
+                    force_distribution: false,
+                    distribution_targets: Some(vec![requester.clone()]),
+                    distribution_policy: SenderKeyDistributionPolicy::Required,
+                    phash_devices: None,
+                    edit: None,
+                    extra_nodes: std::slice::from_ref(&extension),
+                    pre_encoded: None,
+                },
+            )
+            .await;
+            if role == SenderIdentityRole::Unknown {
+                assert!(outcome.is_err());
+                assert_eq!(*sessions.0.lock().unwrap(), sessions_before);
+                assert_eq!(*identities.known.lock().unwrap(), identities_before);
+                let sender_keys_after: HashMap<_, _> = sender_keys
+                    .records
+                    .iter()
+                    .map(|(name, record)| (name.clone(), record.serialize().unwrap()))
+                    .collect();
+                assert_eq!(sender_keys_after, sender_keys_before);
+                continue;
+            }
+            let prepared = outcome.unwrap();
+            let omit_identity_role =
+                SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit);
+
+            assert_eq!(
+                prepared
+                    .node
+                    .get_optional_child("device-identity")
+                    .is_some(),
+                account_present && role != omit_identity_role
+            );
+            let participants = prepared.node.get_optional_child("participants").unwrap();
+            assert!(participants.children().unwrap().iter().any(|p| {
+                p.get_optional_child("enc")
+                    .unwrap()
+                    .attrs()
+                    .optional_string("type")
+                    .as_deref()
+                    == Some("pkmsg")
+            }));
+        }
     }
 
     #[tokio::test]
@@ -4240,12 +4647,12 @@ mod mark_full_distribution_list {
             format!("{error:#}").contains("required sender-key distribution failed"),
             "unexpected error chain: {error:#}"
         );
-        let failure = error
-            .downcast_ref::<RequiredSenderKeyDistributionError>()
-            .expect("required failures must retain typed stale-target metadata");
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("required failures must retain typed stale-target metadata");
+        };
         assert_eq!(failure.stale_device_users(), [requester.user.as_str()]);
         assert_eq!(
-            crate::request::ServerErrorCode::from_anyhow(&error).map(|server| server.code),
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
             Some(406),
             "the typed failure must preserve the original server error chain"
         );
@@ -4607,7 +5014,7 @@ mod mark_full_distribution_list {
         // Excluded type (reaction) → no secret, no <reporting> node.
         let reaction = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some({
+            proto.reaction_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ReactionMessage::default();
                 proto.text = Some("👍".into());
                 proto
@@ -5141,17 +5548,18 @@ mod mark_full_distribution_list {
         };
         let resolver = MockSendContextResolver::new();
 
-        assert!(
+        assert!(matches!(
             ensure_sessions_for_devices(
                 &TokioTestRuntime,
                 &mut stores,
                 &resolver,
                 &[first, second]
             )
-            .await
-            .is_err(),
-            "a store that cannot answer still fails the session half"
-        );
+            .await,
+            Err(SessionSetupError::Signal(
+                crate::libsignal::protocol::SignalProtocolError::InvalidState("has_session", _)
+            ))
+        ));
 
         assert_eq!(
             resolver.captured_unkeyable(),
@@ -5713,8 +6121,7 @@ mod local_identity_change_on_send {
             b"payload",
             SessionPlan::assume_ready(devices.len()),
         )
-        .await
-        .expect("fan-out succeeds");
+        .await;
 
         assert_eq!(raw.devices.len(), devices.len());
         assert!(raw.includes_prekey_message, "fresh sessions emit pkmsg");
@@ -5749,8 +6156,7 @@ mod local_identity_change_on_send {
             b"payload",
             SessionPlan::assume_ready(devices.len()),
         )
-        .await
-        .expect("fan-out succeeds despite the sessionless device");
+        .await;
 
         assert_eq!(raw.devices.len(), 1);
         assert_eq!(raw.devices[0].device_jid, device_ok);
@@ -5801,8 +6207,7 @@ mod local_identity_change_on_send {
             b"payload",
             SessionPlan::assume_ready(devices.len()),
         )
-        .await
-        .expect("the send carries on without the device");
+        .await;
 
         assert!(raw.devices.is_empty());
         assert_eq!(
@@ -5840,8 +6245,7 @@ mod local_identity_change_on_send {
             b"x",
             SessionPlan::assume_ready(0),
         )
-        .await
-        .expect("empty fan-out must succeed, not panic");
+        .await;
 
         assert!(raw.devices.is_empty());
         assert!(!raw.includes_prekey_message);
@@ -6196,6 +6600,121 @@ mod local_identity_change_on_send {
         /// companion devices are two separate fan-outs but one participant
         /// list, recipients first.
         #[tokio::test]
+        async fn primary_dm_pkmsg_omits_even_supplied_identity() {
+            for (role, account_present) in [
+                (
+                    SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit),
+                    true,
+                ),
+                (
+                    SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit),
+                    false,
+                ),
+                (
+                    SenderIdentityRole::MobilePrimary(
+                        PrimaryDeviceIdentityPolicy::AttachWhenAvailable,
+                    ),
+                    true,
+                ),
+                (
+                    SenderIdentityRole::MobilePrimary(
+                        PrimaryDeviceIdentityPolicy::AttachWhenAvailable,
+                    ),
+                    false,
+                ),
+                (SenderIdentityRole::Companion, true),
+                (SenderIdentityRole::Unknown, true),
+            ] {
+                let own_jid: Jid = "5511900000010:0@s.whatsapp.net".parse().unwrap();
+                let recipient_a: Jid = "5511900000011:0@s.whatsapp.net".parse().unwrap();
+                let recipient_b: Jid = "5511900000011:1@s.whatsapp.net".parse().unwrap();
+                let own_companion: Jid = "5511900000010:2@s.whatsapp.net".parse().unwrap();
+                let all = vec![
+                    recipient_a.clone(),
+                    recipient_b.clone(),
+                    own_companion.clone(),
+                    own_jid.clone(),
+                ];
+
+                let (mut session_store, mut identity_store) = stores_with_sessions(&[
+                    recipient_a.clone(),
+                    recipient_b.clone(),
+                    own_companion.clone(),
+                ])
+                .await;
+                let mut prekey_store = UnusedPreKeyStore;
+                let signed_prekey_store = UnusedSignedPreKeyStore;
+                let mut sender_key_store = MemSenderKeyStore::default();
+                let sessions_before = session_store.0.clone();
+                let identities_before = identity_store.known.clone();
+                let mut stores = raw_fanout_stores(
+                    &mut sender_key_store,
+                    &mut session_store,
+                    &mut identity_store,
+                    &mut prekey_store,
+                    &signed_prekey_store,
+                );
+                let mut resolver = MockSendContextResolver::new();
+                resolver.sender_role = role;
+                let account = wa::ADVSignedDeviceIdentity::default();
+                let devices = ResolvedDmDevices::new(all, &own_jid, None);
+                let to = recipient_a.to_non_ad();
+                let message = {
+                    let mut proto = wa::Message::default();
+                    proto.conversation = Some("hi".into());
+                    proto
+                };
+
+                let outcome = prepare_dm_stanza(
+                    &TokioTestRuntime,
+                    &mut stores,
+                    &resolver,
+                    DmStanzaRequest {
+                        own_jid: &own_jid,
+                        own_lid: None,
+                        account: account_present.then_some(&account),
+                        to: &to,
+                        peer_recipient_pn: None,
+                        message: &message,
+                        message_id: "DM_SINK_1",
+                        edit: None,
+                        extra_nodes: &[],
+                        devices: &devices,
+                        pre_encoded: None,
+                    },
+                )
+                .await;
+                if role == SenderIdentityRole::Unknown {
+                    assert!(outcome.is_err());
+                    assert_eq!(session_store.0, sessions_before);
+                    assert_eq!(identity_store.known, identities_before);
+                    assert!(sender_key_store.0.is_empty());
+                    continue;
+                }
+                let prepared = outcome.expect("dm stanza");
+                let omit_identity_role =
+                    SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit);
+
+                assert_eq!(
+                    prepared
+                        .node
+                        .get_optional_child("device-identity")
+                        .is_some(),
+                    account_present && role != omit_identity_role
+                );
+                let participants = prepared.node.get_optional_child("participants").unwrap();
+                assert!(participants.children().unwrap().iter().any(|p| {
+                    p.get_optional_child("enc")
+                        .unwrap()
+                        .attrs()
+                        .optional_string("type")
+                        .as_deref()
+                        == Some("pkmsg")
+                }));
+            }
+        }
+
+        #[tokio::test]
         async fn a_dm_stanza_carries_both_halves_in_one_participants_node() {
             let own_jid: Jid = "5511900000010:0@s.whatsapp.net".parse().unwrap();
             let recipient_a: Jid = "5511900000011:0@s.whatsapp.net".parse().unwrap();
@@ -6242,6 +6761,7 @@ mod local_identity_change_on_send {
                     own_lid: None,
                     account: None,
                     to: &to,
+                    peer_recipient_pn: None,
                     message: &message,
                     message_id: "DM_SINK_1",
                     edit: None,
@@ -6295,7 +6815,7 @@ mod local_identity_change_on_send {
             with_sessions: &[Jid],
             missing_bundles: &[Jid],
             message_id: &str,
-        ) -> Result<PreparedDmStanza, anyhow::Error> {
+        ) -> Result<PreparedDmStanza, DmStanzaError> {
             let (mut session_store, mut identity_store) = stores_with_sessions(with_sessions).await;
             let mut prekey_store = UnusedPreKeyStore;
             let signed_prekey_store = UnusedSignedPreKeyStore;
@@ -6327,6 +6847,7 @@ mod local_identity_change_on_send {
                     own_lid: None,
                     account: None,
                     to,
+                    peer_recipient_pn: None,
                     message: &message,
                     message_id,
                     edit: None,
@@ -6399,9 +6920,9 @@ mod local_identity_change_on_send {
             .err()
             .expect("a DM that reached no recipient device must not report success");
 
-            let typed = err
-                .downcast_ref::<NoRecipientDeviceError>()
-                .expect("the caller must be able to match on this, not parse it");
+            let DmStanzaError::NoRecipient(typed) = &err else {
+                panic!("the caller must be able to match on this: {err}");
+            };
             assert!(
                 matches!(
                     typed,
@@ -6664,8 +7185,8 @@ mod local_identity_change_on_send {
 
             assert!(
                 matches!(
-                    err.downcast_ref::<NoRecipientDeviceError>(),
-                    Some(NoRecipientDeviceError::Unresolved)
+                    err,
+                    DmStanzaError::NoRecipient(NoRecipientDeviceError::Unresolved)
                 ),
                 "unexpected error: {err:#}"
             );
@@ -6710,7 +7231,6 @@ mod local_identity_change_on_send {
                 plan,
             )
             .await
-            .expect("encrypt fan-out")
         }
 
         /// The reused buffer must name the same device the session phase just
@@ -6900,8 +7420,7 @@ mod local_identity_change_on_send {
                 b"payload",
                 plan,
             )
-            .await
-            .expect("encrypt fan-out");
+            .await;
 
             assert_eq!(
                 raw.devices.len(),

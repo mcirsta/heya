@@ -21,8 +21,15 @@ pub const IK_FAILURE_THRESHOLD: u32 = 1;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum HandshakeError {
+    #[error("Mobile-bound devices require an explicitly configured mobile handshake")]
+    MobileDeviceRequiresProfile,
+    #[cfg(feature = "mobile")]
+    #[error("Mobile handshake error: {0}")]
+    Mobile(#[from] crate::mobile::MobileSessionError),
     #[error("Transport error: {0}")]
-    Transport(#[from] anyhow::Error),
+    Transport(#[from] crate::net::TransportError),
+    #[error("Framing error: {0}")]
+    Framing(#[from] NoiseError),
     #[error("Core handshake error: {0}")]
     Core(#[from] CoreHandshakeError),
     #[error("Timed out waiting for handshake response")]
@@ -45,7 +52,11 @@ impl HandshakeError {
     pub fn is_timeout(&self) -> bool {
         match self {
             HandshakeError::Timeout => true,
-            HandshakeError::Transport(_)
+            #[cfg(feature = "mobile")]
+            HandshakeError::Mobile(_) => false,
+            HandshakeError::MobileDeviceRequiresProfile
+            | HandshakeError::Transport(_)
+            | HandshakeError::Framing(_)
             | HandshakeError::Core(_)
             | HandshakeError::StreamClosed
             | HandshakeError::Disconnected
@@ -82,7 +93,8 @@ impl HandshakeError {
             | CoreHandshakeError::Noise(NoiseError::Encrypt(_))
             | CoreHandshakeError::Noise(NoiseError::HkdfExpandFailed)
             | CoreHandshakeError::Noise(NoiseError::InvalidPatternLength { .. })
-            | CoreHandshakeError::Noise(NoiseError::CounterExhausted) => false,
+            | CoreHandshakeError::Noise(NoiseError::CounterExhausted)
+            | CoreHandshakeError::Noise(NoiseError::FrameTooLarge { .. }) => false,
         }
     }
 }
@@ -150,6 +162,9 @@ pub async fn run_xx_handshake(
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     cert_policy: NoiseCertPolicy,
 ) -> Result<HandshakeSuccess> {
+    if device.mobile_session.is_some() {
+        return Err(HandshakeError::MobileDeviceRequiresProfile);
+    }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
     let mut handshake_state = XxHandshakeState::new_with_cert_policy(
         device.noise_key.clone(),
@@ -169,8 +184,7 @@ pub async fn run_xx_handshake(
         handshake_state.read_server_hello_and_build_client_finish(&resp_frame)?;
 
     debug!("[socket] continueFullHandshakeCore client finish and deriving secrets");
-    let framed = crate::framing::encode_frame(&client_finish_bytes, None)
-        .map_err(HandshakeError::Transport)?;
+    let framed = crate::framing::encode_frame(&client_finish_bytes, None)?;
     transport.send(bytes::Bytes::from(framed)).await?;
 
     let outcome = handshake_state.finish()?;
@@ -196,6 +210,9 @@ pub async fn run_ik_handshake(
     fallback_taken: &mut bool,
     cert_policy: NoiseCertPolicy,
 ) -> Result<HandshakeSuccess> {
+    if device.mobile_session.is_some() {
+        return Err(HandshakeError::MobileDeviceRequiresProfile);
+    }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
     let mut ik = IkHandshakeState::new(
         device.noise_key.clone(),
@@ -237,8 +254,7 @@ pub async fn run_ik_handshake(
             debug!(
                 "[socket] continueFullHandshakeCore client finish and deriving secrets (XXfallback)"
             );
-            let framed = crate::framing::encode_frame(&client_finish_bytes, None)
-                .map_err(HandshakeError::Transport)?;
+            let framed = crate::framing::encode_frame(&client_finish_bytes, None)?;
             transport.send(bytes::Bytes::from(framed)).await?;
             let outcome = fb.finish()?;
             info!("Handshake complete (XXfallback), switching to encrypted communication");
@@ -262,8 +278,7 @@ pub async fn send_first_handshake_message(
     } else if device.edge_routing_info.is_some() {
         warn!("Edge routing info provided but not used (possibly too large)");
     }
-    let framed = crate::framing::encode_frame(payload_bytes, Some(&header))
-        .map_err(HandshakeError::Transport)?;
+    let framed = crate::framing::encode_frame(payload_bytes, Some(&header))?;
     transport.send(bytes::Bytes::from(framed)).await?;
     Ok(())
 }
@@ -273,14 +288,39 @@ pub async fn recv_frame(
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     frame_decoder: &mut crate::framing::FrameDecoder,
 ) -> Result<bytes::BytesMut> {
+    recv_frame_with_limit(
+        runtime,
+        transport_events,
+        frame_decoder,
+        crate::framing::FRAME_MAX_SIZE - 1,
+    )
+    .await
+}
+
+/// Apply a handshake-specific payload budget as soon as its prefix is available.
+pub async fn recv_frame_with_limit(
+    runtime: &Arc<dyn Runtime>,
+    transport_events: &mut async_channel::Receiver<TransportEvent>,
+    frame_decoder: &mut crate::framing::FrameDecoder,
+    max_payload_len: usize,
+) -> Result<bytes::BytesMut> {
     let assemble = async {
         loop {
+            if let Some(got) = frame_decoder.pending_frame_len()
+                && got > max_payload_len
+            {
+                return Err(NoiseError::FrameTooLarge {
+                    max: max_payload_len,
+                    got,
+                }
+                .into());
+            }
+            if let Some(frame) = frame_decoder.decode_frame() {
+                return Ok(frame);
+            }
             match transport_events.recv().await {
                 Ok(TransportEvent::DataReceived(data)) => {
                     frame_decoder.feed_owned(data);
-                    if let Some(frame) = frame_decoder.decode_frame() {
-                        return Ok(frame);
-                    }
                 }
                 Ok(TransportEvent::Connected) => continue,
                 Ok(TransportEvent::Disconnected(reason)) => {
@@ -294,5 +334,100 @@ pub async fn recv_frame(
     match rt_timeout(&**runtime, NOISE_HANDSHAKE_RESPONSE_TIMEOUT, assemble).await {
         Ok(result) => result,
         Err(_) => Err(HandshakeError::Timeout),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mobile_boundary_tests {
+    use super::*;
+    use crate::runtime::{AbortHandle, BoxFuture};
+    use crate::store::{MobileDeviceKeys, MobileSessionBinding, StoredMobilePlatform};
+
+    struct NoRuntime;
+    impl Runtime for NoRuntime {
+        fn spawn(&self, _: BoxFuture<'static, ()>) -> AbortHandle {
+            panic!("rejected handshake must not spawn")
+        }
+        fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+            panic!("rejected handshake must not wait")
+        }
+        fn spawn_blocking(&self, _: Box<dyn FnOnce() + Send + 'static>) -> BoxFuture<'static, ()> {
+            panic!("rejected handshake must not perform blocking work")
+        }
+        fn yield_now(&self) -> Option<BoxFuture<'static, ()>> {
+            panic!("rejected handshake must not yield")
+        }
+    }
+
+    struct NoTransport;
+    #[async_trait::async_trait]
+    impl Transport for NoTransport {
+        async fn send(
+            &self,
+            _: bytes::Bytes,
+        ) -> std::result::Result<(), crate::net::TransportError> {
+            panic!("mobile credentials must never be sent by the Web runner")
+        }
+        async fn disconnect(&self) {
+            panic!("rejected handshake must leave the supplied transport untouched")
+        }
+    }
+
+    #[test]
+    fn web_runners_reject_mobile_bound_devices_before_io_with_mobile_feature_off_too() {
+        let keys = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            keys.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![],
+            None,
+        )
+        .unwrap();
+        let device = MobileDeviceKeys {
+            registration_id: keys.registration_id,
+            noise_key: keys.noise_key,
+            identity_key: keys.identity_key,
+            signed_pre_key: keys.signed_pre_key,
+            signed_pre_key_id: keys.signed_pre_key_id,
+            signed_pre_key_signature: keys.signed_pre_key_signature,
+            adv_secret_key: keys.adv_secret_key,
+        }
+        .into_device(binding)
+        .unwrap();
+        let runtime: Arc<dyn Runtime> = Arc::new(NoRuntime);
+        let transport: Arc<dyn Transport> = Arc::new(NoTransport);
+        let (_sender, mut events) = async_channel::unbounded();
+        futures::executor::block_on(async {
+            let error = run_xx_handshake(
+                &runtime,
+                &device,
+                transport.clone(),
+                &mut events,
+                NoiseCertPolicy::Strict,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(matches!(error, HandshakeError::MobileDeviceRequiresProfile));
+            assert!(!error.is_timeout());
+            assert!(!error.is_transient());
+            assert!(!error.is_crypto_fatal());
+            let mut fallback_taken = false;
+            assert!(matches!(
+                run_ik_handshake(
+                    &runtime,
+                    &device,
+                    [2; 32],
+                    transport,
+                    &mut events,
+                    &mut fallback_taken,
+                    NoiseCertPolicy::Strict,
+                )
+                .await,
+                Err(HandshakeError::MobileDeviceRequiresProfile)
+            ));
+            assert!(!fallback_taken);
+        });
     }
 }

@@ -74,7 +74,7 @@ impl<'a> Comments<'a> {
         // WA Web encryptExtendedTextComment: the body is an extendedTextMessage.
         let body = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some(text.to_string());
                 proto
@@ -127,20 +127,21 @@ impl<'a> Comments<'a> {
 
         let message = {
             let mut proto = wa::Message::default();
-            proto.enc_comment_message = buffa::MessageField::some({
+            proto.enc_comment_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::EncCommentMessage::default();
-                proto.target_message_key = buffa::MessageField::some(parent_key);
+                proto.target_message_key = waproto::protobuf::MessageField::some(parent_key);
                 proto.enc_payload = Some(enc_payload);
                 proto.enc_iv = Some(iv.to_vec());
                 proto
             });
-            proto.message_context_info = buffa::MessageField::some({
+            proto.message_context_info = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageContextInfo::default();
                 proto.message_secret = Some(comment_secret.to_vec());
                 proto
             });
             proto
         };
+        let sent_at = crate::send::SendInstant::from_runtime(&client.runtime);
         let result = client.send_message(chat, message).await?;
 
         // The send path only persists reporting-token secrets, so store the
@@ -153,7 +154,7 @@ impl<'a> Comments<'a> {
                 result.message_id.as_str(),
                 &comment_secret,
                 wacore::msg_secret::RetentionClass::Text,
-                crate::send::SendInstant::now(),
+                sent_at,
             )
             .await;
         Ok(result)

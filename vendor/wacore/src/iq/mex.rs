@@ -16,43 +16,12 @@
 //! </iq>
 //! ```
 //!
-//! # Declared variables are not necessarily required
-//!
-//! Generated `Variables` have no `Default`, so callers deliberately choose each
-//! field. `None` fields can be omitted from serialization, including optional
-//! variables omitted by WhatsApp Web. `VARIABLE_KEYS` lists declarations, not
-//! requiredness; neither construction nor execution validates key presence:
-//!
-//! ```compile_fail
-//! use wacore::iq::mex_operations::fetch_newsletter;
-//!
-//! // Names one variable and inherits six. `Variables` has no `Default`, so
-//! // this does not compile.
-//! let _ = fetch_newsletter::Variables {
-//!     fetch_full_image: Some(true),
-//!     ..Default::default()
-//! };
-//! ```
-//!
-//! Writing every field out compiles, and `VARIABLE_KEYS` is the same list for
-//! anything that has to check a payload it did not build from the type:
-//!
-//! ```
-//! use wacore::iq::mex_operations::fetch_all_newsletters_metadata as op;
-//!
-//! let variables = op::Variables {
-//!     fetch_status_metadata: Some(false),
-//!     fetch_wamo_sub: Some(false),
-//! };
-//! let payload = serde_json::to_value(&variables).expect("variables serialize");
-//! for key in op::VARIABLE_KEYS {
-//!     assert!(payload.get(key).is_some(), "{key} is missing");
-//! }
-//! ```
+//! Generated shapes and their construction policy live in
+//! [`crate::iq::mex_operations`]. `VARIABLE_KEYS` lists declarations, not
+//! requiredness; execution does not validate key presence.
 
 use crate::iq::spec::IqSpec;
 use crate::request::InfoQuery;
-use anyhow::anyhow;
 use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -118,6 +87,19 @@ pub struct MexFatalError {
     pub query: &'static str,
     pub code: i32,
     pub message: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MexQueryError {
+    #[error("Missing <result> node in MEX response")]
+    MissingResult,
+    #[error("MEX result node content is not binary or string")]
+    InvalidContent,
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Fatal(#[from] MexFatalError),
 }
 
 /// MEX GraphQL response.
@@ -205,6 +187,7 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
 
 impl IqSpec for MexQuerySpec {
     type Response = MexResponse;
+    type Error = MexQueryError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         let query_node = NodeBuilder::new("query")
@@ -219,16 +202,16 @@ impl IqSpec for MexQuerySpec {
         )
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let result_node = response
             .get_optional_child("result")
-            .ok_or_else(|| anyhow!("Missing <result> node in MEX response"))?;
+            .ok_or(MexQueryError::MissingResult)?;
 
         // Handle both binary and string content from the server
         let mex_response: MexResponse = match result_node.content.as_ref() {
             Some(NodeContentRef::Bytes(bytes)) => serde_json::from_slice(bytes)?,
             Some(NodeContentRef::String(s)) => serde_json::from_str(s)?,
-            _ => return Err(anyhow!("MEX result node content is not binary or string")),
+            _ => return Err(MexQueryError::InvalidContent),
         };
 
         if let Some(fatal) = mex_response.fatal_error() {
@@ -403,9 +386,9 @@ mod tests {
         let error = spec
             .parse_response(&response.as_node_ref())
             .expect_err("a fatal error must fail the parse");
-        let fatal = error
-            .downcast_ref::<MexFatalError>()
-            .expect("the fatal error keeps its type");
+        let MexQueryError::Fatal(fatal) = error else {
+            panic!("the fatal error keeps its type")
+        };
         assert_eq!(fatal.code, 404);
         assert_eq!(fatal.query, TEST_DOC.name);
     }

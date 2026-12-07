@@ -150,7 +150,8 @@ mod tests {
         assert_eq!(r.file_length(), Some(33455));
         assert_eq!(r.file_sha256(), doc.file_sha256.as_deref());
         let mut message = whatsapp_rust::waproto::whatsapp::Message::default();
-        message.document_message = whatsapp_rust::waproto::buffa::MessageField::some(doc.clone());
+        message.document_message =
+            whatsapp_rust::waproto::protobuf::MessageField::some(doc.clone());
         let (_, content, embedded) = crate::protocol_content::extract(&message);
         assert!(content.document.unwrap().has_thumbnail);
         assert!(embedded.is_empty());
@@ -183,7 +184,8 @@ mod tests {
         doc.file_enc_sha256 = Some(vec![11; 32]);
         doc.file_length = Some(u64::MAX);
         let mut message = whatsapp_rust::waproto::whatsapp::Message::default();
-        message.document_message = whatsapp_rust::waproto::buffa::MessageField::some(doc.clone());
+        message.document_message =
+            whatsapp_rust::waproto::protobuf::MessageField::some(doc.clone());
         let (_, content, embedded) = crate::protocol_content::extract(&message);
         assert!(content.document.unwrap().has_thumbnail);
         assert!(

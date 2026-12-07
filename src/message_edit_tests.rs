@@ -1,7 +1,7 @@
 //! Synthetic typed wire edits through ingestion, encrypted storage and actions.
 use super::*;
 use crate::archive::tests::{KEY, LID, PN, fixture};
-use whatsapp_rust::{prelude::MessageBuilderExt, waproto::buffa::MessageField};
+use whatsapp_rust::{prelude::MessageBuilderExt, waproto::protobuf::MessageField};
 
 fn media(document: bool, caption: Option<&str>, partial: bool) -> wa::Message {
     let mut message = wa::Message::default();

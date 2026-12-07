@@ -19,6 +19,8 @@ pub(crate) mod labels;
 mod media_reupload;
 pub mod message_edit;
 mod mex;
+#[cfg(feature = "mobile-core")]
+mod mobile_api;
 pub(crate) mod newsletter;
 #[cfg(test)]
 mod picture_mutation_tests;
@@ -29,6 +31,7 @@ mod profile;
 pub(crate) mod quick_replies;
 mod reaction;
 mod rotate_key;
+pub(crate) mod scheduled;
 mod signal;
 mod stanza;
 pub(crate) mod status;
@@ -55,7 +58,10 @@ pub use business::{
     ProductVideo, SalePrice, VariantProperty,
 };
 
-pub use chat_actions::{AppStateError, ChatActions, SyncActionMessageRange, message_range};
+pub use chat_actions::{
+    AppStateError, ChatActions, ClearChatOptions, MediaDeletion, StarredMessages,
+    SyncActionMessageRange, message_range,
+};
 
 pub use community::{
     Community, CommunityConfigurationStep, CommunityError, CommunitySubgroup,
@@ -66,6 +72,11 @@ pub use community::{
 pub use chatstate::{ChatActivity, ChatStateError, Chatstate};
 
 pub use comments::Comments;
+pub use scheduled::{
+    PreparedScheduledMessage, Scheduled, ScheduledAcknowledgement, ScheduledCryptoError,
+    ScheduledError, ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey,
+    ScheduledSendResult, UnscheduledSendResult,
+};
 
 pub use contacts::{
     ContactError, Contacts, IsOnWhatsAppResult, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UserInfo,
@@ -89,14 +100,19 @@ pub use groups::{
     PreviousDescription, ReportedGroupMessage, ReportedGroupMessages, SubgroupKind,
 };
 
-pub use labels::Labels;
+pub use labels::{ChatLabelChange, ChatLabelsRebuild, GuardedLabels, LabelWriteOutcome, Labels};
+pub use wacore::types::labels::{
+    ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
+};
 
 pub(crate) use media_reupload::MediaReuploadInFlight;
 pub use media_reupload::{
     MediaRetryResult, MediaReupload, MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest,
 };
 
-pub use message_edit::{EncryptedEdit, MessageEditError, SecretEncKind, SecretEncrypted};
+pub use message_edit::{
+    EncryptedEdit, MessageEditError, SecretDecryptError, SecretEncKind, SecretEncrypted,
+};
 
 pub use mex::{
     CappingMvStatus, CappingOteStatus, CappingStatus, Mex, MexError, MexErrorExtensions,
@@ -122,13 +138,17 @@ pub use polls::{CreatedPoll, PollError, PollOptionResult, PollRef, PollVoteCiphe
 
 pub use presence::{Presence, PresenceError, PresencePolicy, PresenceStatus};
 
-pub use profile::{Profile, ProfileError, PushNameOutcome, SetProfilePictureResponse};
+pub use profile::{
+    Profile, ProfileError, PushNameOutcome, SetProfilePictureResponse, TextStatusExpiry,
+};
 
 pub use quick_replies::QuickReplies;
 
 pub use status::{Status, StatusPrivacySetting, StatusSendOptions};
 
-pub use signal::{Signal, SignalError, SignalSessionInfo, SignalSessionMigration};
+pub use signal::{
+    SecurityCodeVersion, Signal, SignalError, SignalSessionInfo, SignalSessionMigration,
+};
 pub(crate) use stanza::required_stanza_attr;
 pub use stanza::{
     MessageRetransmission, NackReason, RetryReason, RetryRequestError, RetryRequestOptions,
@@ -137,3 +157,12 @@ pub use stanza::{
 pub use wacore::message_processing::EncType;
 
 pub use tctoken::{TcToken, TcTokenError};
+
+#[cfg(feature = "mobile-core")]
+pub use mobile_api::{
+    MobileAppStatePolicy, MobileCompanionProvisionError, MobileCompanionSession,
+    MobileEphemeralKeyProvider, MobileLoginAttempt, MobileLoginOptionsProvider,
+    MobileMediaHttpProfile, PrimaryDeviceIdentityPolicy, PrimarySelfIdentityProfile,
+    RegisteredMobileSession, RegistrationLoginPhoneIdMapping, mobile, mobile_primary,
+    mobile_registration, mobile_session, validate_registration_login_profile,
+};

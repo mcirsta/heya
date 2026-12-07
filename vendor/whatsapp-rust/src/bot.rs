@@ -1,3 +1,4 @@
+use crate::HistorySyncDurabilityHook;
 use crate::cache_config::CacheConfig;
 use crate::client::{Client, ClientBuilder, ClientBuilderError, ClientOptions};
 use crate::features::PresencePolicy;
@@ -12,6 +13,7 @@ use crate::types::connect_admission::ConnectAdmission;
 use crate::types::durability_hook::{HistorySyncCaptureHook, InboundDurabilityHook};
 use crate::types::enc_handler::EncHandler;
 use crate::types::events::{Event, EventHandler, EventInterest, EventKind, Subscription};
+use crate::types::group_notification_durability::GroupNotificationDurabilityHook;
 use crate::types::history_sync_admission::HistorySyncAdmission;
 use crate::types::message::MessageInfo;
 use log::{info, warn};
@@ -104,14 +106,28 @@ pub enum BotBuilderError {
     Client(#[from] ClientBuilderError),
 }
 
-/// `message` is `Arc` so cloning the context across spawned tasks only bumps a
-/// refcount, matching the pattern used by serenity's `Context` and matrix-sdk's
-/// `Room`/`Client`.
+/// A decrypted message and the client available to a bot message handler.
+///
+/// Use [`Self::reply`] for plain text, [`Self::reply_quoting`] to quote the
+/// incoming message, or [`Self::send_message`] to send a prepared protobuf.
+///
+/// ```
+/// use whatsapp_rust::{SendError, bot::MessageContext};
+///
+/// async fn respond(ctx: MessageContext) -> Result<(), SendError> {
+///     ctx.reply_quoting("I received your message").await?;
+///     Ok(())
+/// }
+/// ```
+///
 #[derive(Clone, bon::Builder)]
 #[non_exhaustive]
 pub struct MessageContext {
+    /// Shared incoming payload. Clone the Arc to retain it beyond the handler.
     pub message: Arc<wa::Message>,
+    /// Incoming message ID, routing information, and sender metadata.
     pub info: MessageInfo,
+    /// The client that received the message, for operations beyond replies.
     pub client: Arc<Client>,
     /// Disappearing-message timer of the chat this message arrived in, in
     /// seconds, when the stanza carried one. Mirrors
@@ -159,32 +175,37 @@ impl MessageContext {
         }
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.send_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
-    pub async fn send_message(
+    /// Put the protobuf in its shared request before constructing the future.
+    pub fn send_message(
         &self,
         message: wa::Message,
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
+        self.send_prepared_message(crate::SendRequest::new(&self.info.source.chat, message))
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.send_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
+    async fn send_prepared_message(
+        &self,
+        request: crate::SendRequest,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
-        self.client
-            .send_message(&self.info.source.chat, message)
-            .await
+        self.client.send(request).await
     }
 
     /// Reply with plain text in the same chat, without quoting.
-    pub async fn reply(
+    pub fn reply(
         &self,
         text: impl Into<String>,
-    ) -> Result<crate::send::SendResult, crate::send::SendError> {
-        self.send_message(wa::Message::text(text)).await
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
+        self.send_message(wa::Message::text(text))
     }
 
     /// Reply with plain text, quoting the received message.
-    pub async fn reply_quoting(
+    pub fn reply_quoting(
         &self,
         text: impl Into<String>,
-    ) -> Result<crate::send::SendResult, crate::send::SendError> {
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
         let context = self.build_quote_context();
         self.send_message(wa::Message::text_with_context(text, context))
-            .await
     }
 
     pub fn build_quote_context(&self) -> wa::ContextInfo {
@@ -237,19 +258,25 @@ impl MessageContext {
         key
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.edit_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
     /// Edit a message of ours in this chat; see [`Client::edit_message`] for
     /// what the returned result describes.
-    pub async fn edit_message(
+    pub fn edit_message(
         &self,
         original_message_id: crate::MessageId,
         new_message: wa::Message,
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
+        let request =
+            crate::MessageRef::new(&self.info.source.chat, original_message_id, None, true)
+                .map(|target| crate::EditRequest::new(target, new_message));
+        self.edit_prepared_message(request)
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.edit_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
+    async fn edit_prepared_message(
+        &self,
+        request: Result<crate::EditRequest<'_>, crate::MessageRefError>,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
-        let target =
-            crate::MessageRef::new(&self.info.source.chat, original_message_id, None, true)?;
-        self.client
-            .edit_message(crate::EditRequest::new(target, new_message))
-            .await
+        self.client.edit_message(request?).await
     }
 
     /// Revoke the addressed message using its original author/from-me scope.
@@ -309,9 +336,80 @@ pub enum BotRunOutcome {
 /// Graceful client cleanup and the separately observed background run outcome.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use = "inspect client persistence failures and the background run outcome"]
 pub struct BotShutdownReport {
     pub shutdown: crate::ShutdownReport,
     pub run: BotRunOutcome,
+}
+
+impl BotShutdownReport {
+    /// Whether local cleanup was clean and the supervisor observed terminal shutdown.
+    pub fn is_clean(&self) -> bool {
+        self.shutdown.is_clean()
+            && matches!(
+                self.run,
+                BotRunOutcome::Completed(crate::RunCompletionReason::ShutdownRequested)
+            )
+    }
+
+    /// Return an error containing the original report if shutdown was incomplete.
+    pub fn into_result(self) -> Result<(), BotShutdownError> {
+        if self.is_clean() {
+            Ok(())
+        } else {
+            Err(BotShutdownError(Box::new(self)))
+        }
+    }
+}
+
+/// An incomplete bot shutdown with its original observations.
+#[derive(Debug, thiserror::Error)]
+#[error("bot shutdown was incomplete: {0:?}")]
+pub struct BotShutdownError(pub Box<BotShutdownReport>);
+
+#[cfg(test)]
+mod shutdown_report_tests {
+    use super::*;
+    use crate::DrainOutcome;
+
+    fn clean_report() -> BotShutdownReport {
+        BotShutdownReport {
+            shutdown: crate::ShutdownReport {
+                inbound: DrainOutcome::Completed,
+                outbound: DrainOutcome::Completed,
+                device: Ok(()),
+                signal_settle: DrainOutcome::Completed,
+                message_secrets: Default::default(),
+            },
+            run: BotRunOutcome::Completed(crate::RunCompletionReason::ShutdownRequested),
+        }
+    }
+
+    #[test]
+    fn shutdown_report_distinguishes_cleanup_from_supervisor_completion() {
+        assert!(clean_report().into_result().is_ok());
+        let mut report = clean_report();
+        report.run = BotRunOutcome::AbortRequested;
+        assert!(report.shutdown.is_clean());
+        assert!(matches!(
+            report.into_result().unwrap_err().0.run,
+            BotRunOutcome::AbortRequested
+        ));
+    }
+
+    #[test]
+    fn shutdown_report_preserves_cleanup_failure() {
+        let mut report = clean_report();
+        report.shutdown.outbound = DrainOutcome::TimedOut;
+        assert_eq!(
+            report.into_result().unwrap_err().0.shutdown.outbound,
+            DrainOutcome::TimedOut
+        );
+
+        let mut report = clean_report();
+        report.shutdown.message_secrets.failed_batches = 1;
+        assert!(!report.is_clean());
+    }
 }
 
 // Builder callbacks belong to the driver, not the Client's event bus lifetime.
@@ -405,7 +503,7 @@ impl BotHandle {
     }
 }
 
-impl std::future::Future for BotHandle {
+impl Future for BotHandle {
     type Output = BotRunOutcome;
 
     fn poll(
@@ -433,7 +531,7 @@ impl std::future::Future for BotHandle {
 /// CPU-relevant work of a session would be missing from the hook on the
 /// common `bot.run().await` launch path. `Bot::spawn` needs no equivalent:
 /// it routes the same loop through `Runtime::spawn`.
-async fn run_metered<F: std::future::Future>(
+async fn run_metered<F: Future>(
     fut: F,
     instrument: Option<Arc<dyn wacore::stats::TaskInstrument>>,
 ) -> F::Output {
@@ -638,15 +736,15 @@ impl Bot {
 
                 // Request pair code
                 match client_for_pair.pair_with_code(options).await {
-                    Ok(code) => {
-                        info!(target: "Bot/PairCode", "Pair code generated: {}", code);
+                    Ok(_) => {
+                        info!(target: "Bot/PairCode", "Pair code generated");
                     }
                     Err(e) => {
                         // Only logged here: `pair_with_code` already dispatched
                         // `Event::PairingCodeError`, which is what a consumer
                         // observes — this task is detached, so returning the
                         // error is not an option.
-                        warn!(target: "Bot/PairCode", "Failed to request pair code: {}", e);
+                        warn!(target: "Bot/PairCode", "Failed to request pair code (server rejection: {:?})", e.rejection());
                     }
                 }
             })).detach();
@@ -745,6 +843,38 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// Borrow the effective shared construction options.
     pub fn client_options(&self) -> &ClientOptions {
         self.client_builder.options()
+    }
+
+    /// Use a registered mobile primary with an explicit transport factory.
+    /// Supply its clocked runtime with `with_runtime_arc`; shared client validation
+    /// checks the clock, credentials and environment when the bot is built.
+    /// The last mobile session setter replaces the role, session and transport.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_session(
+        mut self,
+        session: Arc<crate::RegisteredMobileSession>,
+        transport: Arc<dyn crate::transport::TransportFactory>,
+    ) -> BotBuilder<B, Provided, H, R> {
+        self.client_builder = self
+            .client_builder
+            .with_mobile_session(session)
+            .with_transport_factory_arc(transport);
+        self.cast()
+    }
+
+    /// Link as a native mobile companion using the shared QR/pairing flow.
+    /// The last mobile session setter replaces the role, session and transport.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+        transport: Arc<dyn crate::transport::TransportFactory>,
+    ) -> BotBuilder<B, Provided, H, R> {
+        self.client_builder = self
+            .client_builder
+            .with_mobile_companion_session(session)
+            .with_transport_factory_arc(transport);
+        self.cast()
     }
 
     /// Share an already-erased transport without wrapping it in another Arc.
@@ -878,9 +1008,10 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///   default agent retains 3 idle connections and 2 per host, which one bot
     ///   fills and a fleet contends over: 8 concurrent workers sharing the
     ///   default agent reused 79% of their connections where a client each
-    ///   reused 95%. Size the pool for the fleet — build a `ureq::Agent` with
-    ///   **both** `max_idle_connections` and `max_idle_connections_per_host` at
-    ///   the intended concurrency, and pass `UreqHttpClient::with_agent(agent)`.
+    ///   reused 95%. Set both `max_idle_connections` and
+    ///   `max_idle_connections_per_host` for the intended concurrency. Use
+    ///   `UreqHttpClient::tls_config_builder()` for the agent's TLS settings,
+    ///   then pass it to `UreqHttpClient::with_agent`.
     ///   Both, because a fleet's media requests converge on the same CDN
     ///   authority, so the per-host cap binds first and raising only the global
     ///   one changes nothing. Sized that way the reuse rate comes back to 95%
@@ -1274,6 +1405,50 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self
     }
 
+    /// Persist each complete group notification before effects and ACK.
+    /// See [`GroupNotificationDurabilityHook`] for cancellation and replay limits.
+    pub fn with_group_notification_durability_hook<Gh>(mut self, hook: Gh) -> Self
+    where
+        Gh: GroupNotificationDurabilityHook + 'static,
+    {
+        self.client_builder = self
+            .client_builder
+            .with_group_notification_durability_hook(hook);
+        self
+    }
+
+    /// Register an already-shared hook. The last registration wins.
+    pub fn with_group_notification_durability_hook_arc(
+        mut self,
+        hook: Arc<dyn GroupNotificationDurabilityHook>,
+    ) -> Self {
+        self.client_builder = self
+            .client_builder
+            .with_group_notification_durability_hook_arc(hook);
+        self
+    }
+
+    /// Retain self-sent history notifications and chunks before ACK/receipt.
+    /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
+    pub fn with_history_sync_durability_hook<Hd>(mut self, hook: Hd) -> Self
+    where
+        Hd: HistorySyncDurabilityHook + 'static,
+    {
+        self.client_builder = self.client_builder.with_history_sync_durability_hook(hook);
+        self
+    }
+
+    /// Register a shared history recovery hook. The last registration wins.
+    pub fn with_history_sync_durability_hook_arc(
+        mut self,
+        hook: Arc<dyn HistorySyncDurabilityHook>,
+    ) -> Self {
+        self.client_builder = self
+            .client_builder
+            .with_history_sync_durability_hook_arc(hook);
+        self
+    }
+
     /// Await history capture before its receipt, independently of message durability.
     /// See [`HistorySyncCaptureHook`] for input, cancellation and replay limits.
     pub fn with_history_sync_capture_hook<Hc>(mut self, hook: Hc) -> Self
@@ -1311,6 +1486,40 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.client_builder = self
             .client_builder
             .with_history_sync_admission_arc(admission);
+        self
+    }
+
+    /// Configure the synchronous retry admission policy before services start.
+    /// The last registration wins.
+    pub fn with_retry_admission<A: crate::RetryAdmission + 'static>(mut self, policy: A) -> Self {
+        self.client_builder = self.client_builder.with_retry_admission(policy);
+        self
+    }
+
+    /// Share a policy across clients. The last registration wins.
+    pub fn with_retry_admission_arc(mut self, policy: Arc<dyn crate::RetryAdmission>) -> Self {
+        self.client_builder = self.client_builder.with_retry_admission_arc(policy);
+        self
+    }
+
+    /// Configure the synchronous decrypt failure admission policy before services start.
+    /// The last registration wins.
+    pub fn with_decrypt_failure_admission<A: crate::DecryptFailureAdmission + 'static>(
+        mut self,
+        policy: A,
+    ) -> Self {
+        self.client_builder = self.client_builder.with_decrypt_failure_admission(policy);
+        self
+    }
+
+    /// Share a policy across clients. The last registration wins.
+    pub fn with_decrypt_failure_admission_arc(
+        mut self,
+        policy: Arc<dyn crate::DecryptFailureAdmission>,
+    ) -> Self {
+        self.client_builder = self
+            .client_builder
+            .with_decrypt_failure_admission_arc(policy);
         self
     }
 
@@ -1542,6 +1751,22 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
         tracing::instrument(name = "wa.bot.build", level = "debug", skip_all, err(Debug))
     )]
     async fn build_graph(self) -> Result<Bot, BotBuilderError> {
+        #[cfg(feature = "mobile-core")]
+        if let (Some(session), Some(options)) = (
+            self.client_builder.mobile_companion_session(),
+            self.pair_code_options.as_ref(),
+        ) {
+            session
+                .pairing_metadata(options)
+                .map_err(ClientBuilderError::MobileSession)?;
+        }
+        #[cfg(feature = "mobile-core")]
+        if self.client_builder.has_primary_mobile_session() && self.pair_code_options.is_some() {
+            return Err(ClientBuilderError::MobileSessionConfiguration(
+                "primary sessions cannot request companion pairing codes",
+            )
+            .into());
+        }
         // Typestate guarantees the backend and embedded platform dependencies are present.
         let Some(backend) = self.backend else {
             unreachable!("typestate guarantees all required fields are Provided")
@@ -1551,7 +1776,15 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
 
         // Note: For multi-account mode, select the backend with SqliteDatabase::store()
         // before passing it to with_backend_arc()
-        let persistence_manager = Arc::new(PersistenceManager::new(backend).await?);
+        let manager = if self.client_builder.has_mobile_session() {
+            PersistenceManager::restore(backend).await?.ok_or(
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned"),
+            )?
+        } else {
+            PersistenceManager::new(backend).await?
+        };
+        self.client_builder.validate_persisted_session(&manager)?;
+        let persistence_manager = Arc::new(manager);
 
         // Apply initial push name if specified (for deterministic mock server phone assignment)
         if let Some(name) = self.initial_push_name {
@@ -1614,8 +1847,157 @@ mod tests {
     use crate::TokioRuntime;
     use crate::http::{HttpClient, HttpRequest, HttpResponse};
     use crate::store::SqliteStore;
-    use anyhow::Result;
     use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_bot_preserves_profile_and_requires_its_clock() {
+        let backend = crate::test_utils::primary_test_backend();
+        let (source, transport) =
+            crate::test_utils::create_primary_iq_test_client_with_backend(backend.clone()).await;
+        let session = source.primary_mobile_session().unwrap().clone();
+        let factory: Arc<dyn crate::transport::TransportFactory> =
+            Arc::new(crate::transport::mock::MockTransportFactory::new());
+        let build = |runtime| {
+            Bot::builder()
+                .with_backend_arc(backend.clone())
+                .with_mobile_session(session.clone(), factory.clone())
+                .with_runtime_arc(runtime)
+                .with_http_client(MockHttpClient)
+                .on_message(|_context| async {})
+        };
+
+        let bot = build(source.runtime.clone()).build().await.unwrap();
+        let client = bot.client();
+        assert!(client.is_mobile_primary());
+        assert!(Arc::ptr_eq(
+            client.primary_mobile_session().unwrap(),
+            &session
+        ));
+        assert!(Arc::ptr_eq(&client.transport_factory, &factory));
+        assert_eq!(
+            client.sending_identity_role(),
+            source.sending_identity_role()
+        );
+        assert!(matches!(
+            build(Arc::new(TokioRuntime)).build().await,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration("missing instance clock")
+            ))
+        ));
+        assert!(transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_bot_rejects_companion_pairing_before_initializing_storage() {
+        use crate::store::traits::DeviceStore as _;
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = crate::test_utils::primary_test_backend();
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_session(
+                source.primary_mobile_session().unwrap().clone(),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .with_pair_code(PairCodeOptions {
+                phone_number: "99910000000".into(),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration(
+                    "primary sessions cannot request companion pairing codes"
+                )
+            ))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn failed_companion_bot_build_does_not_block_later_provisioning() {
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = create_test_sqlite_backend().await;
+        let (session, keys) = crate::MobileCompanionSession::synthetic_fixture();
+        let session = Arc::new(session);
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                session.clone(),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned")
+            ))
+        ));
+        assert!(
+            !backend.exists().await.unwrap(),
+            "failed build must not create a placeholder"
+        );
+        session.provision(backend.clone(), keys).await.unwrap();
+        assert!(
+            backend
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .mobile_session
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_companion_bot_rejects_invalid_code_metadata_before_initializing_storage() {
+        use crate::store::traits::DeviceStore as _;
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = crate::test_utils::primary_test_backend();
+        let (session, _) = crate::MobileCompanionSession::synthetic_fixture();
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                Arc::new(session),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .with_pair_code(PairCodeOptions {
+                phone_number: "99910000000".into(),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(ClientBuilderError::MobileSession(
+                wacore::mobile::MobileSessionError::InvalidProfile(
+                    "native pairing display required"
+                )
+            )))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
+    }
 
     // Mock HTTP client for testing
     #[derive(Debug, Clone)]
@@ -1623,7 +2005,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HttpClient for MockHttpClient {
-        async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse> {
+        async fn execute(
+            &self,
+            _request: HttpRequest,
+        ) -> Result<HttpResponse, crate::http::HttpError> {
             // Return a mock response for version fetching
             Ok(HttpResponse::new(200, br#"self.__swData=JSON.parse(/*BTDS*/"{\"dynamic_data\":{\"SiteData\":{\"server_revision\":1026131876,\"client_revision\":1026131876}}}");"#.to_vec()))
         }
@@ -1680,7 +2065,7 @@ mod tests {
         fn install(
             &self,
             _context: crate::plugins::PluginContext,
-        ) -> wacore::runtime::BoxFuture<'_, Result<Arc<Self::Api>>> {
+        ) -> wacore::runtime::BoxFuture<'_, crate::plugins::PluginResult<Arc<Self::Api>>> {
             Box::pin(async { Ok(Arc::new("installed")) })
         }
     }
@@ -1701,7 +2086,7 @@ mod tests {
             bot.client().plugin::<BotBuilderPlugin>().as_deref(),
             Some(&"installed")
         );
-        bot.client().shutdown().await;
+        let _ = bot.client().shutdown().await;
     }
 
     #[tokio::test]
@@ -1720,7 +2105,7 @@ mod tests {
             default_bot.client().noise_cert_policy,
             NoiseCertPolicy::default()
         );
-        default_bot.client().shutdown().await;
+        let _ = default_bot.client().shutdown().await;
 
         let bypass_bot = Bot::builder()
             .with_backend_arc(create_test_sqlite_backend().await)
@@ -1735,7 +2120,7 @@ mod tests {
             bypass_bot.client().noise_cert_policy,
             NoiseCertPolicy::DangerSkipCertChainVerify
         );
-        bypass_bot.client().shutdown().await;
+        let _ = bypass_bot.client().shutdown().await;
 
         // Explicit Strict is distinct from the default only when the
         // default changes: the setter, not a build flag, decides.
@@ -1752,7 +2137,7 @@ mod tests {
             strict_bot.client().noise_cert_policy,
             NoiseCertPolicy::Strict
         );
-        strict_bot.client().shutdown().await;
+        let _ = strict_bot.client().shutdown().await;
     }
 
     fn pairing_code_event(code: &str) -> Arc<Event> {
@@ -2329,7 +2714,7 @@ mod tests {
                 _: &str,
                 _: Option<wa::message::HistorySyncType>,
                 _: &[u8],
-            ) -> Result<()> {
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Ok(())
             }
         }
@@ -2348,6 +2733,47 @@ mod tests {
             client.history_sync_capture_hook.get().unwrap(),
             &hook
         ));
+    }
+
+    #[tokio::test]
+    async fn retry_policies_survive_bot_typestate_transitions() {
+        struct Policy;
+        impl crate::RetryAdmission for Policy {
+            fn decide(&self, _: &crate::RetryContext<'_>) -> crate::RetryDecision {
+                crate::RetryDecision::Accept
+            }
+        }
+        impl crate::DecryptFailureAdmission for Policy {
+            fn decide(
+                &self,
+                _: &crate::DecryptFailureContext<'_>,
+            ) -> crate::DecryptFailureDecision {
+                crate::DecryptFailureDecision::RequestRetry
+            }
+        }
+        let retry: Arc<dyn crate::RetryAdmission> = Arc::new(Policy);
+        let decrypt: Arc<dyn crate::DecryptFailureAdmission> = Arc::new(Policy);
+        let bot = Bot::builder()
+            .with_retry_admission(Policy)
+            .with_decrypt_failure_admission(Policy)
+            .with_retry_admission_arc(retry.clone())
+            .with_decrypt_failure_admission_arc(decrypt.clone())
+            .with_backend_arc(create_test_sqlite_backend().await)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(MockHttpClient)
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            bot.client().retry_admission.as_ref().unwrap(),
+            &retry
+        ));
+        assert!(Arc::ptr_eq(
+            bot.client().decrypt_failure_admission.as_ref().unwrap(),
+            &decrypt
+        ));
+        let _ = bot.client().shutdown().await;
     }
 
     #[tokio::test]
@@ -2616,6 +3042,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_send_helpers_keep_protobufs_out_of_future_frames() {
+        fn check(name: &str, future: impl Future) {
+            let bytes = size_of_val(&future);
+            let budget = if usize::BITS == 64 { 2048 } else { 1024 };
+            assert!(
+                bytes <= budget,
+                "{name} future is {bytes} bytes (budget {budget})"
+            );
+        }
+
+        let ctx = test_context_with_info(react_info(
+            "100000000001@s.whatsapp.net",
+            "100000000001@s.whatsapp.net",
+            "SYNTHETIC-INBOUND",
+            false,
+        ))
+        .await;
+        check(
+            "send",
+            ctx.send_message(wa::Message::text("synthetic send")),
+        );
+        check("reply", ctx.reply("synthetic reply"));
+        check("quoted reply", ctx.reply_quoting("synthetic quoted reply"));
+        check(
+            "edit",
+            ctx.edit_message(
+                crate::MessageId::new("SYNTHETIC-ORIGINAL").expect("synthetic message id"),
+                wa::Message::text("synthetic edit"),
+            ),
+        );
+        let target = ctx.message_ref().expect("synthetic target");
+        check("reaction key", ctx.client.message_ref_addon_key(&target));
+        check(
+            "raw reaction",
+            ctx.client
+                .send_reaction_raw(&ctx.info.source.chat, target.to_raw_key(), "🦀"),
+        );
+        check("reaction", ctx.react("🦀"));
+    }
+
+    #[tokio::test]
     async fn react_target_key_carries_group_participant() {
         let info = react_info(
             "120363012345@g.us",
@@ -2708,7 +3175,7 @@ mod tests {
             handle.await,
             BotRunOutcome::Completed(crate::RunCompletionReason::Stopped)
         ));
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -2740,7 +3207,7 @@ mod tests {
                 other => panic!("lost typed protocol cause: {other:?}"),
             }
         }
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -2797,7 +3264,7 @@ mod tests {
         );
         drop(handle);
         assert_eq!(aborted.load(Ordering::Relaxed), 1);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]

@@ -1,21 +1,22 @@
 # Protocol patches queued for upstream
 
 Runtime SDK base: `oxidezap/whatsapp-rust` at
-`0dc38af07632f48f0cf6c66df285f1643fc22b95`. The reference checkout is unchanged.
+`c163ae29bb80c3e063564aa8864852ced2d66196`. The reference checkout is unchanged.
 
 | Patch | API gap | Scope | Upstream status |
 | --- | --- | --- | --- |
 | [ptv-view-once.patch](ptv-view-once.patch) | `MessageExt::is_view_once` omits the inline `ptvMessage.viewOnce` flag. | Recognize round-video privacy flags alongside ordinary videos, with a synthetic regression. | Local; not submitted. |
-| [album-child.patch](album-child.patch) | Album children use `associatedChildMessage`, but public message/media helpers leave it wrapped and miss nested view-once. | Add this wrapper to borrowed/consuming base-message helpers and privacy detection, with synthetic regressions. | Local; not submitted. |
+| [album-child.patch](album-child.patch) | Album children use `associatedChildMessage`, which `MessageExt::is_view_once` does not look inside. Upstream's base-message helpers unwrap it since 0.8.0. | Add this wrapper to privacy detection, with a synthetic regression. | Local; not submitted. |
 | [document-thumbnail.patch](document-thumbnail.patch) | `DocumentMessage` has a separate thumbnail path and hashes, but `MediaType` cannot represent its HKDF context. | Adds `DocumentThumbnail`, its crypto/MMS/path mappings, and synthetic tests in `wacore/src/download.rs`. | Local; not submitted. Live interoperability still to verify. |
 | [video-preview-core.patch](video-preview-core.patch) | Video posters have their own thumbnail crypto type; prefix decoding isn't a full authenticated download. | Adds `VideoThumbnail`, explicitly preview-only block decoding and crypto regressions to `wacore`. | Local; not submitted. |
 | [video-preview-client.patch](video-preview-client.patch) | No public bounded initial-video download helper. | Adds `Client::download_video_preview_to_writer`, using existing route refresh/host retry, strict range/read caps, cancellation-aware writers and synthetic HTTP tests. | Local; not submitted. |
 | [call-log-writer.patch](call-log-writer.patch) | The SDK reads `call_log` app-state mutations but cannot write one. The registry schema declares only the `call_log` literal, so `send_app_state_action` would put every call on one index, and the raw-index writer is crate-private. | Adds `Client::send_call_log`, which writes WA Web's `["call_log", creator, callId, fromMe]` index and a `callLogAction` value, with a wire-capture round trip through the existing reader. | Local; not submitted. Live interoperability still to verify. |
+| [labels-test-snapshot.patch](labels-test-snapshot.patch) | The base revision's own `features::labels` test module does not compile: `snapshot` now takes a boxed value. | Adds one `.into()` in test code so the vendored SDK tests build. No runtime change. | Local; not submitted. Remove when upstream fixes it. |
 
 The video preview client extension vendors the same pinned SDK's root library in
 `vendor/whatsapp-rust`; its only runtime source changes are `src/download.rs` and
-the new `src/download_video_preview.rs`, plus the call-log writer in
-`src/features/call_log.rs`. All other SDK siblings remain at the exact Git
+the new `src/download_video_preview.rs`, the call-log writer in
+`src/features/call_log.rs` and the creation send in `src/send/mod.rs`. All other SDK siblings remain at the exact Git
 revision above. No calling, send, authentication or session behavior is changed;
 the writer adds one app-state mutation through the existing patch path. The
 vendored source retains upstream MIT notices and optional features.
@@ -29,7 +30,7 @@ vendoring script, then reproduce the SDK client with:
 
 ```sh
 python3 scripts/vendor-video-preview.py --source .references/whatsapp-rust
-CARGO_TARGET_DIR=target cargo test --manifest-path vendor/whatsapp-rust/Cargo.toml --locked --no-default-features --features tokio-runtime,tokio-transport,sqlite-storage,ureq-client,tokio-native,voip --lib download::video_preview::tests
+CARGO_TARGET_DIR=target cargo test --manifest-path vendor/whatsapp-rust/Cargo.toml --locked --no-default-features --features tokio-runtime,tokio-transport,sqlite-storage,ureq-client,tokio-native,voip,ring --lib download::video_preview::tests
 ```
 
 Before upstream submission, apply `video-preview-core.patch` with
@@ -105,7 +106,7 @@ literal `isIncoming`, as the phone writes for its own calls.
 Run the SDK tests with:
 
 ```sh
-CARGO_TARGET_DIR=target cargo test --manifest-path vendor/whatsapp-rust/Cargo.toml --locked --no-default-features --features tokio-runtime,tokio-transport,sqlite-storage,ureq-client,tokio-native,voip --lib features::call_log
+CARGO_TARGET_DIR=target cargo test --manifest-path vendor/whatsapp-rust/Cargo.toml --locked --no-default-features --features tokio-runtime,tokio-transport,sqlite-storage,ureq-client,tokio-native,voip,ring --lib features::call_log
 ```
 
 The wire-capture test decodes the sent patch with the test sync key and feeds it

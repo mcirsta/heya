@@ -13,7 +13,7 @@ use std::sync::{
 use tokio::sync::{Semaphore, mpsc};
 use whatsapp_rust::{
     prelude::wa,
-    waproto::{buffa::MessageField, codec},
+    waproto::{codec, protobuf::MessageField},
 };
 
 fn png(w: u32, h: u32) -> Vec<u8> {

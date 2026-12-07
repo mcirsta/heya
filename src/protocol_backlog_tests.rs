@@ -28,7 +28,7 @@ fn receipt(chat: &str, own: bool, kind: ReceiptType, id: String) -> Arc<Event> {
         Receipt::builder()
             .source(source)
             .message_ids(vec![id.as_str().into()])
-            .timestamp(Utc::now())
+            .timestamp(whatsapp_rust::time::now_utc())
             .r#type(kind)
             .offline(true)
             .build(),
@@ -138,7 +138,7 @@ async fn receipts_survive_a_failed_save_and_the_end_of_the_session() {
         .chat_jid(PN.parse().unwrap())
         .message_id("later0".into())
         .from_me(false)
-        .timestamp(Utc::now())
+        .timestamp(whatsapp_rust::time::now_utc())
         .action(Default::default())
         .from_full_sync(false)
         .build();

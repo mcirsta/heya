@@ -2,7 +2,7 @@ use super::error::StoreError;
 use super::release::{BackendLease, StoreRelease};
 use crate::store::Device;
 use crate::store::traits::Backend;
-use async_lock::{Mutex, RwLock, RwLockWriteGuard};
+use async_lock::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use event_listener::Event;
 use futures::FutureExt;
 use log::{debug, error};
@@ -42,6 +42,8 @@ fn pending_device_save(
 /// }
 /// ```
 pub struct PersistenceManager {
+    #[cfg(feature = "mobile-core")]
+    mobile_primary_operation: Mutex<()>,
     device: Arc<RwLock<Device>>,
     /// Read-mostly snapshot, rebuilt under the device write guard in
     /// `modify_device` so it can never lag a committed mutation. Turns every
@@ -65,6 +67,12 @@ pub struct PersistenceManager {
     backend: BackendLease,
 }
 
+/// Prevent managed paired-account mutations through a trust publication ACK.
+/// No writable Device reference escapes the manager.
+pub(crate) struct DeviceOwnershipGuard<'a> {
+    _save: MutexGuard<'a, Option<PendingDeviceSave>>,
+}
+
 /// Publish even when an advanced modifier unwinds or its future is cancelled.
 /// The guard never escapes the manager, so no live mutation can bypass this path.
 struct DeviceMutation<'a> {
@@ -77,11 +85,18 @@ impl Drop for DeviceMutation<'_> {
         // Dirty before rebuilding, under the device write guard: a racing flush
         // waits for publication before consuming the dirty flag.
         self.manager.dirty.store(true, Ordering::Relaxed);
-        *self
-            .manager
-            .device_snapshot
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = Arc::new(self.device.clone());
+        let snapshot = Arc::new(self.device.clone());
+        // Allocation and destruction stay outside this lock. Its only mutation
+        // swaps prepared Arcs, so a modifier panic cannot poison publication.
+        let previous = {
+            let mut published = self
+                .manager
+                .device_snapshot
+                .write()
+                .expect("snapshot publication only swaps prepared Arcs");
+            std::mem::replace(&mut *published, snapshot)
+        };
+        drop(previous);
         self.manager.save_notify.notify(1);
     }
 }
@@ -114,21 +129,28 @@ impl PersistenceManager {
             debug!("PersistenceManager: Created device row with id={id}.");
         }
 
-        debug!("PersistenceManager: Attempting to load device data via Backend.");
-        let device_data_opt = backend.load().await?;
+        match Self::restore(backend.clone()).await? {
+            Some(manager) => Ok(manager),
+            None => Ok(Self::with_device(backend.clone(), Device::new(backend))),
+        }
+    }
 
-        let device = if let Some(serializable_device) = device_data_opt {
-            debug!("PersistenceManager: Loaded existing device data. Initializing Device.");
-            let mut dev = Device::new(backend.clone());
-            dev.load_from_serializable(serializable_device);
-            dev
-        } else {
-            debug!("PersistenceManager: No data yet; initializing default Device in memory.");
-            Device::new(backend.clone())
+    pub(crate) async fn restore(backend: Arc<dyn Backend>) -> Result<Option<Self>, StoreError> {
+        let Some(core) = backend.load().await? else {
+            return Ok(None);
         };
+        let device = Device {
+            core,
+            backend: backend.clone(),
+        };
+        Ok(Some(Self::with_device(backend, device)))
+    }
 
+    fn with_device(backend: Arc<dyn Backend>, device: Device) -> Self {
         let snapshot = Arc::new(device.clone());
-        Ok(Self {
+        Self {
+            #[cfg(feature = "mobile-core")]
+            mobile_primary_operation: Mutex::new(()),
             device: Arc::new(RwLock::new(device)),
             device_snapshot: std::sync::RwLock::new(snapshot),
             backend: BackendLease::new(backend),
@@ -140,7 +162,258 @@ impl PersistenceManager {
             fail_sender_key_device_clears: AtomicBool::new(false),
             #[cfg(test)]
             fail_sender_key_device_status_writes: AtomicBool::new(false),
+        }
+    }
+
+    /// Durably initialize a dedicated mobile namespace without generating replacement keys.
+    /// Cancellation may leave the initialized namespace durable; resume it with `new`
+    /// rather than attempting to initialize the namespace again.
+    pub async fn initialize_mobile(
+        backend: Arc<dyn Backend>,
+        device: wacore::store::Device,
+    ) -> Result<Self, StoreError> {
+        device.validate_mobile_session()?;
+        backend.initialize_mobile_device(&device).await?;
+        let device = Device {
+            core: device,
+            backend: backend.clone(),
+        };
+        Ok(Self::with_device(backend, device))
+    }
+
+    /// Atomically import already registered primary credentials into a fresh namespace.
+    /// No temporary identity or intermediate pending row is persisted.
+    pub async fn initialize_registered_mobile(
+        backend: Arc<dyn Backend>,
+        keys: wacore::store::MobileDeviceKeys,
+        binding: wacore::store::MobileSessionBinding,
+        pn: wacore_binary::Jid,
+        lid: Option<wacore_binary::Jid>,
+    ) -> Result<Self, StoreError> {
+        wacore::store::validate_mobile_primary_pn(&pn)?;
+        let mut device = keys.into_device(binding.clone())?;
+        wacore::store::commands::apply_command_to_device(
+            &mut device,
+            DeviceCommand::CompleteMobileRegistration { binding, pn, lid },
+        );
+        Self::initialize_mobile(backend, device).await
+    }
+
+    /// Compare-and-update registration state under this manager's device lock, then persist it.
+    /// Like ordinary device persistence, this requires one manager/writer per namespace;
+    /// it is not a cross-process compare-and-swap.
+    /// A failed flush leaves the new checkpoint owned by this manager for retry.
+    pub async fn update_mobile_registration(
+        &self,
+        expected: wacore::store::MobileSessionBinding,
+        next: wacore::store::MobileSessionBinding,
+        identity: Option<(wacore_binary::Jid, Option<wacore_binary::Jid>)>,
+    ) -> Result<(), StoreError> {
+        expected.validate()?;
+        next.validate()?;
+        if expected.role != wacore::store::StoredMobileRole::Primary
+            || next.role != wacore::store::StoredMobileRole::Primary
+        {
+            return Err(StoreError::Validation(
+                "mobile registration requires a primary binding".into(),
+            ));
+        }
+        if expected.environment_hash != next.environment_hash
+            || expected.identity_hash != next.identity_hash
+            || expected.platform != next.platform
+            || expected.role != next.role
+        {
+            return Err(StoreError::Validation(
+                "mobile registration binding changed".into(),
+            ));
+        }
+        self.modify_device_async(move |device| {
+            Box::pin(async move {
+                device.core.validate_mobile_session()?;
+                if device.mobile_session.as_deref() != Some(&expected) || device.pn.is_some() {
+                    return Err(StoreError::InvalidConfig(
+                        "stale mobile registration checkpoint or registered identity".into(),
+                    ));
+                }
+                let command = if let Some((pn, lid)) = identity {
+                    wacore::store::validate_mobile_primary_pn(&pn)?;
+                    if lid.as_ref().is_some_and(|v| {
+                        v.server != wacore_binary::Server::Lid
+                            || v.agent != 0
+                            || v.integrator != 0
+                            || v.device != 0
+                            || v.user.is_empty()
+                            || !v.user.bytes().all(|c| c.is_ascii_digit())
+                    }) {
+                        return Err(StoreError::Validation("invalid mobile LID identity".into()));
+                    }
+                    DeviceCommand::CompleteMobileRegistration {
+                        binding: next,
+                        pn,
+                        lid,
+                    }
+                } else {
+                    DeviceCommand::SetMobileSessionBinding(next)
+                };
+                wacore::store::commands::apply_command_to_device(&mut device.core, command);
+                Ok(())
+            })
         })
+        .await?;
+        self.flush().await
+    }
+
+    /// Durably replace the bounded primary-operation journal using this manager's CAS lock.
+    /// One manager/writer must own the namespace, as for registration checkpoints.
+    pub async fn update_mobile_primary_state(
+        &self,
+        expected: wacore::store::MobileSessionBinding,
+        primary_state: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        self.update_mobile_primary_state_if(expected, primary_state, || true)
+            .await
+    }
+
+    pub(crate) async fn update_mobile_primary_state_if<F>(
+        &self,
+        expected: wacore::store::MobileSessionBinding,
+        primary_state: Vec<u8>,
+        should_commit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnOnce() -> bool + wacore::sync_marker::MaybeSend,
+    {
+        let mut next = expected.clone();
+        next.primary_state = Some(primary_state);
+        self.update_mobile_binding_if(expected, next, |_| should_commit())
+            .await?
+            .then_some(())
+            .ok_or_else(|| StoreError::InvalidConfig("stale mobile primary publication".into()))
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) async fn complete_mobile_companion_bootstrap_if<F>(
+        &self,
+        expected: Arc<Device>,
+        should_commit: F,
+    ) -> Result<bool, StoreError>
+    where
+        F: FnOnce() -> bool + wacore::sync_marker::MaybeSend,
+    {
+        let binding = expected
+            .mobile_session
+            .as_deref()
+            .ok_or_else(|| StoreError::InvalidConfig("missing companion binding".into()))?;
+        if binding.role != wacore::store::StoredMobileRole::Companion {
+            return Err(StoreError::InvalidConfig(
+                "bootstrap checkpoint requires a companion".into(),
+            ));
+        }
+        if binding.companion_bootstrap_complete
+            || expected.account.is_none()
+            || expected.pn.is_none()
+        {
+            return Ok(false);
+        }
+        let mut next = binding.clone();
+        next.companion_bootstrap_complete = true;
+        self.update_mobile_binding_if(binding.clone(), next, move |device| {
+            device.pn == expected.pn
+                && device
+                    .account
+                    .as_ref()
+                    .zip(expected.account.as_ref())
+                    .is_some_and(|(current, old)| Arc::ptr_eq(current, old))
+                && should_commit()
+        })
+        .await
+    }
+
+    async fn update_mobile_binding_if<F>(
+        &self,
+        expected: wacore::store::MobileSessionBinding,
+        next: wacore::store::MobileSessionBinding,
+        should_commit: F,
+    ) -> Result<bool, StoreError>
+    where
+        F: FnOnce(&Device) -> bool + wacore::sync_marker::MaybeSend,
+    {
+        next.validate()?;
+        {
+            let _ownership = self.pending_save.lock().await;
+            let device = self.device.write().await;
+            device.core.validate_mobile_session()?;
+            if device.mobile_session.as_deref() != Some(&expected)
+                || device.pn.is_none()
+                || !should_commit(&device)
+            {
+                return Ok(false);
+            }
+            let mut mutation = DeviceMutation {
+                manager: self,
+                device,
+            };
+            wacore::store::commands::apply_command_to_device(
+                &mut mutation.device.core,
+                DeviceCommand::SetMobileSessionBinding(next),
+            );
+        }
+        self.flush().await?;
+        Ok(true)
+    }
+
+    /// Serialize primary app-state initialization under this namespace's manager lock.
+    /// The device itself is read only; app-state storage owns key durability.
+    pub async fn initialize_mobile_app_state_key(
+        &self,
+        key_id: Vec<u8>,
+        key: wacore::store::traits::AppStateSyncKey,
+    ) -> Result<Vec<u8>, StoreError> {
+        let device = self.device.write().await;
+        device.core.validate_mobile_session()?;
+        if device.pn.is_none()
+            || device
+                .mobile_session
+                .as_ref()
+                .is_none_or(|binding| binding.role != wacore::store::StoredMobileRole::Primary)
+        {
+            return Err(StoreError::InvalidConfig(
+                "primary app-state initialization requires registered identity".into(),
+            ));
+        }
+        let valid_key = |key: &wacore::store::traits::AppStateSyncKey| {
+            key.key_data.len() == 32
+                && waproto::codec::app_state_sync_key_fingerprint_decode(&key.fingerprint).is_ok()
+        };
+        if let Some(existing_id) = device.backend.get_latest_sync_key_id().await? {
+            let existing = device
+                .backend
+                .get_sync_key(&existing_id)
+                .await?
+                .ok_or_else(|| {
+                    StoreError::Validation("missing latest primary app-state key".into())
+                })?;
+            if existing_id.is_empty() || !valid_key(&existing) {
+                return Err(StoreError::Validation(
+                    "invalid persisted primary app-state key".into(),
+                ));
+            }
+            return Ok(existing_id);
+        }
+        if key_id.is_empty() || !valid_key(&key) {
+            return Err(StoreError::Validation(
+                "invalid initial primary app-state key".into(),
+            ));
+        }
+        device.backend.set_sync_key(&key_id, key).await?;
+        Ok(key_id)
+    }
+
+    /// Serialize primary wire operations across handles sharing this manager.
+    /// Durable journal state separately protects cancellation and restart.
+    #[cfg(feature = "mobile-core")]
+    pub async fn mobile_primary_operation_guard(&self) -> MutexGuard<'_, ()> {
+        self.mobile_primary_operation.lock().await
     }
 
     /// Cheap point-in-time view of the device state: an Arc refcount bump,
@@ -149,8 +422,24 @@ impl PersistenceManager {
     pub fn get_device_snapshot(&self) -> Arc<Device> {
         self.device_snapshot
             .read()
-            .unwrap_or_else(|p| p.into_inner())
+            .expect("snapshot publication only swaps prepared Arcs")
             .clone()
+    }
+
+    pub(crate) async fn lock_device_ownership(&self) -> DeviceOwnershipGuard<'_> {
+        DeviceOwnershipGuard {
+            _save: self.pending_save.lock().await,
+        }
+    }
+
+    pub(crate) fn try_lock_device_ownership(&self) -> Option<DeviceOwnershipGuard<'_>> {
+        self.pending_save
+            .try_lock()
+            .map(|_save| DeviceOwnershipGuard { _save })
+    }
+
+    pub(crate) fn backend_ref(&self) -> &dyn Backend {
+        &*self.backend
     }
 
     /// A host-owned handle to the original backend allocation. Such raw handles
@@ -178,7 +467,19 @@ impl PersistenceManager {
     /// Mutate managed device state and publish its snapshot, dirty flag and save
     /// notification before returning. Prefer [`Self::process_command`] for named
     /// operations. Unwinding publishes any partial mutation; this is not rollback.
+    /// Arbitrary modifiers serialize with device saves and paired-trust publication;
+    /// typed commands for unrelated fields can proceed during that publication.
     pub async fn modify_device<F, R>(&self, modifier: F) -> R
+    where
+        F: FnOnce(&mut Device) -> R,
+    {
+        // Arbitrary modifiers can replace paired identity. Reuse save ordering
+        // before taking Device, while typed unrelated commands bypass this fence.
+        let _ownership = self.pending_save.lock().await;
+        self.modify_device_unfenced(modifier).await
+    }
+
+    async fn modify_device_unfenced<F, R>(&self, modifier: F) -> R
     where
         F: FnOnce(&mut Device) -> R,
     {
@@ -201,10 +502,12 @@ impl PersistenceManager {
     /// manager (including `flush`) from it. Ordinary Signal operations should use
     /// [`super::signal_adapter::SignalProtocolStoreAdapter`] instead, which reads
     /// snapshots per call without holding the device lock over backend I/O.
+    /// The save/paired-identity fence is acquired before the device write lock.
     pub async fn modify_device_async<F, R>(&self, modifier: F) -> R
     where
         F: for<'a> FnOnce(&'a mut Device) -> wacore::runtime::BoxFuture<'a, R>,
     {
+        let _ownership = self.pending_save.lock().await;
         let mut mutation = DeviceMutation {
             manager: self,
             device: self.device.write().await,
@@ -375,14 +678,144 @@ impl PersistenceManager {
     }
 }
 
-use super::commands::{DeviceCommand, apply_command_to_device};
+use super::commands::{DeviceCommand, apply_command_to_device, apply_command_to_device_at};
+
+// Exhaustive so a new command cannot silently acquire ownership-changing
+// behavior without choosing its serialization boundary.
+fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
+    match command {
+        DeviceCommand::SetId(_)
+        | DeviceCommand::SetLid(_)
+        | DeviceCommand::SetAccount(_)
+        | DeviceCommand::SetMobileSessionBinding(_)
+        | DeviceCommand::CompleteMobileRegistration { .. } => true,
+        DeviceCommand::SetPushName(_)
+        | DeviceCommand::SetAppVersion(_)
+        | DeviceCommand::SetDeviceProps(_)
+        | DeviceCommand::SetClientProfile(_)
+        | DeviceCommand::SetPropsHash(_)
+        | DeviceCommand::SetPreKeyWatermarks { .. }
+        | DeviceCommand::SetAdvSecretKey(_)
+        | DeviceCommand::SetNctSalt(_)
+        | DeviceCommand::SetNctSaltFromHistorySync(_)
+        | DeviceCommand::SetStatusPrivacy(_)
+        | DeviceCommand::SetServerCertChain(_)
+        | DeviceCommand::ClearServerCertChain
+        | DeviceCommand::IncrementLoginCounter
+        | DeviceCommand::SetLidMigrated(_)
+        | DeviceCommand::SetServerClientExpiration(_)
+        | DeviceCommand::SetSignedPreKey { .. }
+        | DeviceCommand::SetSignedPreKeyRotationBaseline(_)
+        | DeviceCommand::SetReadReceiptsDisabled(_) => false,
+    }
+}
 
 impl PersistenceManager {
+    /// Apply a command, rejecting invalid mobile updates without publishing them.
+    /// Use [`Self::try_process_command`] when the caller needs the validation error.
     pub async fn process_command(&self, command: DeviceCommand) {
-        self.modify_device(|device| {
-            apply_command_to_device(device, command);
+        if let Err(error) = self.try_process_command(command).await {
+            error!("Rejected invalid device command: {error}");
+        }
+    }
+
+    /// Apply a command with checked mobile binding/identity publication.
+    pub async fn try_process_command(&self, command: DeviceCommand) -> Result<(), StoreError> {
+        if matches!(
+            &command,
+            DeviceCommand::SetMobileSessionBinding(_)
+                | DeviceCommand::CompleteMobileRegistration { .. }
+        ) {
+            return Box::pin(self.process_mobile_command(command)).await;
+        }
+        let _ownership = if command_changes_paired_identity(&command) {
+            Some(self.pending_save.lock().await)
+        } else {
+            None
+        };
+        self.modify_device_unfenced(|device| apply_command_to_device(device, command))
+            .await;
+        Ok(())
+    }
+
+    pub async fn process_command_at(&self, command: DeviceCommand, now_millis: i64) {
+        if let Err(error) = self.try_process_command_at(command, now_millis).await {
+            error!("Rejected invalid device command: {error}");
+        }
+    }
+
+    /// Apply a clocked command with the same checked mobile publication boundary.
+    pub async fn try_process_command_at(
+        &self,
+        command: DeviceCommand,
+        now_millis: i64,
+    ) -> Result<(), StoreError> {
+        if matches!(
+            &command,
+            DeviceCommand::SetMobileSessionBinding(_)
+                | DeviceCommand::CompleteMobileRegistration { .. }
+        ) {
+            return Box::pin(self.process_mobile_command(command)).await;
+        }
+        let _ownership = if command_changes_paired_identity(&command) {
+            Some(self.pending_save.lock().await)
+        } else {
+            None
+        };
+        self.modify_device_unfenced(|device| {
+            apply_command_to_device_at(device, command, now_millis)
         })
         .await;
+        Ok(())
+    }
+
+    async fn process_mobile_command(&self, command: DeviceCommand) -> Result<(), StoreError> {
+        let _ownership = self.pending_save.lock().await;
+        let device = self.device.write().await;
+        let (binding, pn, lid) = match &command {
+            DeviceCommand::SetMobileSessionBinding(binding) => {
+                (binding, device.pn.as_ref(), device.lid.as_ref())
+            }
+            DeviceCommand::CompleteMobileRegistration { binding, pn, lid } => {
+                (binding, Some(pn), lid.as_ref())
+            }
+            _ => {
+                return Err(StoreError::InvalidConfig(
+                    "expected mobile session command".into(),
+                ));
+            }
+        };
+        if let Some(current) = device.mobile_session.as_deref()
+            && (current.environment_hash != binding.environment_hash
+                || current.identity_hash != binding.identity_hash
+                || current.platform != binding.platform
+                || current.role != binding.role
+                || current.companion_installation != binding.companion_installation)
+        {
+            return Err(StoreError::Validation(
+                "mobile session binding changed".into(),
+            ));
+        }
+        device
+            .core
+            .validate_mobile_session_update(binding, pn, lid)?;
+        // Validation and publication share the lock. Rejection never creates the
+        // publishing guard, so the snapshot, dirty bit and saver remain untouched.
+        let mut mutation = DeviceMutation {
+            manager: self,
+            device,
+        };
+        apply_command_to_device(&mut mutation.device, command);
+        Ok(())
+    }
+
+    pub(crate) async fn process_command_on(
+        &self,
+        command: DeviceCommand,
+        runtime: &Arc<dyn Runtime>,
+    ) {
+        self.process_command_at(command, runtime.wall_time_millis())
+            .await;
     }
 
     pub(crate) async fn persist_status_privacy(
@@ -392,6 +825,18 @@ impl PersistenceManager {
         self.process_command(DeviceCommand::SetStatusPrivacy(action.clone()))
             .await;
         self.flush().await
+    }
+
+    pub async fn read_chat_labels(
+        &self,
+    ) -> Result<wacore::types::labels::ChatLabelsView, StoreError> {
+        self.backend.read_chat_labels().await
+    }
+
+    pub async fn read_all_chat_labels(
+        &self,
+    ) -> Result<wacore::types::labels::ChatLabelsView, StoreError> {
+        self.backend.read_all_chat_labels().await
     }
 }
 
@@ -469,6 +914,581 @@ mod tests {
     use crate::runtime_impl::TokioRuntime;
     use wacore::store::traits::DeviceStore;
     use wacore::time::Instant;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn companion_installation_cannot_be_rebound_by_a_device_command() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let (session, keys) = crate::MobileCompanionSession::synthetic_fixture();
+        session.provision(backend.clone(), keys).await.unwrap();
+        let manager = PersistenceManager::new(backend.clone()).await.unwrap();
+        let before = manager.get_device_snapshot();
+        let mut changed = before.mobile_session.as_deref().unwrap().clone();
+        changed.companion_installation = Some([9; 32]);
+        assert!(
+            manager
+                .try_process_command(DeviceCommand::SetMobileSessionBinding(changed))
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &manager.get_device_snapshot()));
+        manager.flush().await.unwrap();
+        assert_eq!(
+            backend.load().await.unwrap().unwrap().mobile_session,
+            before.mobile_session
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn pairing_publication_already_blocks_same_generation_bootstrap_completion() {
+        use crate::Client;
+        use std::sync::Weak;
+        use std::task::{Context, Wake, Waker};
+
+        struct PublicationProbe {
+            client: Weak<Client>,
+            generation: u64,
+            observed: AtomicBool,
+            completion_admitted: AtomicBool,
+        }
+        impl Wake for PublicationProbe {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let client = self.client.upgrade().unwrap();
+                assert!(
+                    client
+                        .persistence_manager
+                        .get_device_snapshot()
+                        .account
+                        .is_some()
+                );
+                self.completion_admitted.store(
+                    client
+                        .needs_initial_full_sync
+                        .settle(self.generation, false),
+                    Ordering::SeqCst,
+                );
+                self.observed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let client = crate::pair::native_pair_test_client().await;
+        let probe = Arc::new(PublicationProbe {
+            client: Arc::downgrade(&client),
+            generation: client.connection_generation.load(Ordering::SeqCst),
+            observed: AtomicBool::new(false),
+            completion_admitted: AtomicBool::new(true),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut listener = Box::pin(client.persistence_manager.save_notify.listen());
+        assert!(
+            listener
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let iq = crate::pair::signed_pair_success(&client);
+        assert!(crate::pair::handle_iq(&client, &iq.as_node_ref()).await);
+        assert!(probe.observed.load(Ordering::SeqCst));
+        assert!(!probe.completion_admitted.load(Ordering::SeqCst));
+        assert!(client.needs_initial_full_sync.is_armed());
+        assert!(
+            !client
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn conditional_primary_publication_rechecks_after_waiting_for_the_device_lock() {
+        use std::sync::atomic::AtomicUsize;
+        let (client, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let manager = &client.persistence_manager;
+        manager.flush().await.unwrap();
+        let binding = manager
+            .get_device_snapshot()
+            .mobile_session
+            .as_deref()
+            .unwrap()
+            .clone();
+        let current = Arc::new(AtomicBool::new(true));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let mut held =
+            Box::pin(manager.modify_device_async(|_| Box::pin(std::future::pending::<()>())));
+        assert!(futures::poll!(held.as_mut()).is_pending());
+        let mut update = Box::pin(manager.update_mobile_primary_state_if(binding, vec![1], {
+            let current = current.clone();
+            let checks = checks.clone();
+            move || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                current.load(Ordering::SeqCst)
+            }
+        }));
+        assert!(futures::poll!(update.as_mut()).is_pending());
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+        current.store(false, Ordering::SeqCst);
+        drop(held);
+        let before = manager.get_device_snapshot();
+        assert!(update.await.is_err());
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&before, &manager.get_device_snapshot()));
+        assert!(
+            before
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .primary_state
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_default_props_detach_before_snapshot_publication() {
+        let first = PersistenceManager::new(Arc::new(wacore::store::InMemoryBackend::new()))
+            .await
+            .unwrap();
+        let second = PersistenceManager::new(Arc::new(wacore::store::InMemoryBackend::new()))
+            .await
+            .unwrap();
+        let before = first.get_device_snapshot();
+        let other = second.get_device_snapshot();
+        assert!(Arc::ptr_eq(&before.device_props, &other.device_props));
+        first
+            .process_command(DeviceCommand::SetDeviceProps(
+                wacore::store::DevicePropsOverride::new().with_os("synthetic override"),
+            ))
+            .await;
+        let after = first.get_device_snapshot();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(!Arc::ptr_eq(&before.device_props, &after.device_props));
+        assert_eq!(after.device_props.os.as_deref(), Some("synthetic override"));
+        assert_eq!(before.device_props.os.as_deref(), Some("rust"));
+        assert_eq!(
+            second.get_device_snapshot().device_props.os.as_deref(),
+            Some("rust")
+        );
+    }
+
+    #[tokio::test]
+    async fn adv_review_round4_ownership_fence_keeps_pending_save_and_allows_unrelated_commands() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let mut certificate = waproto::whatsapp::ADVSignedDeviceIdentity::default();
+        certificate.account_signature_key = Some(vec![7; 32]);
+        pm.process_command(DeviceCommand::SetAccount(Some(certificate)))
+            .await;
+        let resumed = Arc::new(AtomicBool::new(false));
+        let flag = resumed.clone();
+        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async move {
+            flag.store(true, Ordering::Release);
+            Ok(())
+        })));
+        let owner = pm.lock_device_ownership().await;
+        let phone = wacore_binary::Jid::pn("12025550107");
+        let mut paired = Box::pin(pm.process_command(DeviceCommand::SetId(Some(phone.clone()))));
+        assert!(futures::poll!(paired.as_mut()).is_pending());
+        let mut account = Box::pin(pm.process_command(DeviceCommand::SetAccount(None)));
+        assert!(futures::poll!(account.as_mut()).is_pending());
+        pm.try_process_command_at(
+            DeviceCommand::SetPreKeyWatermarks {
+                next_pre_key_id: 17,
+                first_unupload_pre_key_id: 11,
+            },
+            42,
+        )
+        .await
+        .unwrap();
+        pm.process_command(DeviceCommand::SetPushName("synthetic".into()))
+            .await;
+        assert_eq!(pm.get_device_snapshot().next_pre_key_id, 17);
+        assert!(pm.get_device_snapshot().pn.is_none());
+        assert_eq!(
+            pm.get_device_snapshot()
+                .account
+                .as_ref()
+                .unwrap()
+                .account_signature_key
+                .as_deref(),
+            Some([7; 32].as_slice())
+        );
+        assert!(!resumed.load(Ordering::Acquire));
+        drop(owner);
+        paired.await;
+        account.await;
+        assert_eq!(pm.get_device_snapshot().pn, Some(phone));
+        assert!(pm.get_device_snapshot().account.is_none());
+        pm.flush().await.unwrap();
+        assert!(resumed.load(Ordering::Acquire));
+        assert!(pm.pending_save.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mobile_commands_reject_invalid_updates_before_publication() {
+        use wacore::store::{MobileSessionBinding, StoredMobilePlatform};
+
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let mut device = wacore::store::Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![3],
+            None,
+        )
+        .unwrap();
+        wacore::store::commands::apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetMobileSessionBinding(binding.clone()),
+        );
+        let pm = PersistenceManager::initialize_mobile(backend.clone(), device)
+            .await
+            .unwrap();
+        let before = pm.get_device_snapshot();
+        let mut mismatch = binding.clone();
+        mismatch.identity_hash[0] ^= 1;
+        assert!(
+            pm.try_process_command(DeviceCommand::SetMobileSessionBinding(mismatch.clone()))
+                .await
+                .is_err()
+        );
+        let mut foreign_environment = binding.clone();
+        foreign_environment.environment_hash[0] ^= 1;
+        assert!(
+            pm.try_process_command(DeviceCommand::SetMobileSessionBinding(foreign_environment))
+                .await
+                .is_err()
+        );
+        assert!(
+            pm.try_process_command_at(
+                DeviceCommand::CompleteMobileRegistration {
+                    binding: binding.clone(),
+                    pn: "15551234567:1@s.whatsapp.net".parse().unwrap(),
+                    lid: None,
+                },
+                42,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            pm.try_process_command(DeviceCommand::CompleteMobileRegistration {
+                binding: binding.clone(),
+                pn: "15551234567@s.whatsapp.net".parse().unwrap(),
+                lid: Some("100000000000001:1@lid".parse().unwrap()),
+            })
+            .await
+            .is_err()
+        );
+        pm.process_command(DeviceCommand::SetMobileSessionBinding(mismatch))
+            .await;
+        assert!(Arc::ptr_eq(&before, &pm.get_device_snapshot()));
+        assert!(!pm.dirty.load(Ordering::Acquire));
+        pm.flush().await.unwrap();
+        assert_eq!(
+            backend.load().await.unwrap().unwrap().mobile_session,
+            before.mobile_session
+        );
+
+        let mut next = binding;
+        next.registration_checkpoint = Some(vec![4]);
+        pm.try_process_command_at(DeviceCommand::SetMobileSessionBinding(next.clone()), 42)
+            .await
+            .unwrap();
+        let pn: wacore_binary::Jid = "15551234567@s.whatsapp.net".parse().unwrap();
+        pm.try_process_command(DeviceCommand::CompleteMobileRegistration {
+            binding: next.clone(),
+            pn: pn.clone(),
+            lid: None,
+        })
+        .await
+        .unwrap();
+        pm.flush().await.unwrap();
+        let stored = backend.load().await.unwrap().unwrap();
+        assert_eq!(stored.mobile_session.as_deref(), Some(&next));
+        assert_eq!(stored.pn, Some(pn));
+    }
+
+    #[tokio::test]
+    async fn registered_mobile_import_is_one_durable_fresh_identity() {
+        use wacore::store::{MobileDeviceKeys, MobileSessionBinding, StoredMobilePlatform};
+        let source = wacore::store::Device::new();
+        let keys = MobileDeviceKeys {
+            registration_id: source.registration_id,
+            noise_key: source.noise_key.clone(),
+            identity_key: source.identity_key.clone(),
+            signed_pre_key: source.signed_pre_key.clone(),
+            signed_pre_key_id: source.signed_pre_key_id,
+            signed_pre_key_signature: source.signed_pre_key_signature,
+            adv_secret_key: source.adv_secret_key,
+        };
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            source.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![3],
+            None,
+        )
+        .unwrap();
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let pn: wacore_binary::Jid = "15551234567@s.whatsapp.net".parse().unwrap();
+        let lid: wacore_binary::Jid = "100000000000001@lid".parse().unwrap();
+        let pm = PersistenceManager::initialize_registered_mobile(
+            backend.clone(),
+            keys.clone(),
+            binding.clone(),
+            pn.clone(),
+            Some(lid.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pm.get_device_snapshot().pn, Some(pn.clone()));
+        let stored = backend.load().await.unwrap().unwrap();
+        assert_eq!(stored.pn, Some(pn.clone()));
+        assert_eq!(stored.lid, Some(lid));
+        assert_eq!(stored.mobile_session.as_deref(), Some(&binding));
+        assert!(
+            PersistenceManager::initialize_registered_mobile(
+                backend.clone(),
+                keys.clone(),
+                binding.clone(),
+                pn.clone(),
+                None
+            )
+            .await
+            .is_err()
+        );
+        let invalid = Arc::new(wacore::store::InMemoryBackend::new());
+        let zero = "0@s.whatsapp.net".parse().unwrap();
+        assert!(
+            PersistenceManager::initialize_registered_mobile(
+                invalid.clone(),
+                keys,
+                binding,
+                zero,
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert!(!invalid.exists().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mobile_initialization_checkpoint_cas_and_final_identity_are_durable() {
+        use wacore::store::{MobileSessionBinding, StoredMobilePlatform};
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let mut device = wacore::store::Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![9],
+            Some(vec![1]),
+        )
+        .unwrap();
+        wacore::store::commands::apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetMobileSessionBinding(binding.clone()),
+        );
+        let pm = PersistenceManager::initialize_mobile(backend.clone(), device.clone())
+            .await
+            .unwrap();
+        assert!(
+            PersistenceManager::initialize_mobile(backend.clone(), device)
+                .await
+                .is_err()
+        );
+        assert!(
+            pm.update_mobile_primary_state(binding.clone(), vec![1])
+                .await
+                .is_err()
+        );
+        let mut next = binding.clone();
+        next.registration_checkpoint = Some(vec![2]);
+        pm.update_mobile_registration(binding.clone(), next.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.load().await.unwrap().unwrap().mobile_session,
+            Some(Arc::new(next.clone()))
+        );
+        assert!(
+            pm.update_mobile_registration(binding.clone(), next.clone(), None)
+                .await
+                .is_err()
+        );
+        let invalid = "120363000000000000@g.us".parse().unwrap();
+        assert!(
+            pm.update_mobile_registration(next.clone(), next.clone(), Some((invalid, None)))
+                .await
+                .is_err()
+        );
+        let pn = "15551234567@s.whatsapp.net".parse().unwrap();
+        let mut finished = next.clone();
+        finished.registration_checkpoint = None;
+        pm.update_mobile_registration(next.clone(), finished.clone(), Some((pn, None)))
+            .await
+            .unwrap();
+        let stored = backend.load().await.unwrap().unwrap();
+        assert!(stored.pn.is_some());
+        assert_eq!(stored.mobile_session, Some(Arc::new(finished.clone())));
+        pm.update_mobile_primary_state(finished.clone(), vec![7])
+            .await
+            .unwrap();
+        assert!(
+            pm.update_mobile_primary_state(finished.clone(), vec![8])
+                .await
+                .is_err()
+        );
+        let updated = backend
+            .load()
+            .await
+            .unwrap()
+            .unwrap()
+            .mobile_session
+            .unwrap();
+        assert_eq!(updated.primary_state, Some(vec![7]));
+        assert_eq!(updated.registration_context, finished.registration_context);
+        #[cfg(feature = "mobile-core")]
+        {
+            let guard = pm.mobile_primary_operation_guard().await;
+            let mut concurrent = Box::pin(pm.mobile_primary_operation_guard());
+            assert!(futures::poll!(concurrent.as_mut()).is_pending());
+            // Device persistence does not depend on the operation guard.
+            pm.flush().await.unwrap();
+            drop(guard);
+            drop(concurrent.await);
+        }
+        use wacore::store::traits::{AppStateSyncKey, AppSyncStore};
+        let mut fingerprint = waproto::whatsapp::message::AppStateSyncKeyFingerprint::default();
+        fingerprint.raw_id = Some(1);
+        fingerprint.current_index = Some(0);
+        fingerprint.device_indexes = vec![0];
+        let fingerprint = waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint);
+        let first = AppStateSyncKey {
+            key_data: vec![1; 32],
+            fingerprint: fingerprint.clone(),
+            timestamp: 1,
+        };
+        let second = AppStateSyncKey {
+            key_data: vec![2; 32],
+            fingerprint,
+            timestamp: 2,
+        };
+        let (left, right) = futures::join!(
+            pm.initialize_mobile_app_state_key(vec![1; 6], first),
+            pm.initialize_mobile_app_state_key(vec![2; 6], second)
+        );
+        assert_eq!(left.unwrap(), right.unwrap());
+        let present = usize::from(backend.get_sync_key(&[1; 6]).await.unwrap().is_some())
+            + usize::from(backend.get_sync_key(&[2; 6]).await.unwrap().is_some());
+        assert_eq!(
+            present, 1,
+            "concurrent initializers must preserve one usable key"
+        );
+
+        assert!(
+            pm.update_mobile_registration(next.clone(), next, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_modifiers_publish_and_persist_partial_changes() {
+        for asynchronous in [false, true] {
+            let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+            let pm = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+            let before = pm.get_device_snapshot();
+            let mut notified = Box::pin(pm.save_notify.listen());
+            assert!(futures::poll!(notified.as_mut()).is_pending());
+            let modifying = pm.clone();
+            let task = tokio::spawn(async move {
+                if asynchronous {
+                    modifying
+                        .modify_device_async(|device| {
+                            Box::pin(async move {
+                                device.push_name = "partial".into();
+                                tokio::task::yield_now().await;
+                                panic!("injected async modifier panic");
+                            })
+                        })
+                        .await;
+                } else {
+                    modifying
+                        .modify_device(|device| {
+                            device.push_name = "partial".into();
+                            panic!("injected sync modifier panic");
+                        })
+                        .await;
+                }
+            });
+            assert!(task.await.unwrap_err().is_panic());
+            assert!(futures::poll!(notified.as_mut()).is_ready());
+            assert!(!pm.device_snapshot.is_poisoned());
+            assert_eq!(before.push_name, "");
+            assert_eq!(pm.get_device_snapshot().push_name, "partial");
+            assert!(pm.dirty.load(Ordering::Acquire));
+            pm.flush().await.unwrap();
+            assert_eq!(backend.load().await.unwrap().unwrap().push_name, "partial");
+            pm.process_command(DeviceCommand::SetPushName("recovered".into()))
+                .await;
+            pm.flush().await.unwrap();
+            assert_eq!(pm.get_device_snapshot().push_name, "recovered");
+            assert_eq!(
+                backend.load().await.unwrap().unwrap().push_name,
+                "recovered"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_waits_for_cancelled_modifier_publication() {
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = PersistenceManager::new(backend.clone()).await.unwrap();
+        pm.process_command(DeviceCommand::SetPushName("before".into()))
+            .await;
+        pm.flush().await.unwrap();
+        let before = pm.get_device_snapshot();
+        let mut notified = Box::pin(pm.save_notify.listen());
+        assert!(futures::poll!(notified.as_mut()).is_pending());
+
+        let mut mutation = Box::pin(pm.modify_device_async(|device| {
+            Box::pin(async move {
+                device.push_name = "cancelled".into();
+                std::future::pending::<()>().await;
+            })
+        }));
+        assert!(futures::poll!(mutation.as_mut()).is_pending());
+        let mut flush = Box::pin(pm.flush());
+        assert!(futures::poll!(flush.as_mut()).is_pending());
+        assert_eq!(pm.get_device_snapshot().push_name, "before");
+        assert_eq!(backend.load().await.unwrap().unwrap().push_name, "before");
+        drop(mutation);
+
+        assert!(futures::poll!(notified.as_mut()).is_ready());
+        assert!(!pm.device_snapshot.is_poisoned());
+        assert_eq!(before.push_name, "before");
+        assert_eq!(pm.get_device_snapshot().push_name, "cancelled");
+        flush.await.unwrap();
+        assert_eq!(
+            backend.load().await.unwrap().unwrap().push_name,
+            "cancelled"
+        );
+        assert!(!pm.dirty.load(Ordering::Acquire));
+    }
 
     #[tokio::test]
     async fn scoped_mutations_notify_saving_even_when_cancelled() {
@@ -609,7 +1629,7 @@ mod tests {
         let pm = PersistenceManager::new(backend.clone()).await.unwrap();
         let action = {
             let mut proto_ = waproto::whatsapp::sync_action_value::StatusPrivacyAction::default();
-            proto_.mode = Some(buffa::EnumValue::Unknown(99));
+            proto_.mode = Some(waproto::protobuf::EnumValue::Unknown(99));
             proto_.user_jid = vec!["120363000000000042@lid".into()];
             proto_
         };

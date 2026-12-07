@@ -1,4 +1,3 @@
-use anyhow::{Result, anyhow};
 use base64::Engine;
 use serde::Deserialize;
 use wacore::download::MediaType;
@@ -8,6 +7,43 @@ use wacore::sync_marker::MaybeSend;
 use crate::client::Client;
 use crate::http::{HttpRequest, HttpResponse, HttpStatusError};
 use crate::mediaconn::{MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, is_media_auth_error};
+
+/// Failure to encrypt or upload media.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum ClientUploadError {
+    #[error("{0}")]
+    Profile(#[from] MediaProfileError),
+    #[error("{0}")]
+    Encryption(#[from] wacore::upload::MediaEncryptionError),
+    #[error("{0}")]
+    Session(#[from] crate::request::IqError),
+    #[error("{0}")]
+    Http(#[from] crate::http::HttpError),
+    #[error("{0}")]
+    SourceIo(#[from] std::io::Error),
+    #[error("{0}")]
+    Response(#[from] serde_json::Error),
+    #[error("{context}")]
+    Status {
+        context: String,
+        #[source]
+        status: HttpStatusError,
+    },
+    #[error("No media hosts")]
+    NoHosts,
+    #[error("Failed to upload to all available media hosts")]
+    AllHostsFailed,
+}
+
+impl std::fmt::Debug for ClientUploadError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ClientUploadError")
+            .field(&crate::download::MediaErrorDiagnostic(self))
+            .finish()
+    }
+}
 
 /// Files >= 5 MiB check for existing/partial upload before sending.
 /// Matches WA Web's `_checkIfAlreadyUploaded` flow.
@@ -91,9 +127,9 @@ fn build_resume_check_request(
     HttpRequest::post(url).with_header("Origin", WHATSAPP_WEB_ORIGIN)
 }
 
-fn upload_error_from_response(response: HttpResponse) -> anyhow::Error {
+fn upload_error_from_response(response: HttpResponse) -> ClientUploadError {
     let status = response.status_code;
-    let context = match response.body_string() {
+    let context = match String::from_utf8(response.body) {
         Ok(body) => format!("Upload failed {status} body={body}"),
         Err(body_err) => {
             format!("Upload failed {status} and failed to read response body: {body_err}")
@@ -102,7 +138,10 @@ fn upload_error_from_response(response: HttpResponse) -> anyhow::Error {
     // The status also goes in as a typed node, not only into the message: the
     // host-rotation loop below reads it via `is_media_auth_error`, and the
     // caller that ends up with `last_error` needs the same answer.
-    HttpStatusError { status }.into_error(context)
+    ClientUploadError::Status {
+        context,
+        status: HttpStatusError { status },
+    }
 }
 
 /// Crypto metadata needed to finalize an upload, independent of how the
@@ -141,31 +180,33 @@ impl UploadCrypto {
 #[cfg(not(target_arch = "wasm32"))]
 type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 
 // Only auto traits can join a `dyn Fn` bound, so the wasm variants must spell
 // out the whole alias instead of borrowing `MaybeSend`.
 #[cfg(not(target_arch = "wasm32"))]
 mod dyn_callbacks {
     use super::*;
-    pub(super) type GetMediaConnDyn<'a> =
-        dyn FnMut(bool) -> BoxFut<'a, Result<crate::mediaconn::MediaConn>> + Send + 'a;
+    pub(super) type GetMediaConnDyn<'a> = dyn FnMut(bool) -> BoxFut<'a, Result<crate::mediaconn::MediaConn, ClientUploadError>>
+        + Send
+        + 'a;
     pub(super) type InvalidateMediaConnDyn<'a> = dyn FnMut() -> BoxFut<'a, ()> + Send + 'a;
     pub(super) type ExecuteRequestDyn<'a> =
-        dyn FnMut(HttpRequest) -> BoxFut<'a, Result<HttpResponse>> + Send + 'a;
-    pub(super) type SendBodyDyn<'a> =
-        dyn FnMut(HttpRequest, u64, u64) -> BoxFut<'a, Result<HttpResponse>> + Send + 'a;
+        dyn FnMut(HttpRequest) -> BoxFut<'a, Result<HttpResponse, ClientUploadError>> + Send + 'a;
+    pub(super) type SendBodyDyn<'a> = dyn FnMut(HttpRequest, u64, u64) -> BoxFut<'a, Result<HttpResponse, ClientUploadError>>
+        + Send
+        + 'a;
 }
 #[cfg(target_arch = "wasm32")]
 mod dyn_callbacks {
     use super::*;
     pub(super) type GetMediaConnDyn<'a> =
-        dyn FnMut(bool) -> BoxFut<'a, Result<crate::mediaconn::MediaConn>> + 'a;
+        dyn FnMut(bool) -> BoxFut<'a, Result<crate::mediaconn::MediaConn, ClientUploadError>> + 'a;
     pub(super) type InvalidateMediaConnDyn<'a> = dyn FnMut() -> BoxFut<'a, ()> + 'a;
     pub(super) type ExecuteRequestDyn<'a> =
-        dyn FnMut(HttpRequest) -> BoxFut<'a, Result<HttpResponse>> + 'a;
-    pub(super) type SendBodyDyn<'a> =
-        dyn FnMut(HttpRequest, u64, u64) -> BoxFut<'a, Result<HttpResponse>> + 'a;
+        dyn FnMut(HttpRequest) -> BoxFut<'a, Result<HttpResponse, ClientUploadError>> + 'a;
+    pub(super) type SendBodyDyn<'a> = dyn FnMut(HttpRequest, u64, u64) -> BoxFut<'a, Result<HttpResponse, ClientUploadError>>
+        + 'a;
 }
 use dyn_callbacks::*;
 
@@ -187,16 +228,17 @@ async fn upload_media_with_retry<GMC, GMCFut, IMC, IMCFut, EXR, EXRFut, SB, SBFu
     mut invalidate_media_conn: IMC,
     mut execute_request: EXR,
     mut send_body: SB,
-) -> Result<UploadResponse>
+    media_profile: Option<wacore::download::MobileMediaHttpProfile>,
+) -> Result<UploadResponse, ClientUploadError>
 where
     GMC: FnMut(bool) -> GMCFut + MaybeSend,
-    GMCFut: Future<Output = Result<crate::mediaconn::MediaConn>> + MaybeSend,
+    GMCFut: Future<Output = Result<crate::mediaconn::MediaConn, ClientUploadError>> + MaybeSend,
     IMC: FnMut() -> IMCFut + MaybeSend,
     IMCFut: Future<Output = ()> + MaybeSend,
     EXR: FnMut(HttpRequest) -> EXRFut + MaybeSend,
-    EXRFut: Future<Output = Result<HttpResponse>> + MaybeSend,
+    EXRFut: Future<Output = Result<HttpResponse, ClientUploadError>> + MaybeSend,
     SB: FnMut(HttpRequest, u64, u64) -> SBFut + MaybeSend,
-    SBFut: Future<Output = Result<HttpResponse>> + MaybeSend,
+    SBFut: Future<Output = Result<HttpResponse, ClientUploadError>> + MaybeSend,
 {
     upload_media_with_retry_dyn(
         crypto,
@@ -208,6 +250,7 @@ where
         &mut || Box::pin(invalidate_media_conn()),
         &mut |request| Box::pin(execute_request(request)),
         &mut |request, offset, remaining| Box::pin(send_body(request, offset, remaining)),
+        media_profile,
     )
     .await
 }
@@ -223,16 +266,20 @@ async fn upload_media_with_retry_dyn<'a>(
     invalidate_media_conn: &mut InvalidateMediaConnDyn<'a>,
     execute_request: &mut ExecuteRequestDyn<'a>,
     send_body: &mut SendBodyDyn<'a>,
-) -> Result<UploadResponse> {
+    media_profile: Option<wacore::download::MobileMediaHttpProfile>,
+) -> Result<UploadResponse, ClientUploadError> {
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crypto.file_enc_sha256);
-    let upload_path = media_type.upload_path();
+    let upload_path = media_profile
+        .as_ref()
+        .map(|p| p.upload_path(media_type))
+        .unwrap_or_else(|| media_type.upload_path());
     let mut force_refresh = false;
-    let mut last_error: Option<anyhow::Error> = None;
+    let mut last_error: Option<ClientUploadError> = None;
 
     for attempt in 0..=MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS {
         let media_conn = get_media_conn(force_refresh).await?;
         if media_conn.hosts.is_empty() {
-            return Err(anyhow!("No media hosts"));
+            return Err(ClientUploadError::NoHosts);
         }
 
         let mut retry_with_fresh_auth = false;
@@ -250,6 +297,10 @@ async fn upload_media_with_retry_dyn<'a>(
                     &media_conn.auth,
                     &token,
                 );
+                let check_req = match &media_profile {
+                    Some(p) => p.apply(check_req),
+                    None => check_req,
+                };
                 if let Ok(check_resp) = execute_request(check_req).await {
                     match parse_upload_progress(&check_resp, ciphertext_len) {
                         UploadExistsResult::Complete { url, direct_path } => {
@@ -287,6 +338,10 @@ async fn upload_media_with_retry_dyn<'a>(
                 file_offset,
             );
 
+            let request = match &media_profile {
+                Some(p) => p.apply(request),
+                None => request,
+            };
             let response = match send_body(request, offset, ciphertext_len - offset).await {
                 Ok(response) => response,
                 Err(err) => {
@@ -327,7 +382,7 @@ async fn upload_media_with_retry_dyn<'a>(
         }
     }
 
-    Err(last_error.unwrap_or_else(|| anyhow!("Failed to upload to all available media hosts")))
+    Err(last_error.unwrap_or(ClientUploadError::AllHostsFailed))
 }
 
 #[derive(Clone)]
@@ -429,18 +484,14 @@ impl Client {
         data: Vec<u8>,
         media_type: MediaType,
         options: UploadOptions,
-    ) -> Result<UploadResponse> {
+    ) -> Result<UploadResponse, ClientUploadError> {
         async {
+            let media_profile = self.mobile_media_http_profile()?;
             let file_length = data.len() as u64;
             let media_key = options.media_key;
             let sidecar = options.streaming_sidecar;
             let enc = wacore::runtime::blocking(&*self.runtime, move || {
-                wacore::upload::encrypt_media_with_key_and_sidecar(
-                    &data,
-                    media_type,
-                    media_key.as_ref(),
-                    sidecar,
-                )
+                wacore::upload::encrypt_media_owned(data, media_type, media_key.as_ref(), sidecar)
             })
             .await?;
 
@@ -460,14 +511,21 @@ impl Client {
                 media_type,
                 file_length,
                 ciphertext_len,
-                wacore::time::now_secs(),
+                self.runtime.wall_time_secs(),
                 |force| async move { self.refresh_media_conn(force).await.map_err(Into::into) },
                 || async { self.invalidate_media_conn().await },
-                |request| async move { self.http_client.execute(request).await },
+                |request| async move {
+                    Ok::<_, ClientUploadError>(self.http_client.execute(request).await?)
+                },
                 |request, offset, _remaining| {
                     let body = ciphertext.slice(offset as usize..);
-                    async move { self.http_client.execute(request.with_body(body)).await }
+                    async move {
+                        Ok::<_, ClientUploadError>(
+                            self.http_client.execute(request.with_body(body)).await?,
+                        )
+                    }
                 },
+                media_profile,
             )
             .await
         }
@@ -475,7 +533,7 @@ impl Client {
         .inspect_err(|_error| {
             #[cfg(feature = "tracing")]
             tracing::error!(
-                error = ?crate::download::MediaErrorDiagnostic(_error.as_ref()),
+                error = ?crate::download::MediaErrorDiagnostic(_error),
                 "media upload failed"
             );
         })
@@ -493,11 +551,12 @@ impl Client {
         source: S,
         info: wacore::upload::EncryptedMediaInfo,
         media_type: MediaType,
-    ) -> Result<UploadResponse>
+    ) -> Result<UploadResponse, ClientUploadError>
     where
         S: wacore::upload::UploadSource + 'static,
     {
         async {
+            let media_profile = self.mobile_media_http_profile()?;
             let file_length = info.file_length;
             let ciphertext_len = source.len();
             let crypto = UploadCrypto {
@@ -513,10 +572,12 @@ impl Client {
                 media_type,
                 file_length,
                 ciphertext_len,
-                wacore::time::now_secs(),
+                self.runtime.wall_time_secs(),
                 |force| async move { self.refresh_media_conn(force).await.map_err(Into::into) },
                 || async { self.invalidate_media_conn().await },
-                |request| async move { self.http_client.execute(request).await },
+                |request| async move {
+                    Ok::<_, ClientUploadError>(self.http_client.execute(request).await?)
+                },
                 |request, offset, remaining| {
                     let source = std::sync::Arc::clone(&source);
                     let http = std::sync::Arc::clone(&self.http_client);
@@ -525,11 +586,14 @@ impl Client {
                         // task with execute_upload, not on the async worker.
                         wacore::runtime::blocking(&*self.runtime, move || {
                             let reader = source.reader_from(offset)?;
-                            http.execute_upload(request, reader, remaining)
+                            Ok::<_, ClientUploadError>(
+                                http.execute_upload(request, reader, remaining)?,
+                            )
                         })
                         .await
                     }
                 },
+                media_profile,
             )
             .await
         }
@@ -537,7 +601,7 @@ impl Client {
         .inspect_err(|_error| {
             #[cfg(feature = "tracing")]
             tracing::error!(
-                error = ?crate::download::MediaErrorDiagnostic(_error.as_ref()),
+                error = ?crate::download::MediaErrorDiagnostic(_error),
                 "media upload failed"
             );
         })
@@ -606,7 +670,7 @@ mod tests {
 
     /// Resume check is skipped below the 5 MiB threshold, so a check call here
     /// would be a logic error.
-    async fn unreachable_check(_req: HttpRequest) -> Result<HttpResponse> {
+    async fn unreachable_check(_req: HttpRequest) -> Result<HttpResponse, ClientUploadError> {
         panic!("resume check must not run below the resumable threshold")
     }
 
@@ -666,6 +730,7 @@ mod tests {
                     }
                 }
             },
+            None,
         )
         .await
         .expect("upload should succeed after refreshing media auth");
@@ -721,6 +786,7 @@ mod tests {
                     }
                 }
             },
+            None,
         )
         .await
         .expect("upload should succeed on the second host");
@@ -764,11 +830,12 @@ mod tests {
             move |_request: HttpRequest, _offset, _remaining| async move {
                 Ok(HttpResponse::new(507, b"insufficient storage".to_vec()))
             },
+            None,
         )
         .await
         .expect_err("every host refusing must fail the upload");
 
-        let cause: &(dyn std::error::Error + 'static) = err.as_ref();
+        let cause: &(dyn std::error::Error + 'static) = &err;
         assert_eq!(
             cause.http_status(),
             Some(507),
@@ -777,6 +844,20 @@ mod tests {
         assert!(
             format!("{err}").contains("507"),
             "the message should still name the status, got: {err}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_upload_body_preserves_http_status() {
+        use crate::error::ErrorChainExt;
+
+        let error = upload_error_from_response(HttpResponse::new(507, vec![0xff]));
+        let cause: &(dyn std::error::Error + 'static) = &error;
+        assert_eq!(cause.http_status(), Some(507));
+        assert!(
+            error
+                .to_string()
+                .starts_with("Upload failed 507 and failed to read response body: invalid utf-8")
         );
     }
 
@@ -823,6 +904,7 @@ mod tests {
                     }
                 }
             },
+            None,
         )
         .await
         .expect("resumable upload should succeed");
@@ -857,5 +939,390 @@ mod tests {
         // Independent, repeatable readers (host failover / auth refresh).
         assert_eq!(read_at(50), read_at(50));
         assert_eq!(read_at(200), Vec::<u8>::new());
+    }
+}
+
+/// Media-only decorator: URL trust, redirects, streaming admission, byte budgets,
+/// exact upload length and resource reporting retain the underlying contracts.
+struct MobileMediaHttpClient {
+    inner: std::sync::Arc<dyn wacore::net::HttpClient>,
+    profile: wacore::download::MobileMediaHttpProfile,
+}
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl wacore::net::HttpClient for MobileMediaHttpClient {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, wacore::net::HttpError> {
+        self.inner.execute(self.profile.apply(request)).await
+    }
+    fn supports_streaming(&self) -> bool {
+        self.inner.supports_streaming()
+    }
+    fn streaming_admission(
+        &self,
+    ) -> Option<
+        wacore::runtime::BoxFuture<
+            '_,
+            Result<wacore::net::StreamingRequestPermit, wacore::net::HttpError>,
+        >,
+    > {
+        self.inner.streaming_admission()
+    }
+    fn execute_streaming(
+        &self,
+        request: HttpRequest,
+    ) -> Result<wacore::net::StreamingHttpResponse, wacore::net::HttpError> {
+        self.inner.execute_streaming(self.profile.apply(request))
+    }
+    fn supports_async_streaming(&self) -> bool {
+        self.inner.supports_async_streaming()
+    }
+
+    fn execute_async_streaming(
+        &self,
+        request: HttpRequest,
+    ) -> Option<
+        wacore::runtime::BoxFuture<
+            '_,
+            Result<wacore::net::AsyncStreamingHttpResponse, wacore::net::HttpError>,
+        >,
+    > {
+        self.inner
+            .execute_async_streaming(self.profile.apply(request))
+    }
+
+    fn supports_upload_streaming(&self) -> bool {
+        self.inner.supports_upload_streaming()
+    }
+    fn execute_upload(
+        &self,
+        request: HttpRequest,
+        body: wacore::net::UploadBody,
+        content_length: u64,
+    ) -> Result<HttpResponse, wacore::net::HttpError> {
+        self.inner
+            .execute_upload(self.profile.apply(request), body, content_length)
+    }
+    fn resource_report(&self) -> Option<wacore::stats::HttpResourceReport> {
+        self.inner.resource_report()
+    }
+}
+pub(crate) fn profile_media_http_client(
+    inner: std::sync::Arc<dyn wacore::net::HttpClient>,
+    profile: Option<wacore::download::MobileMediaHttpProfile>,
+) -> std::sync::Arc<dyn wacore::net::HttpClient> {
+    match profile {
+        Some(profile) => std::sync::Arc::new(MobileMediaHttpClient { inner, profile }),
+        None => inner,
+    }
+}
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum MediaProfileError {
+    #[cfg(feature = "mobile-core")]
+    #[error("{0}")]
+    InvalidSession(#[from] wacore::mobile::MobileSessionError),
+    #[error("mobile media requires an explicit HTTP/routing profile")]
+    MissingProfile,
+    #[error("mobile media requires a configured mobile session")]
+    MissingSession,
+}
+
+impl std::fmt::Debug for MediaProfileError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl Client {
+    pub(crate) fn mobile_media_http_profile(
+        &self,
+    ) -> Result<Option<wacore::download::MobileMediaHttpProfile>, MediaProfileError> {
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = &self.mobile_session {
+            session.validate_device(&self.persistence_manager.get_device_snapshot())?;
+            return session
+                .media_http_profile()
+                .cloned()
+                .map(Some)
+                .ok_or(MediaProfileError::MissingProfile);
+        }
+        if self
+            .persistence_manager
+            .get_device_snapshot()
+            .mobile_session
+            .is_some()
+        {
+            return Err(MediaProfileError::MissingSession);
+        }
+        Ok(None)
+    }
+    pub(crate) fn media_http_client(
+        &self,
+    ) -> Result<std::sync::Arc<dyn wacore::net::HttpClient>, MediaProfileError> {
+        Ok(profile_media_http_client(
+            self.http_client.clone(),
+            self.mobile_media_http_profile()?,
+        ))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mobile_media_http_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use wacore::download::MobileMediaHttpProfile;
+    use wacore::net::{HttpClient, StreamingHttpResponse, UploadBody};
+
+    struct CaptureHttp {
+        requests: Mutex<Vec<HttpRequest>>,
+        download: Vec<u8>,
+        streaming: bool,
+    }
+    impl CaptureHttp {
+        fn capture(&self, request: HttpRequest) -> HttpResponse {
+            let resume = request.url.contains("resume=1");
+            self.requests.lock().unwrap().push(request);
+            if resume {
+                HttpResponse::new(200, br#"{"resume":"7"}"#.to_vec())
+            } else {
+                HttpResponse::new(
+                    200,
+                    br#"{"url":"https://cdn.invalid/file","direct_path":"/mms/sticker/file"}"#
+                        .to_vec(),
+                )
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl HttpClient for CaptureHttp {
+        async fn execute(
+            &self,
+            request: HttpRequest,
+        ) -> Result<HttpResponse, crate::http::HttpError> {
+            if request.method == "GET" {
+                self.requests.lock().unwrap().push(request);
+                Ok(HttpResponse::new(200, self.download.clone()))
+            } else {
+                Ok(self.capture(request))
+            }
+        }
+        fn supports_streaming(&self) -> bool {
+            self.streaming
+        }
+        fn execute_streaming(
+            &self,
+            request: HttpRequest,
+        ) -> Result<StreamingHttpResponse, crate::http::HttpError> {
+            self.requests.lock().unwrap().push(request);
+            Ok(StreamingHttpResponse::new(
+                200,
+                Box::new(std::io::Cursor::new(self.download.clone())),
+            ))
+        }
+        fn supports_upload_streaming(&self) -> bool {
+            true
+        }
+        fn execute_upload(
+            &self,
+            request: HttpRequest,
+            mut body: UploadBody,
+            length: u64,
+        ) -> Result<HttpResponse, crate::http::HttpError> {
+            let copied = std::io::copy(&mut body, &mut std::io::sink())?;
+            assert_eq!(copied, length);
+            Ok(self.capture(request))
+        }
+    }
+    fn assert_mobile_headers(request: &HttpRequest, origin: Option<&str>) {
+        assert_eq!(
+            request.headers.get("User-Agent").map(String::as_str),
+            Some("WhatsApp/synthetic-mobile A")
+        );
+        assert_eq!(request.headers.get("Origin").map(String::as_str), origin);
+        assert!(!request.headers.contains_key("origin"));
+    }
+    #[tokio::test]
+    async fn mobile_buffered_and_streamed_upload_resume_use_profile_headers_and_routes() {
+        for streaming in [false, true] {
+            for origin in [None, Some("https://adapted.invalid")] {
+                let http = Arc::new(CaptureHttp {
+                    requests: Mutex::new(Vec::new()),
+                    download: Vec::new(),
+                    streaming: true,
+                });
+                let data = Arc::new(vec![19; RESUMABLE_UPLOAD_THRESHOLD + 32]);
+                let profile = MobileMediaHttpProfile::new(
+                    "WhatsApp/synthetic-mobile A".into(),
+                    origin.map(str::to_owned),
+                    vec![(MediaType::Sticker, "/mms/sticker".into())],
+                )
+                .unwrap();
+                let result = upload_media_with_retry(
+                    UploadCrypto {
+                        media_key: [1; 32],
+                        file_sha256: [2; 32],
+                        file_enc_sha256: [3; 32],
+                        streaming_sidecar: None,
+                    },
+                    MediaType::Sticker,
+                    data.len() as u64,
+                    data.len() as u64,
+                    1,
+                    |_| async {
+                        Ok(crate::mediaconn::MediaConn {
+                            auth: "synthetic".into(),
+                            ttl: 60,
+                            auth_ttl: None,
+                            hosts: vec![crate::mediaconn::MediaConnHost::new("cdn.invalid".into())],
+                            fetched_at: wacore::time::Instant::now(),
+                        })
+                    },
+                    || async {},
+                    {
+                        let http = http.clone();
+                        move |request| {
+                            let http = http.clone();
+                            async move { Ok::<_, ClientUploadError>(http.execute(request).await?) }
+                        }
+                    },
+                    {
+                        let http = http.clone();
+                        let data = data.clone();
+                        move |request, offset, remaining| {
+                            let http = http.clone();
+                            let bytes = data[offset as usize..].to_vec();
+                            async move {
+                                assert_eq!(bytes.len() as u64, remaining);
+                                if streaming {
+                                    Ok::<_, ClientUploadError>(http.execute_upload(
+                                        request,
+                                        Box::new(std::io::Cursor::new(bytes)),
+                                        remaining,
+                                    )?)
+                                } else {
+                                    Ok::<_, ClientUploadError>(
+                                        http.execute(request.with_body(bytes)).await?,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    Some(profile),
+                )
+                .await
+                .unwrap();
+                assert_eq!(result.direct_path, "/mms/sticker/file");
+                let requests = http.requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert!(requests[0].url.contains("/mms/sticker/"));
+                assert!(requests[0].url.contains("resume=1"));
+                assert!(requests[1].url.contains("file_offset=7"));
+                for request in requests.iter() {
+                    assert_mobile_headers(request, origin);
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn mobile_download_profile_reaches_buffered_and_streamed_http_without_rewriting_url() {
+        let profile =
+            MobileMediaHttpProfile::native_mms("WhatsApp/synthetic-mobile A".into()).unwrap();
+        let raw = Arc::new(CaptureHttp {
+            requests: Mutex::new(Vec::new()),
+            download: b"synthetic".to_vec(),
+            streaming: true,
+        });
+        let http = profile_media_http_client(raw.clone(), Some(profile));
+        let url = "https://cdn.invalid/mms/sticker/exact?sig=synthetic";
+        let response = http.execute(HttpRequest::get(url)).await.unwrap();
+        assert_eq!(response.body, b"synthetic");
+        let mut response = http.execute_streaming(HttpRequest::get(url)).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut response.body, &mut bytes).unwrap();
+        assert_eq!(bytes, b"synthetic");
+        assert!(http.supports_streaming());
+        assert!(http.supports_upload_streaming());
+        for request in raw.requests.lock().unwrap().iter() {
+            assert_eq!(request.url, url);
+            assert_mobile_headers(request, None);
+        }
+    }
+    #[test]
+    fn web_http_profile_is_the_original_adapter_and_request_defaults_stay_exact() {
+        let raw: Arc<dyn HttpClient> = Arc::new(CaptureHttp {
+            requests: Mutex::new(Vec::new()),
+            download: Vec::new(),
+            streaming: true,
+        });
+        let http = profile_media_http_client(raw.clone(), None);
+        assert!(Arc::ptr_eq(&raw, &http));
+        let upload = build_upload_request("cdn.invalid", "/mms/image", "auth", "token", None);
+        assert_eq!(
+            upload.headers.get("Origin").map(String::as_str),
+            Some(WHATSAPP_WEB_ORIGIN)
+        );
+        assert!(!upload.headers.contains_key("User-Agent"));
+    }
+    #[tokio::test]
+    async fn profiled_download_uses_real_decryption_and_preserves_host_validation() {
+        for streaming in [false, true] {
+            let plaintext = b"mobile CDN fixture with real media integrity";
+            let encrypted = wacore::upload::encrypt_media_with_key(
+                plaintext,
+                MediaType::Sticker,
+                Some(&[73; 32]),
+            )
+            .unwrap();
+            let params = crate::download::DownloadParams::encrypted(
+                "/mms/sticker/exact",
+                &encrypted.media_key,
+                &encrypted.file_sha256,
+                &encrypted.file_enc_sha256,
+                plaintext.len() as u64,
+                MediaType::Sticker,
+            )
+            .unwrap();
+            let raw = Arc::new(CaptureHttp {
+                requests: Mutex::new(Vec::new()),
+                download: encrypted.data_to_upload,
+                streaming,
+            });
+            let downloader = crate::download::MediaDownloader::new(
+                raw.clone(),
+                Arc::new(crate::TokioRuntime),
+                wacore::download::MediaRoute::new(vec![wacore::download::MediaHost::new(
+                    "cdn.invalid",
+                )]),
+            )
+            .with_mobile_http_profile(
+                MobileMediaHttpProfile::native_mms("WhatsApp/synthetic-mobile A".into()).unwrap(),
+            );
+            let bytes = downloader
+                .download(&params, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(bytes, plaintext);
+            {
+                let requests = raw.requests.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                assert!(
+                    requests[0]
+                        .url
+                        .starts_with("https://cdn.invalid/mms/sticker/exact?")
+                );
+                assert_mobile_headers(&requests[0], None);
+            }
+            let mut unsafe_static = waproto::whatsapp::message::ImageMessage::default();
+            unsafe_static.static_url = Some("https://untrusted.invalid/image".into());
+            unsafe_static.file_sha256 = Some(vec![0; 32]);
+            assert!(
+                downloader
+                    .download(&unsafe_static, Default::default())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(raw.requests.lock().unwrap().len(), 1);
+        }
     }
 }

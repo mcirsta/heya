@@ -5,9 +5,9 @@
 //!
 //! Reference: WAWebHandleAdvDeviceNotificationUtils.decodeSignedKeyIndexBytes()
 
-use buffa::view::MessageView as _;
 use smallvec::SmallVec;
 use wacore_binary::{Jid, JidExt};
+use waproto::protobuf::view::MessageView as _;
 use waproto::whatsapp::ADVEncryptionType;
 
 use crate::libsignal::protocol::PublicKey;
@@ -104,7 +104,7 @@ pub enum AdvValidation {
 /// The account prefix follows the signed `ADVDeviceIdentity.device_type`; the
 /// device prefix follows `device_jid.is_hosted()`. Both signatures must verify
 /// with those exact prefixes, including mixed hosted-account/regular-device chains.
-/// An in-blob account key takes precedence over `account_identity_fallback`.
+/// An in-blob account key must match a known `account_identity_fallback`.
 /// Callers must supply the fetched device's JID, preserving its hosting identity.
 pub fn validate_adv_with_identity_key(
     device_identity_bytes: &[u8],
@@ -143,6 +143,12 @@ pub fn validate_adv_with_identity_key(
             None => return AdvValidation::NoAccountKey,
         },
     };
+    // A self-consistent certificate must not replace an already trusted primary.
+    if let Some(trusted) = account_identity_fallback
+        && account_key != trusted.as_slice()
+    {
+        return AdvValidation::Invalid;
+    }
     let (Ok(account_pub), Ok(device_pub)) = (
         PublicKey::from_djb_public_key_bytes(account_key),
         PublicKey::from_djb_public_key_bytes(fetched_identity_key),
@@ -180,12 +186,10 @@ pub struct DecodedKeyIndex {
     pub valid_indexes: Vec<u32>,
 }
 
-/// Decode signed key index bytes from a `key-index-list` element.
+/// Decode a key-index list without authenticating it.
 ///
-/// The bytes are an `ADVSignedKeyIndexList` protobuf whose `details` field
-/// contains a serialized `ADVKeyIndexList`. Signature verification is deferred
-/// (the notification arrives over a Noise-encrypted connection, so content is
-/// already authenticated).
+/// For diagnostics and fixtures only. Network device lists must go through
+/// [`verify_key_index_list`] against the account's trusted primary identity.
 pub fn decode_key_index_list(signed_bytes: &[u8]) -> Option<DecodedKeyIndex> {
     let signed = waproto::codec::adv_signed_key_index_list_decode(signed_bytes).ok()?;
     let details_bytes = signed.details.as_ref()?;
@@ -201,6 +205,39 @@ pub fn decode_key_index_list(signed_bytes: &[u8]) -> Option<DecodedKeyIndex> {
         current_index,
         valid_indexes: key_index.valid_indexes,
     })
+}
+
+/// Authenticate the device list against the trusted primary identity before decoding.
+/// WA Web `WAWebAdvKeyIndexSignatureVerify` signs `[6, 2] || details`.
+/// Ordinary lists ignore the envelope key; only the supplied trusted key can
+/// authenticate them. Hosted callers explicitly select the envelope key instead.
+pub fn verify_key_index_list(
+    signed_bytes: &[u8],
+    account_identity: &[u8; 32],
+) -> Option<DecodedKeyIndex> {
+    let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
+    let details = signed.details?;
+    let signature: &[u8; 64] = signed.account_signature?.try_into().ok()?;
+    let public = PublicKey::from_djb_public_key_bytes(account_identity).ok()?;
+    let mut message = AdvSigBuffer::with_capacity(2 + details.len());
+    message.extend_from_slice(&[6, 2]);
+    message.extend_from_slice(details);
+    if !public.verify_signature(&message, signature) {
+        return None;
+    }
+    decode_key_index_list(signed_bytes)
+}
+
+/// Verify the hosted USync branch with the envelope's account signature key.
+///
+/// WA Web `WAWebHandleAdvKeyIndexResultApi` selects this trust policy only
+/// when the returned device list contains `isHosted`. A valid result authorizes
+/// saving this account identity. Never use it as fallback for an ordinary list.
+pub fn verify_hosted_key_index_list(signed_bytes: &[u8]) -> Option<(DecodedKeyIndex, [u8; 32])> {
+    let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
+    let identity: [u8; 32] = signed.account_signature_key?.try_into().ok()?;
+    let decoded = verify_key_index_list(signed_bytes, &identity)?;
+    Some((decoded, identity))
 }
 
 /// Filter a device list using `valid_indexes` and `current_index` from an
@@ -250,10 +287,277 @@ pub fn is_key_index_valid(key_index: Option<u32>, decoded: &DecodedKeyIndex) -> 
 mod tests {
     use super::test_util::{ENCRYPTION_TYPES, TEST_PN, device_cases};
     use super::*;
-    use buffa::Message;
+    use waproto::protobuf::Message;
 
     fn dev(id: u16, key_index: Option<u32>) -> DeviceInfo {
         DeviceInfo::new(id, key_index)
+    }
+
+    #[test]
+    fn signed_key_index_list_rejects_tampering_missing_signature_and_foreign_primary() {
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let account = KeyPair::generate(&mut rng);
+        let foreign = KeyPair::generate(&mut rng);
+        let mut list = waproto::whatsapp::ADVKeyIndexList::default();
+        list.raw_id = Some(7);
+        list.timestamp = Some(42);
+        list.current_index = Some(2);
+        list.valid_indexes = vec![1, 2];
+        let details = list.encode_to_vec();
+        let signature = account
+            .private_key
+            .calculate_signature(&[&[6, 2], details.as_slice()].concat(), &mut rng)
+            .unwrap();
+        let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+        signed.details = Some(details);
+        signed.account_signature = Some(signature.to_vec());
+        assert_eq!(
+            verify_key_index_list(&signed.encode_to_vec(), &id32(&account))
+                .unwrap()
+                .valid_indexes,
+            vec![1, 2]
+        );
+        assert!(verify_key_index_list(&signed.encode_to_vec(), &id32(&foreign)).is_none());
+        // whatspec ae388092 / Web 2.3000.1052559453, verified bundle
+        // 33f068d88cd48d1bc584bc03a3f68aa9a2332fa698616c0975d4aa84d69f04d8:
+        // WAWebAdvKeyIndexSignatureVerify [730918,731530) verifies details and
+        // signature with its explicit key; the ordinary decoder [731532,733849)
+        // never compares accountSignatureKey. Metadata cannot veto valid trust.
+        signed.account_signature_key = Some(id32(&foreign).to_vec());
+        assert!(verify_key_index_list(&signed.encode_to_vec(), &id32(&account)).is_some());
+        assert!(verify_key_index_list(&signed.encode_to_vec(), &id32(&foreign)).is_none());
+        assert!(verify_hosted_key_index_list(&signed.encode_to_vec()).is_none());
+        signed.account_signature_key = None;
+        signed.details.as_mut().unwrap().push(0);
+        assert!(verify_key_index_list(&signed.encode_to_vec(), &id32(&account)).is_none());
+        signed.account_signature = None;
+        assert!(verify_key_index_list(&signed.encode_to_vec(), &id32(&account)).is_none());
+    }
+
+    #[test]
+    /// Hosted verification requires its key, signature and complete signed details.
+    fn hosted_key_index_requires_embedded_key_and_authenticated_complete_details() {
+        use crate::libsignal::protocol::KeyPair;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let account = KeyPair::generate(&mut rng);
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(7);
+        details.timestamp = Some(42);
+        details.current_index = Some(1);
+        details.valid_indexes = vec![1];
+        let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+        signed.details = Some(details.encode_to_vec());
+        signed.account_signature_key = Some(account.public_key.public_key_bytes().to_vec());
+        let sign = |signed: &mut waproto::whatsapp::ADVSignedKeyIndexList| {
+            signed.account_signature = Some(
+                account
+                    .private_key
+                    .calculate_signature(
+                        &[&[6, 2], signed.details.as_deref().unwrap()].concat(),
+                        &mut rand::make_rng::<rand::rngs::StdRng>(),
+                    )
+                    .unwrap()
+                    .to_vec(),
+            );
+        };
+        sign(&mut signed);
+        let (_, key) = verify_hosted_key_index_list(&signed.encode_to_vec()).unwrap();
+        assert_eq!(key.as_slice(), account.public_key.public_key_bytes());
+        let valid = signed.clone();
+        for missing in [None, Some(vec![]), Some(vec![1; 31]), Some(vec![1; 33])] {
+            signed = valid.clone();
+            signed.account_signature_key = missing;
+            assert!(verify_hosted_key_index_list(&signed.encode_to_vec()).is_none());
+        }
+        signed = valid.clone();
+        signed.account_signature.as_mut().unwrap()[0] ^= 1;
+        assert!(verify_hosted_key_index_list(&signed.encode_to_vec()).is_none());
+        signed = valid.clone();
+        signed.account_signature = None;
+        assert!(verify_hosted_key_index_list(&signed.encode_to_vec()).is_none());
+        for no_timestamp in [true, false] {
+            let mut incomplete = details.clone();
+            if no_timestamp {
+                incomplete.timestamp = None;
+            } else {
+                incomplete.raw_id = None;
+            }
+            signed = valid.clone();
+            signed.details = Some(incomplete.encode_to_vec());
+            sign(&mut signed);
+            assert!(verify_hosted_key_index_list(&signed.encode_to_vec()).is_none());
+        }
+        assert!(verify_hosted_key_index_list(&[255]).is_none());
+    }
+
+    #[test]
+    fn signed_key_index_envelopes_preserve_wire_and_signature_semantics() {
+        use waproto::protobuf::encoding::{put_bytes_field, put_varint};
+        use waproto::whatsapp::{ADVKeyIndexList, ADVSignedKeyIndexListView};
+
+        fn field(out: &mut Vec<u8>, number: u32, value: &[u8]) {
+            put_bytes_field(number, value, out);
+        }
+
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let account = KeyPair::generate(&mut rng);
+        let foreign = KeyPair::generate(&mut rng);
+        let account_key = id32(&account);
+        let foreign_key = id32(&foreign);
+        let mut list = ADVKeyIndexList::default();
+        list.raw_id = Some(7);
+        list.timestamp = Some(42);
+        list.current_index = Some(2);
+        list.valid_indexes = vec![1, 2];
+        let first = list.encode_to_vec();
+        list.raw_id = Some(9);
+        let second = list.encode_to_vec();
+        let sign = |details: &[u8]| {
+            account
+                .private_key
+                .calculate_signature(
+                    &[&[6, 2], details].concat(),
+                    &mut rand::make_rng::<rand::rngs::StdRng>(),
+                )
+                .unwrap()
+                .to_vec()
+        };
+        let first_signature = sign(&first);
+        let second_signature = sign(&second);
+
+        let mut cases: Vec<(Vec<u8>, Option<u32>, Option<u32>)> = Vec::new();
+        let mut canonical = Vec::new();
+        field(&mut canonical, 1, &first);
+        field(&mut canonical, 2, &first_signature);
+        field(&mut canonical, 3, &account_key);
+        cases.push((canonical.clone(), Some(7), Some(7)));
+
+        let mut duplicate_details = canonical.clone();
+        field(&mut duplicate_details, 1, &second);
+        field(&mut duplicate_details, 2, &second_signature);
+        cases.push((duplicate_details.clone(), Some(9), Some(9)));
+        field(&mut duplicate_details, 1, &first);
+        cases.push((duplicate_details, None, None));
+
+        let mut duplicate_key = canonical.clone();
+        field(&mut duplicate_key, 3, &foreign_key);
+        cases.push((duplicate_key.clone(), Some(7), None));
+        field(&mut duplicate_key, 3, &account_key);
+        cases.push((duplicate_key, Some(7), Some(7)));
+
+        let mut unknown = canonical.clone();
+        put_varint(100 << 3, &mut unknown);
+        put_varint(123, &mut unknown);
+        cases.push((unknown, Some(7), Some(7)));
+
+        let mut invalid_wire = canonical.clone();
+        put_varint(1 << 3, &mut invalid_wire);
+        put_varint(7, &mut invalid_wire);
+        cases.push((invalid_wire, None, None));
+        let mut truncated = canonical.clone();
+        truncated.extend_from_slice(&[0x0a, 0x80]);
+        cases.push((truncated, None, None));
+        let mut empty_details = canonical.clone();
+        field(&mut empty_details, 1, &[]);
+        cases.push((empty_details, None, None));
+
+        let mut overlong_tag = vec![0x8a, 0];
+        put_varint(first.len() as u64, &mut overlong_tag);
+        overlong_tag.extend_from_slice(&first);
+        field(&mut overlong_tag, 2, &first_signature);
+        field(&mut overlong_tag, 3, &account_key);
+        cases.push((overlong_tag, Some(7), Some(7)));
+
+        let mut modified_details = first.clone();
+        put_varint(100 << 3, &mut modified_details);
+        put_varint(1, &mut modified_details);
+        let mut signed_different_bytes = Vec::new();
+        field(&mut signed_different_bytes, 1, &modified_details);
+        field(&mut signed_different_bytes, 2, &first_signature);
+        field(&mut signed_different_bytes, 3, &account_key);
+        cases.push((signed_different_bytes, None, None));
+        let mut signed_exact_bytes = Vec::new();
+        field(&mut signed_exact_bytes, 1, &modified_details);
+        field(&mut signed_exact_bytes, 2, &sign(&modified_details));
+        field(&mut signed_exact_bytes, 3, &account_key);
+        cases.push((signed_exact_bytes, Some(7), Some(7)));
+
+        for (wire, ordinary, hosted) in cases {
+            let view = ADVSignedKeyIndexListView::decode_view(&wire);
+            let owned = waproto::codec::adv_signed_key_index_list_decode(&wire);
+            assert_eq!(
+                view.as_ref().err(),
+                owned.as_ref().err(),
+                "wire={wire:02x?}"
+            );
+            if let (Ok(view), Ok(owned)) = (view, owned) {
+                assert_eq!(view.details, owned.details.as_deref());
+                assert_eq!(view.account_signature, owned.account_signature.as_deref());
+                assert_eq!(
+                    view.account_signature_key,
+                    owned.account_signature_key.as_deref()
+                );
+            }
+            let actual = verify_key_index_list(&wire, &account_key);
+            assert_eq!(
+                actual.as_ref().map(|value| value.raw_id),
+                ordinary,
+                "wire={wire:02x?}"
+            );
+            if let Some(value) = actual {
+                assert_eq!((value.timestamp, value.current_index), (42, 2));
+                assert_eq!(value.valid_indexes, [1, 2]);
+            }
+            let actual_hosted = verify_hosted_key_index_list(&wire);
+            assert_eq!(
+                actual_hosted.as_ref().map(|(value, _)| value.raw_id),
+                hosted
+            );
+            if let Some((_, key)) = actual_hosted {
+                assert_eq!(key, account_key);
+            }
+        }
+    }
+
+    #[test]
+    fn signed_key_index_owned_and_view_apply_the_same_decode_limits() {
+        use waproto::protobuf::{DecodeOptions, encoding::put_varint};
+        use waproto::whatsapp::{ADVSignedKeyIndexList, ADVSignedKeyIndexListView};
+
+        let mut wire = vec![0x0a, 0];
+        for _ in 0..3 {
+            put_varint(100 << 3, &mut wire);
+            put_varint(1, &mut wire);
+        }
+        for limit in [0, 1, 2, 3, 4] {
+            let options = DecodeOptions::new().with_unknown_field_limit(limit);
+            let owned = options.decode_from_slice::<ADVSignedKeyIndexList>(&wire);
+            let view = options.decode_view::<ADVSignedKeyIndexListView<'_>>(&wire);
+            assert_eq!(owned.as_ref().err(), view.as_ref().err(), "limit={limit}");
+            assert_eq!(owned.is_ok(), limit >= 3);
+        }
+        for limit in [0, wire.len() - 1, wire.len(), wire.len() + 1] {
+            let options = DecodeOptions::new().with_max_message_size(limit);
+            let owned = options.decode_from_slice::<ADVSignedKeyIndexList>(&wire);
+            let view = options.decode_view::<ADVSignedKeyIndexListView<'_>>(&wire);
+            assert_eq!(owned.as_ref().err(), view.as_ref().err(), "limit={limit}");
+            assert_eq!(owned.is_ok(), limit >= wire.len());
+        }
+        let group = [0x0a, 0, 0xa3, 0x06, 0x08, 1, 0xa4, 0x06];
+        for limit in [0, 1, 2] {
+            let options = DecodeOptions::new().with_recursion_limit(limit);
+            let owned = options.decode_from_slice::<ADVSignedKeyIndexList>(&group);
+            let view = options.decode_view::<ADVSignedKeyIndexListView<'_>>(&group);
+            assert_eq!(owned.as_ref().err(), view.as_ref().err(), "limit={limit}");
+            if limit == 0 {
+                assert_eq!(
+                    owned,
+                    Err(waproto::protobuf::DecodeError::RecursionLimitExceeded)
+                );
+            } else {
+                assert!(owned.is_ok(), "limit={limit}");
+            }
+        }
     }
 
     #[test]
@@ -361,7 +665,7 @@ mod tests {
 
     #[test]
     fn decode_roundtrip() {
-        use buffa::Message;
+        use waproto::protobuf::Message;
 
         let key_index = {
             let mut proto_ = waproto::whatsapp::ADVKeyIndexList::default();
@@ -439,7 +743,7 @@ mod tests {
     }
 
     fn id32(kp: &KeyPair) -> [u8; 32] {
-        kp.public_key.public_key_bytes().try_into().unwrap()
+        *kp.public_key.public_key_bytes()
     }
 
     #[test]
@@ -793,10 +1097,9 @@ mod tests {
         );
     }
 
-    // The in-blob key takes precedence over the fallback (WA Web `|| t`): a valid
-    // full blob still verifies even if an unrelated fallback is passed.
+    // A valid certificate signed by another account cannot replace local trust.
     #[test]
-    fn adv_chain_in_blob_key_takes_precedence_over_fallback() {
+    fn adv_chain_rejects_in_blob_key_that_conflicts_with_trusted_account() {
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
         let account = KeyPair::generate(&mut rng);
         let device = KeyPair::generate(&mut rng);
@@ -809,7 +1112,7 @@ mod tests {
                 Some(&id32(&unrelated)),
                 &Jid::pn_device(TEST_PN, 1)
             ),
-            AdvValidation::Valid
+            AdvValidation::Invalid
         );
     }
 }

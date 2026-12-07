@@ -1,5 +1,4 @@
 use crate::handshake::{NoiseCipher, NoiseError};
-use crate::libsignal::crypto::GcmInPlaceBuffer;
 use crate::net::Transport;
 use crate::runtime::{AbortHandle, Runtime};
 use crate::socket::error::{EncryptSendError, Result, SocketError};
@@ -10,38 +9,8 @@ use std::sync::{Arc, Mutex};
 
 pub const INLINE_ENCRYPT_THRESHOLD: usize = 16 * 1024;
 
-/// AES-GCM tag length. A frame's wire size is a fixed function of its plaintext
-/// length, which is what lets the length prefix be written before the ciphertext
-/// exists.
-pub const TAG_LEN: usize = 16;
-
-/// The region of the batch buffer one frame's ciphertext occupies, exposed to
-/// AES-GCM as if it were a buffer of its own.
-pub struct FrameBody<'a> {
-    pub out: &'a mut BytesMut,
-    /// Offset in `out` where this frame's ciphertext starts, i.e. just past its
-    /// length prefix. Held as an offset rather than a slice so the AEAD can grow
-    /// the buffer by the tag through the same view.
-    pub base: usize,
-}
-
-impl GcmInPlaceBuffer for FrameBody<'_> {
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.out[self.base..]
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.out[self.base..]
-    }
-
-    fn resize(&mut self, new_len: usize, value: u8) {
-        self.out.resize(self.base + new_len, value);
-    }
-
-    fn truncate(&mut self, len: usize) {
-        self.out.truncate(self.base + len);
-    }
-}
+use super::frame_encoder::{self, FrameEncoder};
+pub use super::frame_encoder::{FrameBody, TAG_LEN};
 
 /// Ceilings on one batched write. They bound how much is buffered before the
 /// first frame reaches the socket; the batch never waits for work, so these
@@ -123,6 +92,16 @@ impl std::error::Error for SharedSendFailure {
 /// Per-frame ownership transferred to the socket job, not to its waiter.
 /// Implementations can release an unsent/failed reservation in `Drop`.
 pub trait SendObserver: crate::sync_marker::MaybeSendSync {
+    /// Reject this frame before the writer consumes a nonce.
+    fn should_discard(&self) -> bool {
+        false
+    }
+
+    /// Flush through this frame before evaluating any later observer.
+    fn flush_after(&self) -> bool {
+        false
+    }
+
     /// Called immediately before the frame's transport write begins.
     fn sending(&self);
     /// Called after that write succeeds, even if the caller was cancelled.
@@ -238,7 +217,6 @@ impl NoiseSocket {
         read_key: NoiseCipher,
         observers: SendObservers,
     ) -> Self {
-        let write_key = Arc::new(write_key);
         let read_key = Arc::new(read_key);
 
         // Small buffer matched to typical steady-state throughput; the sender
@@ -246,14 +224,13 @@ impl NoiseSocket {
         // WebSocket stall will backpressure producers here rather than queue.
         let (send_job_tx, send_job_rx) = async_channel::bounded::<ObservedSendJob>(8);
 
-        // Spawn the dedicated sender task
+        // Create the encoder first so the future reserves no extra space for the moved key.
         let transport_clone = transport.clone();
-        let write_key_clone = write_key.clone();
         let rt_clone = runtime.clone();
         let sender_task_handle = runtime.spawn(Box::pin(Self::sender_task(
             rt_clone,
             transport_clone,
-            write_key_clone,
+            FrameEncoder::new(write_key),
             send_job_rx,
             observers,
         )));
@@ -272,12 +249,11 @@ impl NoiseSocket {
     async fn sender_task(
         runtime: Arc<dyn Runtime>,
         transport: Arc<dyn Transport>,
-        write_key: Arc<NoiseCipher>,
+        mut encoder: FrameEncoder,
         send_job_rx: async_channel::Receiver<ObservedSendJob>,
         observers: SendObservers,
     ) {
         let SendObservers { stats, sent_frames } = observers;
-        let mut write_counter: u32 = 0;
         // BytesMut: split().freeze() yields a zero-copy Bytes while retaining
         // the underlying allocation for the next frame.
         let mut out_buf = BytesMut::with_capacity(OUT_BUF_IDLE_CAPACITY);
@@ -291,7 +267,6 @@ impl NoiseSocket {
         // (the peer's read counter would desync). Both outcomes are unrecoverable
         // in-band, so the whole sender goes out of service and the connection
         // must be re-established with a fresh handshake key.
-        let mut poisoned = false;
         // Reused across batches: one allocation for the life of the connection
         // instead of one per batch.
         let mut waiters: Vec<SendWaiter> = Vec::new();
@@ -316,7 +291,7 @@ impl NoiseSocket {
             };
 
             // Poison check before touching any frame in this batch.
-            if poisoned {
+            if encoder.is_poisoned() {
                 let _ = first_job
                     .job
                     .response_tx
@@ -328,11 +303,8 @@ impl NoiseSocket {
             observed.clear();
             out_buf.clear();
 
-            let mut batch_wire_len = 0usize;
-            let mut encrypt_failure: Option<(oneshot::Sender<SendResult>, EncryptSendError)> = None;
-
             let mut job = first_job;
-            loop {
+            let encrypt_failure = loop {
                 let ObservedSendJob {
                     job:
                         SendJob {
@@ -341,41 +313,45 @@ impl NoiseSocket {
                         },
                     observer,
                 } = job;
-                // Cloned before the plaintext is consumed, dropped again if the
-                // frame never makes it into the buffer.
-                let to_observe = match sent_frames.as_deref() {
-                    Some(tap) if tap.enabled() => Some(plaintext.clone()),
-                    _ => None,
-                };
-                match Self::encrypt_frame_into(
-                    &runtime,
-                    &write_key,
-                    &mut write_counter,
-                    plaintext,
-                    &mut out_buf,
-                )
-                .await
+                if observer
+                    .as_ref()
+                    .is_some_and(|observer| observer.should_discard())
                 {
-                    Ok(wire_len) => {
-                        batch_wire_len += wire_len;
-                        waiters.push((response_tx, wire_len, observer));
-                        if let Some(plaintext) = to_observe {
-                            observed.push(plaintext);
+                    let _ = response_tx.send(Err(EncryptSendError::cancelled()));
+                } else {
+                    // Cloned before the plaintext is consumed, dropped again if the
+                    // frame never makes it into the buffer.
+                    let to_observe = match sent_frames.as_deref() {
+                        Some(tap) if tap.enabled() => Some(plaintext.clone()),
+                        _ => None,
+                    };
+                    match Self::encrypt_next_frame(&runtime, &mut encoder, plaintext, &mut out_buf)
+                        .await
+                    {
+                        Ok(wire_len) => {
+                            let flush_after = observer.as_ref().is_some_and(|o| o.flush_after());
+                            waiters.push((response_tx, wire_len, observer));
+                            if let Some(plaintext) = to_observe {
+                                observed.push(plaintext);
+                            }
+                            if flush_after {
+                                break None;
+                            }
                         }
-                    }
-                    Err(err) => {
-                        // The failing frame wrote nothing into `out_buf`, so
-                        // any earlier frames in the batch are intact and can
-                        // still be sent. Stop packing more work in, deliver
-                        // the error to this caller, and flush what we have.
-                        encrypt_failure = Some((response_tx, err));
-                        break;
+                        Err(err) => {
+                            // The failing frame wrote nothing into `out_buf`, so
+                            // any earlier frames in the batch are intact and can
+                            // still be sent. Stop packing more work in, deliver
+                            // the error to this caller, and flush what we have.
+                            break Some((response_tx, err));
+                        }
                     }
                 }
 
                 // Batch ceiling: flush now rather than growing indefinitely.
+                let batch_wire_len = out_buf.len();
                 if waiters.len() >= MAX_BATCH_FRAMES || batch_wire_len >= MAX_BATCH_WIRE_BYTES {
-                    break;
+                    break None;
                 }
 
                 // Opportunistically drain any frames that arrived while we were
@@ -390,21 +366,25 @@ impl NoiseSocket {
                             && batch_wire_len + estimated_wire > MAX_BATCH_WIRE_BYTES
                         {
                             carry_over = Some(next);
-                            break;
+                            break None;
                         }
                         job = next;
                     }
-                    Err(_) => break,
+                    Err(_) => break None,
                 }
-            }
+            };
 
             // Flush the batch to the transport.
-            let transport_result = if !out_buf.is_empty() {
+            let batch_wire_len = out_buf.len();
+            let transport_result = if batch_wire_len != 0 {
                 // split().freeze() yields an immutable Bytes over the packed
                 // frames without copying, leaving `out_buf` empty with its
                 // capacity intact for the next batch.
                 let payload = out_buf.split().freeze();
                 if let Some(stats) = &stats {
+                    #[cfg(feature = "instance-clock")]
+                    stats.arm_dead_socket_deadline_with(|| runtime.monotonic_time());
+                    #[cfg(not(feature = "instance-clock"))]
                     stats.arm_dead_socket_deadline();
                 }
                 for (_, _, observer) in &waiters {
@@ -421,6 +401,9 @@ impl NoiseSocket {
                 Ok(()) => {
                     if let Some(stats) = &stats {
                         for (_, wire_len, _) in &waiters {
+                            #[cfg(feature = "instance-clock")]
+                            stats.record_frame_sent_with(*wire_len, || runtime.monotonic_time());
+                            #[cfg(not(feature = "instance-clock"))]
                             stats.record_frame_sent(*wire_len);
                         }
                     }
@@ -445,7 +428,7 @@ impl NoiseSocket {
                     // One write failed; mark the sender poisoned so later
                     // jobs on this connection are rejected promptly without
                     // risking nonce reuse or counter desync.
-                    poisoned = true;
+                    encoder.poison();
                     transport.disconnect().await;
                     let err = EncryptSendError::transport(e);
                     if waiters.len() == 1 {
@@ -492,45 +475,36 @@ impl NoiseSocket {
         if counter == u32::MAX {
             return Err(EncryptSendError::crypto(NoiseError::CounterExhausted));
         }
-        let before = out_buf.len();
-
         if plaintext.len() <= INLINE_ENCRYPT_THRESHOLD {
-            let body_len = plaintext.len() + TAG_LEN;
-            if let Err(e) = crate::framing::append_frame_header_into(body_len, None, out_buf) {
-                return Err(EncryptSendError::framing(e));
-            }
-            let base = out_buf.len();
-            out_buf.extend_from_slice(&plaintext);
-            if let Err(e) = write_key
-                .encrypt_in_place_with_counter(counter, &mut FrameBody { out: out_buf, base })
-            {
-                out_buf.truncate(before);
-                return Err(EncryptSendError::crypto(e));
-            }
-            if out_buf.len() - base != body_len {
-                out_buf.truncate(before);
-                return Err(EncryptSendError::crypto(NoiseError::Encrypt(
-                    crate::libsignal::crypto::CryptoProviderError::BackendFailed,
-                )));
-            }
-            *write_counter = counter + 1;
-            Ok(out_buf.len() - before)
+            frame_encoder::encode_inline(write_key, write_counter, &plaintext, out_buf)
         } else {
             let write_key = write_key.clone();
-            let encrypt_result = crate::runtime::blocking(&**runtime, move || {
+            let ciphertext = crate::runtime::blocking(&**runtime, move || {
                 write_key.encrypt_with_counter(counter, &plaintext)
             })
-            .await;
-            let ciphertext = match encrypt_result {
-                Ok(c) => c,
-                Err(e) => return Err(EncryptSendError::crypto(e)),
-            };
+            .await
+            .map_err(EncryptSendError::crypto)?;
+            frame_encoder::append_ciphertext(write_counter, &ciphertext, out_buf)
+        }
+    }
 
-            if let Err(e) = crate::framing::append_frame_into(&ciphertext, None, out_buf) {
-                return Err(EncryptSendError::framing(e));
-            }
-            *write_counter = counter + 1;
-            Ok(out_buf.len() - before)
+    async fn encrypt_next_frame(
+        runtime: &Arc<dyn Runtime>,
+        encoder: &mut FrameEncoder,
+        plaintext: bytes::Bytes,
+        out: &mut BytesMut,
+    ) -> std::result::Result<usize, EncryptSendError> {
+        if plaintext.len() <= INLINE_ENCRYPT_THRESHOLD {
+            encoder.encode_into(&plaintext, out)
+        } else {
+            encoder.check_ready()?;
+            let (key, counter) = encoder.encryption_inputs();
+            let ciphertext = crate::runtime::blocking(&**runtime, move || {
+                key.encrypt_with_counter(counter, &plaintext)
+            })
+            .await
+            .map_err(EncryptSendError::crypto)?;
+            encoder.append_ciphertext(&ciphertext, out)
         }
     }
 
@@ -637,7 +611,10 @@ mod tests {
     struct DummyTransport;
     #[async_trait]
     impl Transport for DummyTransport {
-        async fn send(&self, _data: bytes::Bytes) -> std::result::Result<(), anyhow::Error> {
+        async fn send(
+            &self,
+            _data: bytes::Bytes,
+        ) -> std::result::Result<(), crate::net::TransportError> {
             Ok(())
         }
         async fn disconnect(&self) {}
@@ -685,5 +662,80 @@ mod tests {
             err,
             SocketError::Cipher(NoiseError::CounterExhausted)
         ));
+    }
+    #[tokio::test]
+    async fn flush_boundary_invalidates_a_later_frame_before_encryption() {
+        use crate::socket::error::EncryptSendErrorKind;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Cancel(Arc<AtomicBool>);
+        impl SendObserver for Cancel {
+            fn flush_after(&self) -> bool {
+                true
+            }
+            fn sending(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn sent(&self) {}
+        }
+
+        struct Repair(Arc<AtomicBool>);
+        impl SendObserver for Repair {
+            fn should_discard(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            fn sending(&self) {}
+            fn sent(&self) {}
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = async_channel::bounded(3);
+        let mut outcomes = Vec::new();
+        for observer in [
+            Some(Box::new(Cancel(Arc::clone(&cancelled))) as Box<dyn SendObserver>),
+            Some(Box::new(Repair(cancelled)) as Box<dyn SendObserver>),
+            None,
+        ] {
+            let (response_tx, response_rx) = oneshot::channel();
+            sender
+                .try_send(ObservedSendJob {
+                    job: SendJob {
+                        plaintext: bytes::Bytes::from_static(b"payload"),
+                        response_tx,
+                    },
+                    observer,
+                })
+                .ok()
+                .unwrap();
+            outcomes.push(response_rx);
+        }
+        drop(sender);
+        NoiseSocket::sender_task(
+            Arc::new(TestRuntime),
+            Arc::new(DummyTransport),
+            FrameEncoder::new(NoiseCipher::new(&[0; 32]).unwrap()),
+            receiver,
+            SendObservers::default(),
+        )
+        .await;
+        let [cancel, repair, next] = <[_; 3]>::try_from(outcomes).unwrap();
+        NoiseSocket::await_send(cancel).await.unwrap();
+        assert!(matches!(
+            NoiseSocket::await_send(repair).await.unwrap_err().kind(),
+            EncryptSendErrorKind::Cancelled
+        ));
+        NoiseSocket::await_send(next).await.unwrap();
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
+    #[test]
+    fn sender_future_stays_within_baseline_budget() {
+        use std::mem::size_of;
+        fn bytes<F, A, B, C, D, E>(_: impl FnOnce(A, B, C, D, E) -> F) -> usize {
+            size_of::<F>()
+        }
+        let bytes = bytes(NoiseSocket::sender_task);
+        // Measured test-build baseline on x86_64 with nightly-2026-06-16.
+        assert!(bytes <= 736, "sender future grew to {bytes} bytes");
     }
 }

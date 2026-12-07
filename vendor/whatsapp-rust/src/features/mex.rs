@@ -13,9 +13,9 @@
 //! use whatsapp_rust::{Client, MexError, mex_operation,
 //!     wacore::iq::mex_operations::join_newsletter};
 //! # async fn join(client: &Client) -> Result<(), MexError> {
-//! let request = mex_operation!(join_newsletter).request(join_newsletter::Variables {
-//!     newsletter_id: Some("123456789@newsletter".into()),
-//! });
+//! let mut variables = join_newsletter::Variables::default();
+//! variables.newsletter_id = Some("123456789@newsletter".into());
+//! let request = mex_operation!(join_newsletter).request(variables);
 //! let response = client.mex().execute(request).await?;
 //! // Parse response.data in the domain layer, not a generated output mirror.
 //! # Ok(())
@@ -36,13 +36,13 @@
 //! ```compile_fail
 //! # async fn removed(client: &whatsapp_rust::Client) {
 //! use whatsapp_rust::{mex_operation, wacore::iq::mex_operations::get_username};
-//! client.mex().query(mex_operation!(get_username).request(get_username::Variables {})).await;
+//! client.mex().query(mex_operation!(get_username).request(get_username::Variables::default())).await;
 //! # }
 //! ```
 //! ```compile_fail
 //! # async fn removed(client: &whatsapp_rust::Client) {
 //! use whatsapp_rust::{mex_operation, wacore::iq::mex_operations::get_username};
-//! client.mex().mutate(mex_operation!(get_username).request(get_username::Variables {})).await;
+//! client.mex().mutate(mex_operation!(get_username).request(get_username::Variables::default())).await;
 //! # }
 //! ```
 //! ```compile_fail
@@ -69,7 +69,7 @@ pub use wacore::iq::mex::{
 pub use wacore::iq::mex_operations::fetch_reachout_timelock::Xwa2FetchAccountReachoutTimelock as ReachoutTimelock;
 
 /// Error types for MEX operations.
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum MexError {
     /// Payload missing or otherwise malformed in a way that has no underlying
@@ -94,6 +94,13 @@ pub enum MexError {
 
     #[error("JSON error")]
     Json(#[from] serde_json::Error),
+}
+
+impl std::fmt::Debug for MexError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// A persisted MEX operation and its associated variables type.
@@ -159,16 +166,16 @@ impl<V> MexOperation<V> {
 /// ```
 /// use whatsapp_rust::{mex_operation, wacore::iq::mex_operations::join_newsletter};
 /// let op = mex_operation!(join_newsletter);
-/// let request = op.request(join_newsletter::Variables {
-///     newsletter_id: Some("123456789@newsletter".into()),
-/// });
+/// let mut variables = join_newsletter::Variables::default();
+/// variables.newsletter_id = Some("123456789@newsletter".into());
+/// let request = op.request(variables);
 /// assert_eq!(request.doc().id, join_newsletter::DOC_ID);
 /// ```
 ///
 /// Unrelated variables do not compile (use `raw_request` deliberately instead):
 /// ```compile_fail
 /// use whatsapp_rust::{mex_operation, wacore::iq::mex_operations::{join_newsletter, get_username}};
-/// mex_operation!(join_newsletter).request(get_username::Variables {});
+/// mex_operation!(join_newsletter).request(get_username::Variables::default());
 /// ```
 #[macro_export]
 macro_rules! mex_operation {
@@ -193,7 +200,7 @@ macro_rules! mex_operation {
 /// Metadata cannot be overwritten independently after construction:
 /// ```compile_fail
 /// use whatsapp_rust::{mex_operation, wacore::iq::mex_operations::join_newsletter};
-/// let mut request = mex_operation!(join_newsletter).request(join_newsletter::Variables { newsletter_id: None });
+/// let mut request = mex_operation!(join_newsletter).request(join_newsletter::Variables::default());
 /// request.doc.id = "another operation";
 /// ```
 #[derive(Debug, Clone)]
@@ -247,9 +254,15 @@ impl<V: Serialize> MexRequest<V> {
 // Internal construction sugar for domain callers. The comma form
 // deliberately uses raw variables. Public callers use mex_operation! instead.
 macro_rules! mex_request {
-    ($op:path { $($body:tt)* }) => {{
+    ($op:path {}) => {{
         use $op as __mex_op;
-        $crate::mex_operation!($op).request(__mex_op::Variables { $($body)* })
+        $crate::mex_operation!($op).request(__mex_op::Variables::default())
+    }};
+    ($op:path { $($field:ident: $value:expr),+ $(,)? }) => {{
+        use $op as __mex_op;
+        let mut variables = __mex_op::Variables::default();
+        $(variables.$field = $value;)*
+        $crate::mex_operation!($op).request(variables)
     }};
     ($op:path, $vars:expr $(,)?) => {{
         $crate::mex_operation!($op).raw_request($vars)
@@ -414,8 +427,10 @@ impl<'a> Mex<'a> {
     ) -> Result<NewChatMessageCapping, MexError> {
         let response = self
             .execute(mex_request!(fetch_new_chat_message_capping_info {
-                input: Some(fetch_new_chat_message_capping_info::Input {
-                    r#type: Some(NEW_CHAT_THREAD_CAPPING_TYPE.to_string()),
+                input: Some({
+                    let mut value = fetch_new_chat_message_capping_info::Input::default();
+                    value.r#type = Some(NEW_CHAT_THREAD_CAPPING_TYPE.to_string());
+                    value
                 }),
             }))
             .await?;
@@ -453,7 +468,8 @@ impl<'a> Mex<'a> {
 
 fn classify_iq_error(source: IqError) -> MexError {
     if let IqError::ParseError(err) = &source
-        && let Some(fatal) = err.downcast_ref::<MexFatalError>()
+        && let Some(fatal) = crate::ErrorChainExt::sources(err.as_ref())
+            .find_map(|cause| cause.downcast_ref::<MexFatalError>())
     {
         return MexError::GraphQl {
             code: fatal.code,
@@ -551,6 +567,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorChainExt;
     use serde_json::json;
 
     #[tokio::test]
@@ -563,8 +580,10 @@ mod tests {
         let task = {
             let client = Arc::clone(&client);
             tokio::spawn(async move {
-                let request = crate::mex_operation!(op).request(op::Variables {
-                    newsletter_id: Some("123456789@newsletter".into()),
+                let request = crate::mex_operation!(op).request({
+                    let mut value = op::Variables::default();
+                    value.newsletter_id = Some("123456789@newsletter".into());
+                    value
                 });
                 client.mex().execute(request).await
             })
@@ -611,10 +630,11 @@ mod tests {
             tokio::spawn(async move {
                 client
                     .mex()
-                    .execute(crate::mex_operation!(op).request(op::Variables {
-                        group_id: Some("123456789@g.us".into()),
-                        query_context: Some("INTERACTIVE".into()),
-                        sub_group_hint_id: None,
+                    .execute(crate::mex_operation!(op).request({
+                        let mut value = op::Variables::default();
+                        value.group_id = Some("123456789@g.us".into());
+                        value.query_context = Some("INTERACTIVE".into());
+                        value
                     }))
                     .await
             })
@@ -683,9 +703,8 @@ mod tests {
                             matches!(error, MexError::GraphQl { code: actual, .. } if actual == code)
                         );
                         let fatal = iq
-                            .source()
-                            .unwrap()
-                            .downcast_ref::<MexFatalError>()
+                            .sources()
+                            .find_map(|cause| cause.downcast_ref::<MexFatalError>())
                             .unwrap();
                         assert_eq!(fatal.query, get_username::NAME);
                         assert_eq!(fatal.code, code);
@@ -708,7 +727,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
         let spec = MexQuerySpec::new(
             crate::mex_operation!(get_username).doc(),
-            &get_username::Variables {},
+            &get_username::Variables::default(),
         )
         .unwrap();
         for (payload, graphql) in [
@@ -723,7 +742,7 @@ mod tests {
                 .children([NodeBuilder::new("result").bytes(payload.to_vec()).build()])
                 .build();
             let parse = spec.parse_response(&node.as_node_ref()).unwrap_err();
-            let error = classify_iq_error(IqError::ParseError(parse));
+            let error = classify_iq_error(IqError::ParseError(parse.into()));
             let iq = error.source().unwrap().downcast_ref::<IqError>().unwrap();
             let IqError::ParseError(inner) = iq else {
                 panic!("parse source")
@@ -731,14 +750,24 @@ mod tests {
             if graphql {
                 assert!(matches!(error, MexError::GraphQl { code: 404, .. }));
                 assert_eq!(
-                    inner.downcast_ref::<MexFatalError>().unwrap().query,
+                    inner
+                        .as_ref()
+                        .sources()
+                        .find_map(|cause| cause.downcast_ref::<MexFatalError>())
+                        .unwrap()
+                        .query,
                     get_username::NAME
                 );
-                assert!(iq.source().unwrap().is::<MexFatalError>());
+                assert!(iq.sources().any(|cause| cause.is::<MexFatalError>()));
             } else {
                 assert!(matches!(error, MexError::Request(_)));
-                assert!(inner.downcast_ref::<serde_json::Error>().is_some());
-                assert!(iq.source().unwrap().is::<serde_json::Error>());
+                assert!(
+                    inner
+                        .as_ref()
+                        .sources()
+                        .any(|cause| cause.is::<serde_json::Error>())
+                );
+                assert!(iq.sources().any(|cause| cause.is::<serde_json::Error>()));
             }
         }
         let error: MexError = serde_json::from_str::<serde_json::Value>("invalid-json")
@@ -926,8 +955,10 @@ mod tests {
     #[test]
     fn new_chat_capping_request_carries_the_thread_type() {
         let request = mex_request!(fetch_new_chat_message_capping_info {
-            input: Some(fetch_new_chat_message_capping_info::Input {
-                r#type: Some(NEW_CHAT_THREAD_CAPPING_TYPE.to_string()),
+            input: Some({
+                let mut value = fetch_new_chat_message_capping_info::Input::default();
+                value.r#type = Some(NEW_CHAT_THREAD_CAPPING_TYPE.to_string());
+                value
             }),
         });
 

@@ -106,10 +106,18 @@ pub fn is_tc_token_expired_with_at(token_timestamp: i64, config: &TcTokenConfig,
 
 /// Check if a sender-side timestamp has expired using sender-specific timing.
 pub fn is_sender_tc_token_expired(sender_timestamp: i64, config: &TcTokenConfig) -> bool {
+    is_sender_tc_token_expired_at(sender_timestamp, config, unix_now())
+}
+
+pub fn is_sender_tc_token_expired_at(
+    sender_timestamp: i64,
+    config: &TcTokenConfig,
+    now: i64,
+) -> bool {
     let cfg = config.clamped();
     is_tc_token_expired_at(
         sender_timestamp,
-        unix_now(),
+        now,
         cfg.sender_bucket_duration,
         cfg.sender_num_buckets,
     )
@@ -174,8 +182,12 @@ pub fn tc_token_expiration_cutoff() -> i64 {
 
 /// Compute the receiver-side expiration cutoff using configurable timing.
 pub fn tc_token_expiration_cutoff_with(config: &TcTokenConfig) -> i64 {
+    tc_token_expiration_cutoff_with_at(config, unix_now())
+}
+
+pub fn tc_token_expiration_cutoff_with_at(config: &TcTokenConfig, now: i64) -> i64 {
     let cfg = config.clamped();
-    expiration_cutoff_at(unix_now(), cfg.bucket_duration, cfg.num_buckets)
+    expiration_cutoff_at(now, cfg.bucket_duration, cfg.num_buckets)
 }
 
 /// Compute the sender-side expiration cutoff using configurable timing.
@@ -184,12 +196,12 @@ pub fn tc_token_expiration_cutoff_with(config: &TcTokenConfig) -> i64 {
 /// received token, so pruning must evaluate it against this cutoff rather than
 /// the receiver one.
 pub fn sender_tc_token_expiration_cutoff_with(config: &TcTokenConfig) -> i64 {
+    sender_tc_token_expiration_cutoff_with_at(config, unix_now())
+}
+
+pub fn sender_tc_token_expiration_cutoff_with_at(config: &TcTokenConfig, now: i64) -> i64 {
     let cfg = config.clamped();
-    expiration_cutoff_at(
-        unix_now(),
-        cfg.sender_bucket_duration,
-        cfg.sender_num_buckets,
-    )
+    expiration_cutoff_at(now, cfg.sender_bucket_duration, cfg.sender_num_buckets)
 }
 
 /// A token received from the server in an IQ response or notification.
@@ -249,8 +261,32 @@ pub struct IssuePrivacyTokensResponse {
     pub tokens: Vec<ReceivedTcToken>,
 }
 
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum TcTokenParseError {
+    #[error("<tokens> child not found")]
+    MissingTokens,
+    #[error("missing required attribute {0}")]
+    MissingAttribute(&'static str),
+    #[error("invalid timestamp '{value}': {source}")]
+    InvalidTimestamp {
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("invalid timestamp '{value}' in privacy_token notification: {source}")]
+    InvalidNotificationTimestamp {
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+}
+
+debug_as_display!(TcTokenParseError);
+
 impl IqSpec for IssuePrivacyTokensSpec {
     type Response = IssuePrivacyTokensResponse;
+    type Error = TcTokenParseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         let token_nodes: Vec<Node> = self
@@ -274,7 +310,7 @@ impl IqSpec for IssuePrivacyTokensSpec {
         )
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let tokens_node = match response.get_optional_child("tokens") {
             Some(n) => n,
             None => return Ok(IssuePrivacyTokensResponse::default()),
@@ -285,14 +321,18 @@ impl IqSpec for IssuePrivacyTokensSpec {
             let jid: Jid = token_node
                 .attrs()
                 .optional_jid("jid")
-                .ok_or_else(|| anyhow::anyhow!("missing required attribute jid"))?;
+                .ok_or(TcTokenParseError::MissingAttribute("jid"))?;
             let t_str = token_node
                 .get_attr("t")
                 .map(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing required attribute t"))?;
-            let timestamp: i64 = t_str
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid timestamp '{}': {}", t_str, e))?;
+                .ok_or(TcTokenParseError::MissingAttribute("t"))?;
+            let timestamp: i64 =
+                t_str
+                    .parse()
+                    .map_err(|source| TcTokenParseError::InvalidTimestamp {
+                        value: t_str.to_string(),
+                        source,
+                    })?;
 
             let Some(token_data) = token_node.content_bytes() else {
                 log::warn!(target: "TcToken", "Token node for {} has no binary content, skipping", jid);
@@ -317,10 +357,10 @@ impl IqSpec for IssuePrivacyTokensSpec {
 /// resolving the sender JID from the notification's `sender_lid` / `from` attributes.
 pub fn parse_privacy_token_notification(
     notification: &NodeRef<'_>,
-) -> Result<Vec<ParsedTokenData>, anyhow::Error> {
+) -> Result<Vec<ParsedTokenData>, TcTokenParseError> {
     let tokens_node = notification
         .get_optional_child("tokens")
-        .ok_or_else(|| anyhow::anyhow!("<tokens> child not found"))?;
+        .ok_or(TcTokenParseError::MissingTokens)?;
 
     let mut tokens = Vec::new();
     for token_node in tokens_node.get_children_by_tag("token") {
@@ -335,14 +375,14 @@ pub fn parse_privacy_token_notification(
         let t_str = token_node
             .get_attr("t")
             .map(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("missing required attribute t"))?;
-        let timestamp: i64 = t_str.parse().map_err(|e| {
-            anyhow::anyhow!(
-                "invalid timestamp '{}' in privacy_token notification: {}",
-                t_str,
-                e
-            )
-        })?;
+            .ok_or(TcTokenParseError::MissingAttribute("t"))?;
+        let timestamp: i64 =
+            t_str
+                .parse()
+                .map_err(|source| TcTokenParseError::InvalidNotificationTimestamp {
+                    value: t_str.to_string(),
+                    source,
+                })?;
 
         let Some(token_data) = token_node.content_bytes() else {
             log::warn!(target: "TcToken", "Notification token node has no binary content, skipping");
@@ -431,6 +471,20 @@ pub fn choose_privacy_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_timestamp_debug_and_source_keep_details() {
+        let error = TcTokenParseError::InvalidTimestamp {
+            value: "invalid".into(),
+            source: "invalid".parse::<u64>().unwrap_err(),
+        };
+        assert!(format!("{error:?}").contains("invalid"));
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .is::<std::num::ParseIntError>()
+        );
+    }
 
     const DUR: i64 = TC_TOKEN_BUCKET_DURATION;
     const BUCKETS: i64 = TC_TOKEN_NUM_BUCKETS;
@@ -648,6 +702,29 @@ mod tests {
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].token, vec![0xCA, 0xFE]);
         assert_eq!(tokens[0].timestamp, 1707000000);
+    }
+
+    #[test]
+    fn notification_reports_invalid_timestamp_with_source() {
+        use std::error::Error;
+        let notification = NodeBuilder::new("notification")
+            .children([NodeBuilder::new("tokens")
+                .children([NodeBuilder::new("token")
+                    .attr("type", "trusted_contact")
+                    .attr("t", "invalid")
+                    .build()])
+                .build()])
+            .build();
+        let error = parse_privacy_token_notification(&notification.as_node_ref()).unwrap_err();
+        assert!(matches!(
+            error,
+            TcTokenParseError::InvalidNotificationTimestamp { .. }
+        ));
+        assert!(
+            error
+                .source()
+                .is_some_and(|source| source.is::<std::num::ParseIntError>())
+        );
     }
 
     #[test]

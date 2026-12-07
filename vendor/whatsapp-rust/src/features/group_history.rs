@@ -439,6 +439,13 @@ history_field_whitelist!(
                 newsletter_scheduled_message => is_unset,
                 acp2_setting_message => is_unset,
                 audio_sticker_message => is_unset,
+                instant_image_message => is_unset,
+                request_location_message => is_unset,
+                bot_group_participant_message => is_unset,
+                request_location_update_message => is_unset,
+                vpc_request_message => is_unset,
+                instant_video_message => is_unset,
+                payment_details_message => is_unset,
             ]
 );
 
@@ -463,6 +470,7 @@ history_field_whitelist!(
                         associated_primary_identity_key => is_none,
                         tee_context_anchor_message_id => is_none,
                         acp2_setting => is_unset,
+                        light_e2_ee => is_none,
                     ]
 );
 
@@ -567,8 +575,11 @@ pub(crate) fn select_group_history_messages(
         }
     }
     let mut selected = newest.into_vec();
-    selected.sort_by_key(|std::cmp::Reverse((timestamp, index))| (*timestamp, *index));
-    let oldest_timestamp = selected.first()?.0.0;
+    // Web retrieves newest first and reverses the parsed bundle before chat
+    // insertion. Keep that wire order while retaining the oldest timestamp
+    // for metadata and retry-window checks.
+    selected.sort_unstable();
+    let oldest_timestamp = selected.last()?.0.0;
     let messages = selected
         .into_iter()
         .map(|std::cmp::Reverse((timestamp, index))| {
@@ -579,7 +590,7 @@ pub(crate) fn select_group_history_messages(
                 .as_option()
                 .and_then(|context| {
                     context.message_secret.clone().map(|message_secret| {
-                        buffa::MessageField::some({
+                        waproto::protobuf::MessageField::some({
                             let mut proto_ = waproto::whatsapp::MessageContextInfo::default();
                             proto_.message_secret = Some(message_secret);
                             proto_
@@ -590,7 +601,7 @@ pub(crate) fn select_group_history_messages(
             Some({
                 let mut proto_ = waproto::whatsapp::WebMessageInfo::default();
                 proto_.key = source.key.clone();
-                proto_.message = buffa::MessageField::some({
+                proto_.message = waproto::protobuf::MessageField::some({
                     let mut proto_ = waproto::whatsapp::Message::default();
                     proto_.conversation = content.conversation.clone();
                     proto_.message_context_info = context;
@@ -651,23 +662,13 @@ pub(crate) fn resolve_group_history_limits(
         .ok_or(GroupHistoryPolicyError::InvalidLimit(
             "group_history_messages_time_limit_secs",
         ))?;
-    let default_window = match abprops::web::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS.default {
-        abprops::AbDefault::Int(value) => value,
-        _ => unreachable!("generated account history window has integer default"),
-    };
-    let effective_window = if account_window != default_window {
-        account_window
-    } else {
-        group_int(
-            &group_values,
-            abprops::group::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS_GROUP_LEVEL,
-        )?
-    };
-    let time_window_seconds = u64::try_from(effective_window)
+    // The current Web retrieval path reads the account window directly, even
+    // when it equals the registry default (WAWebRetrieveMessagesForBundle).
+    let time_window_seconds = u64::try_from(account_window)
         .ok()
         .filter(|v| *v > 0)
         .ok_or(GroupHistoryPolicyError::InvalidLimit(
-            "group_history_messages_time_limit_secs_group_level",
+            "group_history_messages_time_limit_secs",
         ))?;
 
     let max_messages = account
@@ -699,21 +700,6 @@ fn group_bool(
         "0" | "false" | "disabled" => Ok(false),
         _ => Err(GroupHistoryPolicyError::InvalidGroupProp(prop.name)),
     }
-}
-
-fn group_int(
-    values: &HashMap<u32, &str>,
-    prop: abprops::AbProp,
-) -> Result<i64, GroupHistoryPolicyError> {
-    let default = match prop.default {
-        abprops::AbDefault::Int(value) => value,
-        _ => unreachable!("generated group history limit has integer default"),
-    };
-    values.get(&prop.code).map_or(Ok(default), |value| {
-        value
-            .parse()
-            .map_err(|_| GroupHistoryPolicyError::InvalidGroupProp(prop.name))
-    })
 }
 
 #[cfg(test)]
@@ -792,7 +778,7 @@ mod tests {
         let receiver = wacore_binary::Jid::pn("111111111111");
         let bundle_message = Arc::new({
             let mut proto = wa::Message::default();
-            proto.message_history_bundle = buffa::MessageField::some({
+            proto.message_history_bundle = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::MessageHistoryBundle::default();
                 proto.media_key = Some(b"SYNTHETIC-MEDIA-KEY".to_vec());
                 proto
@@ -823,9 +809,9 @@ mod tests {
             b"synthetic-compressed-history".to_vec(),
             Arc::new({
                 let mut proto = wa::Message::default();
-                proto.message_history_notice = buffa::MessageField::some({
+                proto.message_history_notice = waproto::protobuf::MessageField::some({
                     let mut proto = wa::message::MessageHistoryNotice::default();
-                    proto.message_history_metadata = buffa::MessageField::some({
+                    proto.message_history_metadata = waproto::protobuf::MessageField::some({
                         let mut proto = wa::message::MessageHistoryMetadata::default();
                         proto.message_count = Some(1);
                         proto.oldest_message_timestamp_in_bundle = Some(900);
@@ -868,9 +854,9 @@ mod tests {
 
         let make_bundle = |count: Option<i64>, oldest: Option<i64>| {
             let mut proto = wa::Message::default();
-            proto.message_history_bundle = buffa::MessageField::some({
+            proto.message_history_bundle = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::MessageHistoryBundle::default();
-                proto.message_history_metadata = buffa::MessageField::some({
+                proto.message_history_metadata = waproto::protobuf::MessageField::some({
                     let mut proto = wa::message::MessageHistoryMetadata::default();
                     proto.message_count = count;
                     proto.oldest_message_timestamp_in_bundle = oldest;
@@ -933,13 +919,13 @@ mod tests {
             wacore_binary::Jid::new("120363000000000002", wacore_binary::Server::Group);
         let make_message = |id: &str, remote: &wacore_binary::Jid, timestamp| {
             let mut proto = wa::WebMessageInfo::default();
-            proto.key = buffa::MessageField::some({
+            proto.key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some(remote.to_string());
                 proto.id = Some(id.into());
                 proto
             });
-            proto.message = buffa::MessageField::some({
+            proto.message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::Message::default();
                 proto.conversation = Some("synthetic test message".into());
                 proto
@@ -953,7 +939,7 @@ mod tests {
             .message
             .as_option_mut()
             .unwrap()
-            .message_context_info = buffa::MessageField::some({
+            .message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
             proto.message_secret = Some(b"synthetic-secret".to_vec());
             proto.reporting_token_version = Some(1);
@@ -989,21 +975,21 @@ mod tests {
                 .key
                 .as_option()
                 .and_then(|key| key.id.as_deref()),
-            Some("newer")
+            Some("latest")
         );
         assert_eq!(
             selected.messages[1]
                 .key
                 .as_option()
                 .and_then(|key| key.id.as_deref()),
-            Some("latest")
+            Some("newer")
         );
-        assert_eq!(selected.messages[1].starred, None);
-        assert!(selected.messages[1].labels.is_empty());
-        assert_eq!(selected.messages[1].message_secret, None);
-        assert!(selected.messages[1].message_add_ons.is_empty());
+        assert_eq!(selected.messages[0].starred, None);
+        assert!(selected.messages[0].labels.is_empty());
+        assert_eq!(selected.messages[0].message_secret, None);
+        assert!(selected.messages[0].message_add_ons.is_empty());
         assert_eq!(
-            selected.messages[1]
+            selected.messages[0]
                 .message
                 .as_option()
                 .and_then(|message| message.message_context_info.as_option())
@@ -1031,13 +1017,13 @@ mod tests {
         let group = wacore_binary::Jid::new("120363000000000001", wacore_binary::Server::Group);
         let make_message = |id: &str, timestamp| {
             let mut proto = wa::WebMessageInfo::default();
-            proto.key = buffa::MessageField::some({
+            proto.key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some(group.to_string());
                 proto.id = Some(id.into());
                 proto
             });
-            proto.message = buffa::MessageField::some({
+            proto.message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::Message::default();
                 proto.conversation = Some("synthetic text".into());
                 proto
@@ -1076,7 +1062,7 @@ mod tests {
                     .unwrap_or_default()
             })
             .collect();
-        assert_eq!(ids, vec!["kept-2", "evicted"]);
+        assert_eq!(ids, vec!["evicted", "kept-2"]);
         assert_eq!(selected.oldest_timestamp, 950);
     }
 
@@ -1096,7 +1082,7 @@ mod tests {
             proto.reporting_token_version = Some(1);
             proto
         }] {
-            content.message_context_info = buffa::MessageField::some(context);
+            content.message_context_info = waproto::protobuf::MessageField::some(context);
             assert!(is_shareable_history_text(&content));
         }
         for context in [
@@ -1112,7 +1098,7 @@ mod tests {
             },
             {
                 let mut proto = wa::MessageContextInfo::default();
-                proto.limit_sharing = buffa::MessageField::some(Default::default());
+                proto.limit_sharing = waproto::protobuf::MessageField::some(Default::default());
                 proto
             },
             {
@@ -1122,19 +1108,19 @@ mod tests {
             },
             {
                 let mut proto = wa::MessageContextInfo::default();
-                proto.acp2_setting = buffa::MessageField::some(Default::default());
+                proto.acp2_setting = waproto::protobuf::MessageField::some(Default::default());
                 proto
             },
         ] {
-            content.message_context_info = buffa::MessageField::some(context);
+            content.message_context_info = waproto::protobuf::MessageField::some(context);
             assert!(!is_shareable_history_text(&content));
         }
-        content.message_context_info = buffa::MessageField::none();
-        content.ephemeral_message = buffa::MessageField::some(Default::default());
+        content.message_context_info = waproto::protobuf::MessageField::none();
+        content.ephemeral_message = waproto::protobuf::MessageField::some(Default::default());
         assert!(!is_shareable_history_text(&content));
-        content.ephemeral_message = buffa::MessageField::some({
+        content.ephemeral_message = waproto::protobuf::MessageField::some({
             let mut proto = wa::message::FutureProofMessage::default();
-            proto.message = buffa::MessageField::some({
+            proto.message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::Message::default();
                 proto.conversation = Some("private nested text".repeat(4096));
                 proto
@@ -1142,17 +1128,24 @@ mod tests {
             proto
         });
         assert!(!is_shareable_history_text(&content));
-        content.ephemeral_message = buffa::MessageField::none();
+        content.ephemeral_message = waproto::protobuf::MessageField::none();
         content.conversation = Some(String::new());
         assert!(!is_shareable_history_text(&content));
     }
 
     #[test]
     fn new_capture_message_fields_are_not_forwarded_as_plain_history_text() {
-        // conversation="x" plus an empty field 132, 133 or 134. Presence of
+        // conversation="x" plus an empty field 132 through 141. Presence of
         // the new payload is enough to reject it from the text-only path.
-        for tag in [0xa2, 0xaa, 0xb2] {
+        for tag in [0xa2, 0xaa, 0xb2, 0xba, 0xc2, 0xca, 0xd2, 0xda, 0xe2, 0xea] {
             let content = waproto::codec::message_decode(&[0x0a, 1, b'x', tag, 8, 0]).unwrap();
+            assert!(!is_shareable_history_text(&content));
+        }
+        // Field 22 in context info is significant even when explicitly false.
+        for flag in [0, 1] {
+            let content =
+                waproto::codec::message_decode(&[0x0a, 1, b'x', 0x9a, 2, 3, 0xb0, 1, flag])
+                    .unwrap();
             assert!(!is_shareable_history_text(&content));
         }
     }
@@ -1164,13 +1157,13 @@ mod tests {
         let group = wacore_binary::Jid::new("120363000000000001", wacore_binary::Server::Group);
         let make_message = |id: &str, timestamp| {
             let mut proto = wa::WebMessageInfo::default();
-            proto.key = buffa::MessageField::some({
+            proto.key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some(group.to_string());
                 proto.id = Some(id.into());
                 proto
             });
-            proto.message = buffa::MessageField::some({
+            proto.message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::Message::default();
                 proto.conversation = Some(id.into());
                 proto
@@ -1199,7 +1192,9 @@ mod tests {
         assert_eq!(selected.oldest_timestamp, 950);
         assert_eq!(selected.messages.len(), 3);
         assert_eq!(selected.messages[0].message_timestamp, Some(950));
-        assert_eq!(selected.messages[0].key, archive[1].key);
+        assert_eq!(selected.messages[0].key, archive[4].key);
+        assert_eq!(selected.messages[1].key, archive[3].key);
+        assert_eq!(selected.messages[2].key, archive[1].key);
         let selected = select_group_history_messages(
             &group,
             &archive,
@@ -1219,14 +1214,14 @@ mod tests {
         let group = wacore_binary::Jid::new("120363000000000001", wacore_binary::Server::Group);
         let make_message = |id: &str| {
             let mut proto = wa::WebMessageInfo::default();
-            proto.key = buffa::MessageField::some({
+            proto.key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some(group.to_string());
                 proto.id = Some(id.into());
                 proto.from_me = Some(true);
                 proto
             });
-            proto.message = buffa::MessageField::some({
+            proto.message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::Message::default();
                 proto.conversation = Some("synthetic text".into());
                 proto
@@ -1236,10 +1231,10 @@ mod tests {
             proto
         };
         let mut nested = make_message("nested");
-        nested.message = buffa::MessageField::some({
+        nested.message = waproto::protobuf::MessageField::some({
             let mut proto = wa::Message::default();
             proto.conversation = Some("synthetic text".into());
-            proto.message_history_bundle = buffa::MessageField::some({
+            proto.message_history_bundle = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::MessageHistoryBundle::default();
                 proto.media_key = Some(b"SYNTHETIC-OTHER-KEY".to_vec());
                 proto
@@ -1327,7 +1322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_sender_override_and_group_specific_window_are_used() {
+    async fn group_sender_override_preserves_account_window_default() {
         let account = account_snapshot(&[]).await;
         let group = group_props(&[
             (abprops::group::GROUP_HISTORY_SEND_GROUP_LEVEL.code, "true"),
@@ -1341,9 +1336,37 @@ mod tests {
             resolve_group_history_limits(&account, &group),
             Ok(GroupHistoryLimits {
                 max_messages: 100,
-                time_window_seconds: 86400,
+                time_window_seconds: u64::try_from(
+                    account
+                        .get_int(abprops::web::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS)
+                        .unwrap(),
+                )
+                .unwrap(),
             })
         );
+    }
+
+    // WhatsApp 2.3000.1052559453: WAWebGroupHistoryGating and both identical
+    // WAWebRetrieveMessagesForBundle definitions read the account window directly.
+    // The group window remains catalogued but is not consulted on this path.
+    #[tokio::test]
+    async fn account_history_windows_do_not_fall_back_to_group_window() {
+        let group = group_props(&[
+            (abprops::group::GROUP_HISTORY_SEND_GROUP_LEVEL.code, "1"),
+            (
+                abprops::group::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS_GROUP_LEVEL.code,
+                "7200",
+            ),
+        ]);
+        for window in ["1209600", "2592000"] {
+            let account = account_snapshot(&[(
+                abprops::web::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS.code,
+                window,
+            )])
+            .await;
+            let limits = resolve_group_history_limits(&account, &group).unwrap();
+            assert_eq!(limits.time_window_seconds, window.parse::<u64>().unwrap());
+        }
     }
 
     #[tokio::test]

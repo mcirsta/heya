@@ -1,4 +1,3 @@
-use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -99,6 +98,9 @@ pub enum DisconnectReason {
     StreamEnded,
     /// A transport-level read/IO error ended the connection.
     ReadError(String),
+    /// Local primary app-state initialization failed after authentication.
+    /// The connection may be retried once its backend or key material recovers.
+    PrimaryAppStateInitializationFailed,
     /// The reason was not reported by this transport (e.g. local shutdown).
     Unknown,
 }
@@ -114,6 +116,9 @@ impl std::fmt::Display for DisconnectReason {
             },
             Self::StreamEnded => write!(f, "stream ended (EOF)"),
             Self::ReadError(e) => write!(f, "read error: {e}"),
+            Self::PrimaryAppStateInitializationFailed => {
+                write!(f, "primary app-state initialization failed")
+            }
             Self::Unknown => write!(f, "unknown"),
         }
     }
@@ -136,7 +141,7 @@ impl DisconnectReason {
             // other code (protocol/server error, restart, etc.) stays loud.
             Self::ServerClose { code, .. } => matches!(code, None | Some(1000) | Some(1001)),
             // A transport read/IO error is a real failure — never quiet.
-            Self::ReadError(_) => false,
+            Self::ReadError(_) | Self::PrimaryAppStateInitializationFailed => false,
             // Unknown reason: stay loud, don't assume it was benign.
             Self::Unknown => false,
         }
@@ -158,13 +163,16 @@ pub enum TransportEvent {
     Disconnected(DisconnectReason),
 }
 
+/// Error reported by a transport implementation.
+pub type TransportError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Represents an active network connection.
 /// The transport is a dumb pipe for bytes with no knowledge of WhatsApp framing.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait Transport: crate::sync_marker::MaybeSendSync {
     /// Sends raw data to the server.
-    async fn send(&self, data: Bytes) -> Result<(), anyhow::Error>;
+    async fn send(&self, data: Bytes) -> Result<(), TransportError>;
 
     /// Closes the connection.
     async fn disconnect(&self);
@@ -191,7 +199,7 @@ pub trait TransportFactory: crate::sync_marker::MaybeSendSync {
     /// half-open dial must leave no socket behind when dropped.
     async fn create_transport(
         &self,
-    ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), anyhow::Error>;
+    ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>;
 }
 
 /// Dials two endpoints concurrently and keeps the first success, mirroring WA
@@ -245,7 +253,7 @@ impl RacingTransportFactory {
 }
 
 type TransportDial =
-    Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), anyhow::Error>;
+    Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>;
 
 /// Bound for the loser's background close.
 ///
@@ -370,8 +378,8 @@ impl HttpResponse {
         Self { status_code, body }
     }
 
-    pub fn body_string(&self) -> Result<String> {
-        Ok(String::from_utf8(self.body.clone())?)
+    pub fn body_string(&self) -> Result<String, std::string::FromUtf8Error> {
+        String::from_utf8(self.body.clone())
     }
 }
 
@@ -383,10 +391,34 @@ pub struct StreamingHttpResponse {
     pub body: Box<dyn std::io::Read + Send>,
 }
 
+/// An adapter-owned lease held while a streaming response is active.
+/// Callers acquire it before starting the request, including before
+/// dispatching any blocking worker.
+pub type StreamingRequestPermit = Box<dyn crate::sync_marker::MaybeSend>;
+
 impl StreamingHttpResponse {
     /// Return a response's status and body reader, including for 4xx/5xx.
     /// Errors encountered while reading the body remain reader errors.
     pub fn new(status_code: u16, body: Box<dyn std::io::Read + Send>) -> Self {
+        Self { status_code, body }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type AsyncHttpBody = std::pin::Pin<Box<dyn futures::io::AsyncRead + Send>>;
+
+#[cfg(target_arch = "wasm32")]
+pub type AsyncHttpBody = std::pin::Pin<Box<dyn futures::io::AsyncRead>>;
+
+/// HTTP status and a pull-based asynchronous response body.
+#[non_exhaustive]
+pub struct AsyncStreamingHttpResponse {
+    pub status_code: u16,
+    pub body: AsyncHttpBody,
+}
+
+impl AsyncStreamingHttpResponse {
+    pub fn new(status_code: u16, body: AsyncHttpBody) -> Self {
         Self { status_code, body }
     }
 }
@@ -396,12 +428,60 @@ impl StreamingHttpResponse {
 /// transfer-encoding on upload).
 pub type UploadBody = Box<dyn std::io::Read + Send>;
 
+/// Failure reported by an HTTP adapter.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HttpError {
+    #[error("Streaming not supported by this HTTP client")]
+    StreamingUnsupported,
+    #[error("Upload streaming not supported by this HTTP client")]
+    UploadStreamingUnsupported,
+    #[error("HTTP request timed out: {0}")]
+    Timeout(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("{0}")]
+    Adapter(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl HttpError {
+    /// Reports an adapter timeout while retaining its original cause.
+    pub fn timeout(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Timeout(error.into())
+    }
+
+    /// Whether the adapter reported a timeout.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
+    /// Retains an adapter's concrete error as the source.
+    pub fn adapter(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Adapter(Box::new(error))
+    }
+
+    /// Retains an already boxed adapter error as the source.
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Adapter(error)
+    }
+}
+
+impl From<std::io::Error> for HttpError {
+    fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            Self::timeout(error)
+        } else {
+            Self::adapter(error)
+        }
+    }
+}
+
 /// Trait for executing HTTP requests in a runtime-agnostic way.
 ///
 /// A received HTTP response returns `Ok` with its status, including 4xx/5xx.
 /// Implementations must not turn an HTTP status into an opaque error. The SDK
 /// decides whether to retry according to the operation being performed.
 /// DNS, connect, TLS and request timeout failures return `Err`.
+/// Use [`HttpError::timeout`] for a backend-specific timeout so callers can
+/// classify it without depending on that backend.
 ///
 /// Successful buffered responses must contain the complete body; body read
 /// failures or exceeded body limits return `Err`. For non-success responses,
@@ -409,6 +489,10 @@ pub type UploadBody = Box<dyn std::io::Read + Send>;
 /// failure, preserving the status in `Ok`. Callers must not assume an error
 /// body is complete. The bundled ureq host uses this bounded, best-effort
 /// behavior. For streaming responses, body read failures come from the reader.
+///
+/// Streaming is a synchronous `Read + Send` extension requiring a blocking
+/// context. It does not guarantee asynchronous browser Fetch chunk streaming
+/// or a byte limit for buffered responses; those are host responsibilities.
 ///
 /// Some HTTP libraries treat non-success statuses as errors by default; hosts
 /// must disable that behavior, for example with ureq's `http_status_as_error`.
@@ -430,19 +514,44 @@ pub type UploadBody = Box<dyn std::io::Read + Send>;
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait HttpClient: crate::sync_marker::MaybeSendSync {
     /// Executes a given HTTP request and returns the response, non-2xx included.
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse>;
+    /// Do not follow redirects: the core validates the initial media origin and
+    /// cannot authorize an unseen redirect target. Return the 3xx response or an error.
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError>;
 
     /// Whether this client supports synchronous streaming downloads.
     fn supports_streaming(&self) -> bool {
         false
     }
 
+    /// Optional asynchronous resource admission before streaming I/O.
+    /// The default returns no future and allocates nothing. Download callers
+    /// await this before starting the request and retain the permit until the
+    /// response body is released, including on cancellation.
+    fn streaming_admission(
+        &self,
+    ) -> Option<crate::runtime::BoxFuture<'_, Result<StreamingRequestPermit, HttpError>>> {
+        None
+    }
+
     /// Synchronous streaming variant — returns a reader over the response body.
     /// Must be called from a blocking context.
-    fn execute_streaming(&self, _request: HttpRequest) -> Result<StreamingHttpResponse> {
-        Err(anyhow::anyhow!(
-            "Streaming not supported by this HTTP client"
-        ))
+    fn execute_streaming(&self, _request: HttpRequest) -> Result<StreamingHttpResponse, HttpError> {
+        Err(HttpError::StreamingUnsupported)
+    }
+
+    /// Whether this client provides a pull-based asynchronous response body.
+    fn supports_async_streaming(&self) -> bool {
+        false
+    }
+
+    /// Start a streaming download without occupying a blocking worker.
+    /// Return `None` to retain the synchronous or buffered path. Implementations
+    /// must surface redirects and release the response when its body is dropped.
+    fn execute_async_streaming(
+        &self,
+        _request: HttpRequest,
+    ) -> Option<crate::runtime::BoxFuture<'_, Result<AsyncStreamingHttpResponse, HttpError>>> {
+        None
     }
 
     /// Whether this client can stream a request body from a reader (upload).
@@ -459,10 +568,8 @@ pub trait HttpClient: crate::sync_marker::MaybeSendSync {
         _request: HttpRequest,
         _body: UploadBody,
         _content_length: u64,
-    ) -> Result<HttpResponse> {
-        Err(anyhow::anyhow!(
-            "Upload streaming not supported by this HTTP client"
-        ))
+    ) -> Result<HttpResponse, HttpError> {
+        Err(HttpError::UploadStreamingUnsupported)
     }
 
     /// Best-effort per-session footprint of this client: idle connection-pool
@@ -479,8 +586,28 @@ pub trait HttpClient: crate::sync_marker::MaybeSendSync {
 mod tests {
     use super::DisconnectReason;
 
+    #[test]
+    fn response_body_string_reports_invalid_utf8() {
+        let response = super::HttpResponse::new(200, vec![0xff]);
+        assert!(response.body_string().is_err());
+    }
+
     // Happy paths: benign server-initiated recycles must classify as clean so
     // their reconnect is logged quietly.
+    #[test]
+    fn local_primary_initialization_failure_is_reported_as_retryable_failure() {
+        let reason = DisconnectReason::PrimaryAppStateInitializationFailed;
+        assert!(!reason.is_clean_shutdown());
+        assert_eq!(
+            reason.to_string(),
+            "primary app-state initialization failed"
+        );
+        assert_eq!(
+            serde_json::to_string(&reason).unwrap(),
+            "\"primary_app_state_initialization_failed\""
+        );
+    }
+
     #[test]
     fn clean_shutdowns_are_classified_clean() {
         assert!(DisconnectReason::StreamEnded.is_clean_shutdown());
@@ -617,7 +744,7 @@ mod racing_tests {
 
     #[async_trait::async_trait]
     impl Transport for MockDialTransport {
-        async fn send(&self, _data: Bytes) -> Result<(), anyhow::Error> {
+        async fn send(&self, _data: Bytes) -> Result<(), TransportError> {
             Ok(())
         }
 
@@ -636,6 +763,7 @@ mod racing_tests {
     /// path deterministic.
     #[derive(Clone)]
     struct ScriptedDialFactory {
+        stall_dial: bool,
         delay: Option<Duration>,
         fail_with: Option<&'static str>,
         stall_disconnect: bool,
@@ -646,16 +774,19 @@ mod racing_tests {
     impl TransportFactory for ScriptedDialFactory {
         async fn create_transport(
             &self,
-        ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), anyhow::Error>
+        ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>
         {
             self.counters.started.fetch_add(1, Ordering::AcqRel);
             self.counters.live.fetch_add(1, Ordering::AcqRel);
             let _live = LiveGuard(self.counters.clone());
+            if self.stall_dial {
+                std::future::pending::<()>().await;
+            }
             if let Some(delay) = self.delay {
                 tokio::time::sleep(delay).await;
             }
             if let Some(msg) = self.fail_with {
-                return Err(anyhow::anyhow!("{msg}"));
+                return Err(std::io::Error::other(msg).into());
             }
             self.counters.opened.fetch_add(1, Ordering::AcqRel);
             self.counters.transports_live.fetch_add(1, Ordering::AcqRel);
@@ -678,6 +809,7 @@ mod racing_tests {
         let counters = Arc::new(DialCounters::zero());
         (
             ScriptedDialFactory {
+                stall_dial: false,
                 delay: delay_ms.map(Duration::from_millis),
                 fail_with,
                 stall_disconnect,
@@ -719,13 +851,19 @@ mod racing_tests {
 
     #[tokio::test]
     async fn fastest_success_wins_and_loser_dial_is_aborted() {
-        let (primary, primary_c) = scripted(Some(100), None);
-        let (secondary, secondary_c) = scripted(Some(5), None);
+        // A descheduled test can observe both wall-clock timers ready on the
+        // same poll. Keep the loser pending until it is aborted instead.
+        let (mut primary, primary_c) = scripted(None, None);
+        primary.stall_dial = true;
+        let (secondary, secondary_c) = scripted(None, None);
 
-        let (_transport, _rx) = race(primary, secondary)
-            .create_transport()
-            .await
-            .expect("the fast dial succeeds");
+        let racing = race(primary, secondary);
+        let (_transport, _rx) =
+            tokio::time::timeout(Duration::from_secs(5), racing.create_transport())
+                .await
+                .expect("a pending loser must not hold the winner")
+                .expect("the fast dial succeeds");
+        assert_eq!(primary_c.get(|c| &c.started), 1);
 
         assert_eq!(secondary_c.get(|c| &c.opened), 1);
         assert_eq!(
@@ -842,30 +980,52 @@ mod racing_tests {
 
     #[tokio::test]
     async fn double_failure_returns_the_last_error() {
-        // WA Web rejects with the failure that completes the set.
-        let (primary, _) = scripted(Some(20), Some("boom-primary"));
-        let (secondary, _) = scripted(Some(5), Some("boom-secondary"));
-        let err = race(primary, secondary)
-            .create_transport()
-            .await
-            .err()
-            .expect("both dials fail");
-        assert!(
-            err.to_string().contains("boom-primary"),
-            "the last failure wins, got: {err}"
-        );
-
-        let (primary, _) = scripted(Some(5), Some("boom-primary"));
-        let (secondary, _) = scripted(Some(20), Some("boom-secondary"));
-        let err = race(primary, secondary)
-            .create_transport()
-            .await
-            .err()
-            .expect("both dials fail");
-        assert!(
-            err.to_string().contains("boom-secondary"),
-            "the last failure wins, got: {err}"
-        );
+        struct GatedFailure {
+            started: async_channel::Sender<()>,
+            release: async_channel::Receiver<&'static str>,
+        }
+        #[async_trait::async_trait]
+        impl TransportFactory for GatedFailure {
+            async fn create_transport(&self) -> TransportDial {
+                self.started.send(()).await.unwrap();
+                Err(std::io::Error::other(self.release.recv().await.unwrap()).into())
+            }
+        }
+        // Observe the first failure before releasing the second. Wall-clock
+        // sleeps can expire together if this task is descheduled under load,
+        // reversing what the old fixture assumed was completion order.
+        for last_primary in [true, false] {
+            let (started, observed) = async_channel::unbounded();
+            let (primary, primary_rx) = async_channel::bounded(1);
+            let (secondary, secondary_rx) = async_channel::bounded(1);
+            let racing = RacingTransportFactory::new(
+                Arc::new(GatedFailure {
+                    started: started.clone(),
+                    release: primary_rx,
+                }),
+                Arc::new(GatedFailure {
+                    started,
+                    release: secondary_rx,
+                }),
+                test_runtime(),
+            );
+            let mut dial = Box::pin(racing.create_transport());
+            assert!(futures::poll!(&mut dial).is_pending());
+            assert_eq!(observed.len(), 2, "both dials must have started");
+            let (first, last, expected) = if last_primary {
+                (&secondary, &primary, "boom-primary")
+            } else {
+                (&primary, &secondary, "boom-secondary")
+            };
+            first.send("first failure").await.unwrap();
+            assert!(
+                futures::poll!(&mut dial).is_pending(),
+                "one failure must wait for the surviving dial"
+            );
+            last.send(expected).await.unwrap();
+            let error = dial.await.err().expect("both dials fail");
+            assert_eq!(error.to_string(), expected, "the last failure wins");
+        }
     }
 
     #[tokio::test]

@@ -52,7 +52,7 @@ impl Client {
         // BotOnly enforcement lives in build_msg_secret_entry (the chokepoint),
         // which keys off the classified bot context including group bot prompts.
         let class = wacore::msg_secret::classify(msg, chat_is_bot);
-        let message_ts = u64::try_from(info.timestamp.timestamp()).ok();
+        let message_ts = u64::try_from(info.timestamp.as_secs()).ok();
 
         let primary = self.build_msg_secret_entry(
             &info.source.chat,
@@ -122,7 +122,7 @@ impl Client {
             &self.cache_config.msg_secret_retention,
             class,
             message_ts,
-            wacore::time::now_secs(),
+            self.runtime.wall_time_secs(),
         );
         Some(wacore::store::traits::MsgSecretEntry::new(
             chat,
@@ -374,7 +374,7 @@ impl Client {
             && let Some(rm) = inner.reaction_message.as_option_mut()
             && rm.key.is_unset()
         {
-            rm.key = buffa::MessageField::some(env.target_message_key.clone());
+            rm.key = waproto::protobuf::MessageField::some(env.target_message_key.clone());
         }
 
         // A comment's own messageSecret rides the OUTER envelope (WA Web puts
@@ -401,7 +401,7 @@ impl Client {
         // know the parent's event time; resolver-supplied secrets carry none
         // (parent_ts == 0), so we stay permissive there.
         if env.kind == SecretEncKind::MessageEdit && parent_ts > 0 {
-            let edit_ts = info.timestamp.timestamp();
+            let edit_ts = info.timestamp.as_secs();
             if edit_ts >= parent_ts + wacore::msg_secret::EDIT_PROCESSING_WINDOW_SECS {
                 log::debug!(
                     "[msg:{}] secret edit authored outside the {}s window (editTs={edit_ts}, parentTs={parent_ts}); dropping",
@@ -445,7 +445,7 @@ impl Client {
             let message_ts = if parent_ts > 0 && env.kind != SecretEncKind::EncComment {
                 u64::try_from(parent_ts).ok()
             } else {
-                u64::try_from(info.timestamp.timestamp()).ok()
+                u64::try_from(info.timestamp.as_secs()).ok()
             };
             // Primary + LID/PN alternate in one batch so both survive together.
             let mut entries = Vec::with_capacity(2);
@@ -494,12 +494,42 @@ impl Client {
     /// outbound `messageSecret` we persisted at send time and runs the
     /// dual-HKDF + AES-GCM open from [`wacore::bot_message`]. Failures
     /// (missing secret, GCM tag fail, malformed proto) nack with code 495.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.msmsg", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %info.id)))]
-    pub(crate) async fn handle_msmsg_payload(
+    ///
+    /// `placeholder` is the stanza's fail mode when this payload is all the
+    /// stanza carries. A failure then also dispatches an
+    /// [`UndecryptableMessage`](crate::types::events::UndecryptableMessage)
+    /// of type [`Bot`](crate::types::events::UnavailableType::Bot), as the
+    /// Signal paths do for theirs: the nack stops the server replaying it and
+    /// the secret never reaches this device, so without the event the reply
+    /// would vanish with nothing in the chat to say it exists.
+    pub(super) async fn handle_msmsg_payload_in_scope(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         payload: EncPayload,
+        producer: raw_pending::StanzaOrigin,
+        placeholder: Option<crate::types::events::DecryptFailMode>,
     ) {
+        if !self.open_msmsg_payload(info, payload, producer).await
+            && let Some(mode) = placeholder
+        {
+            self.dispatch_undecryptable_event(
+                Arc::clone(info),
+                false,
+                crate::types::events::UnavailableType::Bot,
+                mode,
+            )
+            .await;
+        }
+    }
+
+    /// [`Self::handle_msmsg_payload_in_scope`]'s decrypt and dispatch. False
+    /// when the payload could not be opened into a message.
+    async fn open_msmsg_payload(
+        self: &Arc<Self>,
+        info: &Arc<MessageInfo>,
+        payload: EncPayload,
+        producer: raw_pending::StanzaOrigin,
+    ) -> bool {
         use wacore::bot_message::{BotMessageContext, decrypt_bot_message};
         use wacore::protocol::nack::NackReason;
 
@@ -523,7 +553,7 @@ impl Client {
                     EncDecryptFailureReason::MalformedCiphertext,
                 );
                 self.spawn_nack(info, NackReason::ParsingError, None);
-                return;
+                return false;
             }
         };
         let (Some(enc_iv), Some(enc_payload)) =
@@ -540,7 +570,7 @@ impl Client {
                 EncDecryptFailureReason::MalformedCiphertext,
             );
             self.spawn_nack(info, NackReason::ParsingError, None);
-            return;
+            return false;
         };
 
         // Target sender (us): meta echoes our LID/PN. Falls back to our LID
@@ -557,7 +587,7 @@ impl Client {
                     EncDecryptFailureReason::NoMessageSecret,
                 );
                 self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                return;
+                return false;
             }
         };
 
@@ -589,7 +619,7 @@ impl Client {
                     EncDecryptFailureReason::NoMessageSecret,
                 );
                 self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                return;
+                return false;
             }
         };
 
@@ -707,7 +737,7 @@ impl Client {
                             },
                         );
                         self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -778,7 +808,7 @@ impl Client {
                             msmsg_failure_reason(&primary_err),
                         );
                         self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                        return;
+                        return false;
                     }
                 },
                 None => {
@@ -793,7 +823,7 @@ impl Client {
                         msmsg_failure_reason(&primary_err),
                     );
                     self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                    return;
+                    return false;
                 }
             },
         };
@@ -803,6 +833,12 @@ impl Client {
         // was opened with is single-use, so nothing can ask for it again.
         // `Bytes::from` takes the buffer over rather than copying it.
         let plaintext = bytes::Bytes::from(plaintext);
+        self.stage_retained_plaintext(info, producer, (enc_index, "msmsg", 3), &plaintext);
+        #[cfg(test)]
+        self.inbound_commit_batch
+            .live_retention
+            .pause_after_stage()
+            .await;
         if self.decrypted_payload_forwarding_enabled() {
             self.core.event_bus.dispatch(Event::DecryptedPayload(
                 wacore::types::events::DecryptedPayload::builder()
@@ -830,7 +866,11 @@ impl Client {
                     EncDecryptFailureReason::PlaintextUnusable,
                 );
                 self.spawn_nack(info, NackReason::ParsingError, None);
-                return;
+                self.finish_retained_raw(raw_pending::DeliveryOrigin {
+                    stanza: producer,
+                    position: enc_index,
+                });
+                return false;
             }
         };
 
@@ -839,7 +879,33 @@ impl Client {
             info.id,
             info.source.sender.observe()
         );
-        self.dispatch_parsed_message(msg, info, false).await;
+        let index = match u32::try_from(enc_index) {
+            Ok(index) => index,
+            Err(_) => {
+                self.finish_retained_raw(raw_pending::DeliveryOrigin {
+                    stanza: producer,
+                    position: enc_index,
+                });
+                return true;
+            }
+        };
+        self.dispatch_shared_message_with_carrier(
+            Arc::new(msg),
+            info,
+            false,
+            None,
+            self.inbound_journal_enabled()
+                .then_some((Some(index), plaintext)),
+            (
+                Some(raw_pending::DeliveryOrigin {
+                    stanza: producer,
+                    position: enc_index,
+                }),
+                None,
+            ),
+        )
+        .await;
+        true
     }
 
     /// Resolve `target_sender` for a msmsg stanza: echo from `<meta>` when

@@ -7,6 +7,7 @@ use thiserror::Error;
 use super::Client;
 #[cfg(feature = "client-lifecycle")]
 use super::{ClientLifecycle, LifecycleRegistration};
+use crate::HistorySyncDurabilityHook;
 use crate::cache_config::CacheConfig;
 use crate::features::PresencePolicy;
 use crate::http::HttpClient;
@@ -22,6 +23,7 @@ use crate::transport::TransportFactory;
 use crate::types::connect_admission::ConnectAdmission;
 use crate::types::durability_hook::{HistorySyncCaptureHook, InboundDurabilityHook};
 use crate::types::enc_handler::EncHandler;
+use crate::types::group_notification_durability::GroupNotificationDurabilityHook;
 use crate::types::history_sync_admission::HistorySyncAdmission;
 use wacore::handshake::NoiseCertPolicy;
 use wacore::iq::abprops::AbProp;
@@ -77,11 +79,22 @@ impl ClientBuild {
 }
 
 /// A validated client-construction failure.
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum ClientBuilderError {
+    #[error("invalid mobile session configuration: {0}")]
+    MobileSessionConfiguration(&'static str),
+    #[cfg(feature = "mobile-core")]
+    #[error("{0}")]
+    MobileSession(#[from] wacore::mobile::MobileSessionError),
     #[error("missing async runtime")]
     MissingRuntime,
+    #[error("an instance clock requires the instance-clock SDK feature")]
+    InstanceClockFeatureDisabled,
+    #[error("runtime and storage must share the same instance clock")]
+    InstanceClockMismatch,
+    #[error("invalid instance clock")]
+    InvalidInstanceClock(#[source] wacore::time::ClockError),
     #[error("missing persistence manager")]
     MissingPersistenceManager,
     #[error("missing transport factory")]
@@ -102,7 +115,9 @@ pub enum ClientBuilderError {
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("plugin task-drain timeout must be greater than zero")]
     InvalidPluginTaskDrainTimeout,
-    #[error("the configured backend does not support the inbound durability hook: {0}")]
+    #[error(
+        "the configured backend does not support the pending-inbound journal required by durability hooks: {0}"
+    )]
     UnsupportedDurabilityBackend(String),
     /// Two media backends were installed, or one was installed after assembly already bound the
     /// registry's. Silently ignoring the requested backend would leave a caller running on one it
@@ -114,15 +129,22 @@ pub enum ClientBuilderError {
     #[cfg(feature = "client-lifecycle")]
     #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]
     #[error("client lifecycle installation failed: {0}")]
-    LifecycleInstall(#[source] anyhow::Error),
+    LifecycleInstall(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("plugin host installation failed: {0}")]
-    PluginInstall(#[source] anyhow::Error),
+    PluginInstall(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("invalid plugin plan: {0}")]
     PluginPlan(#[from] PluginPlanError),
+}
+
+impl std::fmt::Debug for ClientBuilderError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Shared runtime, cache and sync configuration for both construction facades.
@@ -148,12 +170,22 @@ pub struct ClientOptions {
     pub presence_policy: PresencePolicy,
     /// Server certificate verification for every Noise handshake.
     pub noise_cert_policy: NoiseCertPolicy,
+    /// Additional exact HTTPS authorities for static media, including an optional port.
+    /// Intended for an application's CDN or local TLS fixtures. No redirects are allowed.
+    /// TLS trust remains the responsibility of the injected HTTP client.
+    pub additional_static_media_hosts: Vec<wacore::download::MediaHost>,
     /// `None` keeps the client's default prekey batch size.
     pub wanted_pre_key_count: Option<usize>,
     /// Optional `(burst, refill_per_minute)` override for outbound retry resends.
     pub resend_rate_limit: Option<(u32, u32)>,
     /// `None` disables periodic persistence; zero is rejected during build.
     pub background_saver_interval: Option<Duration>,
+    /// Stanzas processed concurrently while the offline backlog drains.
+    /// `0` auto-detects one per available core, capped at
+    /// 8; an explicit value is
+    /// clamped to the same range. Per-chat ordering is unaffected — the chat
+    /// lane owns that regardless of pool width.
+    pub offline_drain_permits: usize,
 }
 
 impl Default for ClientOptions {
@@ -166,9 +198,11 @@ impl Default for ClientOptions {
             watched_ab_props: Vec::new(),
             presence_policy: PresencePolicy::default(),
             noise_cert_policy: NoiseCertPolicy::default(),
+            additional_static_media_hosts: Vec::new(),
             wanted_pre_key_count: None,
             resend_rate_limit: None,
             background_saver_interval: None,
+            offline_drain_permits: 0,
         }
     }
 }
@@ -185,11 +219,9 @@ pub struct ClientBuilder {
     transport_factory: Option<Arc<dyn TransportFactory>>,
     http_client: Option<Arc<dyn HttpClient>>,
     options: ClientOptions,
-    custom_enc_handlers: HashMap<String, Arc<dyn EncHandler>>,
-    inbound_durability_hook: Option<Arc<dyn InboundDurabilityHook>>,
-    history_sync_capture_hook: Option<Arc<dyn HistorySyncCaptureHook>>,
-    history_sync_admission: Option<Arc<dyn HistorySyncAdmission>>,
-    connect_admission: Option<Arc<dyn ConnectAdmission>>,
+    // Keep unused extension configuration to one null pointer. The typed
+    // assembly payload is allocated only when an extension is registered.
+    extensions: Option<Box<ClientExtensions>>,
     task_instrument: Option<Arc<dyn wacore::stats::TaskInstrument>>,
     alloc_meter: Option<Arc<wacore::stats::AllocMeter>>,
     #[cfg(feature = "client-lifecycle")]
@@ -212,6 +244,73 @@ impl Default for ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Select a registered primary-mobile profile. Supply an explicit mobile transport factory.
+    /// The last mobile session setter replaces the previous role and session.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_session(mut self, session: Arc<crate::RegisteredMobileSession>) -> Self {
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Primary(session));
+        self
+    }
+
+    /// Select a native companion profile. The last mobile session setter wins.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+    ) -> Self {
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Companion(session));
+        self
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn has_primary_mobile_session(&self) -> bool {
+        self.mobile_session()
+            .is_some_and(|session| session.primary().is_some())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn mobile_companion_session(&self) -> Option<&Arc<crate::MobileCompanionSession>> {
+        self.mobile_session()
+            .and_then(|session| session.companion())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    fn mobile_session(&self) -> Option<&crate::mobile_session::MobileSession> {
+        self.extensions
+            .as_deref()
+            .and_then(|extensions| extensions.mobile_session.as_ref())
+    }
+
+    pub(crate) fn has_mobile_session(&self) -> bool {
+        #[cfg(feature = "mobile-core")]
+        {
+            self.mobile_session().is_some()
+        }
+        #[cfg(not(feature = "mobile-core"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn validate_persisted_session(
+        &self,
+        manager: &PersistenceManager,
+    ) -> Result<(), ClientBuilderError> {
+        let snapshot = manager.get_device_snapshot();
+        if snapshot.mobile_session.is_some() != self.has_mobile_session() {
+            return Err(ClientBuilderError::MobileSessionConfiguration(
+                "persisted role mismatch",
+            ));
+        }
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = self.mobile_session() {
+            session.validate_device(&snapshot)?;
+        }
+        Ok(())
+    }
+
     /// Create an empty builder. All four platform dependencies are required.
     pub fn new() -> Self {
         Self {
@@ -220,11 +319,7 @@ impl ClientBuilder {
             transport_factory: None,
             http_client: None,
             options: ClientOptions::default(),
-            custom_enc_handlers: HashMap::new(),
-            inbound_durability_hook: None,
-            history_sync_capture_hook: None,
-            history_sync_admission: None,
-            connect_admission: None,
+            extensions: None,
             task_instrument: None,
             alloc_meter: None,
             #[cfg(feature = "client-lifecycle")]
@@ -236,6 +331,10 @@ impl ClientBuilder {
             #[cfg(feature = "voip-control")]
             voip_media_backend: None,
         }
+    }
+
+    fn extensions_mut(&mut self) -> &mut ClientExtensions {
+        self.extensions.get_or_insert_default()
     }
 
     pub(crate) fn task_instrument(&self) -> Option<Arc<dyn wacore::stats::TaskInstrument>> {
@@ -350,13 +449,11 @@ impl ClientBuilder {
     /// Register a handler for one encrypted payload type before the client starts.
     /// The last registration for the same type wins. Custom handlers take
     /// precedence over built-in handlers; the registry is frozen at build time.
-    pub fn with_enc_handler<H>(mut self, payload_type: impl Into<String>, handler: H) -> Self
+    pub fn with_enc_handler<H>(self, payload_type: impl Into<String>, handler: H) -> Self
     where
         H: EncHandler + 'static,
     {
-        self.custom_enc_handlers
-            .insert(payload_type.into(), Arc::new(handler));
-        self
+        self.with_enc_handler_arc(payload_type, Arc::new(handler))
     }
 
     /// Register an already-shared encrypted payload handler, preserving its Arc
@@ -367,7 +464,9 @@ impl ClientBuilder {
         payload_type: impl Into<String>,
         handler: Arc<dyn EncHandler>,
     ) -> Self {
-        self.custom_enc_handlers
+        self.extensions_mut()
+            .custom_enc_handlers
+            .get_or_insert_default()
             .insert(payload_type.into(), handler);
         self
     }
@@ -377,7 +476,7 @@ impl ClientBuilder {
     where
         H: InboundDurabilityHook + 'static,
     {
-        self.inbound_durability_hook = Some(Arc::new(hook));
+        self.extensions_mut().inbound_durability_hook = Some(Arc::new(hook));
         self
     }
 
@@ -386,18 +485,53 @@ impl ClientBuilder {
         mut self,
         hook: Arc<dyn InboundDurabilityHook>,
     ) -> Self {
-        self.inbound_durability_hook = Some(hook);
+        self.extensions_mut().inbound_durability_hook = Some(hook);
+        self
+    }
+
+    /// Persist each complete group notification before effects and ACK.
+    /// See [`GroupNotificationDurabilityHook`] for cancellation and replay limits.
+    pub fn with_group_notification_durability_hook<Gh>(self, hook: Gh) -> Self
+    where
+        Gh: GroupNotificationDurabilityHook + 'static,
+    {
+        self.with_group_notification_durability_hook_arc(Arc::new(hook))
+    }
+
+    /// Register an already-shared hook. The last registration wins.
+    pub fn with_group_notification_durability_hook_arc(
+        mut self,
+        hook: Arc<dyn GroupNotificationDurabilityHook>,
+    ) -> Self {
+        self.extensions_mut().group_notification_durability_hook = Some(hook);
+        self
+    }
+
+    /// Retain self-sent history notifications and chunks before ACK/receipt.
+    /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
+    pub fn with_history_sync_durability_hook<H>(self, hook: H) -> Self
+    where
+        H: HistorySyncDurabilityHook + 'static,
+    {
+        self.with_history_sync_durability_hook_arc(Arc::new(hook))
+    }
+
+    /// Register a shared history recovery hook. The last registration wins.
+    pub fn with_history_sync_durability_hook_arc(
+        mut self,
+        hook: Arc<dyn HistorySyncDurabilityHook>,
+    ) -> Self {
+        self.extensions_mut().history_sync_durability_hook = Some(hook);
         self
     }
 
     /// Await history capture before its receipt, independently of message durability.
     /// See [`HistorySyncCaptureHook`] for input, cancellation and replay limits.
-    pub fn with_history_sync_capture_hook<H>(mut self, hook: H) -> Self
+    pub fn with_history_sync_capture_hook<H>(self, hook: H) -> Self
     where
         H: HistorySyncCaptureHook + 'static,
     {
-        self.history_sync_capture_hook = Some(Arc::new(hook));
-        self
+        self.with_history_sync_capture_hook_arc(Arc::new(hook))
     }
 
     /// Register an already-shared capture hook, preserving its Arc identity.
@@ -406,18 +540,17 @@ impl ClientBuilder {
         mut self,
         hook: Arc<dyn HistorySyncCaptureHook>,
     ) -> Self {
-        self.history_sync_capture_hook = Some(hook);
+        self.extensions_mut().history_sync_capture_hook = Some(hook);
         self
     }
 
     /// Register a synchronous policy that can reject inbound history-sync
     /// notifications before they create history-sync work.
-    pub fn with_history_sync_admission<A>(mut self, admission: A) -> Self
+    pub fn with_history_sync_admission<A>(self, admission: A) -> Self
     where
         A: HistorySyncAdmission + 'static,
     {
-        self.history_sync_admission = Some(Arc::new(admission));
-        self
+        self.with_history_sync_admission_arc(Arc::new(admission))
     }
 
     /// Register an already-shared history-sync admission policy.
@@ -425,23 +558,52 @@ impl ClientBuilder {
         mut self,
         admission: Arc<dyn HistorySyncAdmission>,
     ) -> Self {
-        self.history_sync_admission = Some(admission);
+        self.extensions_mut().history_sync_admission = Some(admission);
+        self
+    }
+
+    /// Configure the synchronous retry admission policy before services start.
+    /// The last registration wins. Live tuning belongs inside the policy.
+    pub fn with_retry_admission<A: crate::RetryAdmission + 'static>(self, policy: A) -> Self {
+        self.with_retry_admission_arc(Arc::new(policy))
+    }
+
+    /// Share a policy across clients. The last registration wins.
+    pub fn with_retry_admission_arc(mut self, policy: Arc<dyn crate::RetryAdmission>) -> Self {
+        self.extensions_mut().retry_admission = Some(policy);
+        self
+    }
+
+    /// Configure the synchronous decrypt failure admission policy before services start.
+    /// The last registration wins. Live tuning belongs inside the policy.
+    pub fn with_decrypt_failure_admission<A: crate::DecryptFailureAdmission + 'static>(
+        self,
+        policy: A,
+    ) -> Self {
+        self.with_decrypt_failure_admission_arc(Arc::new(policy))
+    }
+
+    /// Share a policy across clients. The last registration wins.
+    pub fn with_decrypt_failure_admission_arc(
+        mut self,
+        policy: Arc<dyn crate::DecryptFailureAdmission>,
+    ) -> Self {
+        self.extensions_mut().decrypt_failure_admission = Some(policy);
         self
     }
 
     /// Pace first and reconnect run-loop dials with a synchronous host policy.
     /// See [`ConnectAdmission`] for cancellation and reservation limits.
-    pub fn with_connect_admission<A>(mut self, admission: A) -> Self
+    pub fn with_connect_admission<A>(self, admission: A) -> Self
     where
         A: ConnectAdmission + 'static,
     {
-        self.connect_admission = Some(Arc::new(admission));
-        self
+        self.with_connect_admission_arc(Arc::new(admission))
     }
 
     /// Share a host's dial budget across clients. Manual `connect()` is unaffected.
     pub fn with_connect_admission_arc(mut self, admission: Arc<dyn ConnectAdmission>) -> Self {
-        self.connect_admission = Some(admission);
+        self.extensions_mut().connect_admission = Some(admission);
         self
     }
 
@@ -461,12 +623,15 @@ impl ClientBuilder {
     /// KB that cannot afford even the compressed frame plus the inflate state
     /// (~80 KB together) at the moment it arrives.
     ///
-    /// Turned off, every flag reads as its registry default, the value WA Web
+    /// Turned off, flags read as their registry defaults, the values WA Web
     /// itself uses before its first fetch: the server sees no `abt` request
     /// (whatsmeow never sends one) and accepts the client either way, but an
     /// account the server has 1:1-LID-migrated is not recognised as such from
     /// the props (`lid_one_on_one_migration_enabled` defaults to off), and
     /// privacy-token and trusted-contact-token gates run on their defaults.
+    /// Status messages whose Signal session depends on props wait for a known
+    /// catalog instead of assuming a namespace. Call `Client::fetch_props`
+    /// manually before receiving those messages when automatic fetch is off.
     pub fn with_ab_props_fetch(mut self, enabled: bool) -> Self {
         self.options.ab_props_fetch = enabled;
         self
@@ -532,6 +697,14 @@ impl ClientBuilder {
     /// Run periodic device persistence for the lifetime of the client.
     pub fn with_background_saver_interval(mut self, interval: Duration) -> Self {
         self.options.background_saver_interval = Some(interval);
+        self
+    }
+
+    /// Stanzas processed concurrently while the offline backlog drains;
+    /// `0` auto-detects one per available core, capped (see
+    /// [`ClientOptions::offline_drain_permits`]).
+    pub fn with_offline_drain_permits(mut self, permits: usize) -> Self {
+        self.options.offline_drain_permits = permits;
         self
     }
 
@@ -613,11 +786,40 @@ impl ClientBuilder {
                 .as_ref()
                 .cloned()
                 .ok_or(ClientBuilderError::MissingRuntime)?;
+            if runtime.has_instance_clock() && !cfg!(feature = "instance-clock") {
+                return Err(ClientBuilderError::InstanceClockFeatureDisabled);
+            }
             let persistence_manager = self
                 .persistence_manager
                 .as_ref()
                 .cloned()
                 .ok_or(ClientBuilderError::MissingPersistenceManager)?;
+            self.validate_persisted_session(&persistence_manager)?;
+            #[cfg(feature = "mobile-core")]
+            if self.has_mobile_session() {
+                let clock = runtime.instance_clock().ok_or(
+                    ClientBuilderError::MobileSessionConfiguration("missing instance clock"),
+                )?;
+                let reading = clock
+                    .reading()
+                    .map_err(ClientBuilderError::InvalidInstanceClock)?;
+                if reading.wall_time_millis() < 0 {
+                    return Err(ClientBuilderError::MobileSessionConfiguration(
+                        "negative instance clock",
+                    ));
+                }
+                if self.options.override_version.is_some() {
+                    return Err(ClientBuilderError::MobileSessionConfiguration(
+                        "mobile version belongs in its profile",
+                    ));
+                }
+            }
+            validate_clock_alignment(&runtime, &persistence_manager)?;
+            if let Some(clock) = runtime.instance_clock() {
+                clock
+                    .reading()
+                    .map_err(ClientBuilderError::InvalidInstanceClock)?;
+            }
             let transport_factory = self
                 .transport_factory
                 .as_ref()
@@ -646,8 +848,11 @@ impl ClientBuilder {
                 return Err(ClientBuilderError::InvalidPluginTaskDrainTimeout);
             }
 
-            if self.inbound_durability_hook.is_some() {
-                probe_durability_backend(&persistence_manager.backend()).await?;
+            if self.extensions.as_deref().is_some_and(|extensions| {
+                extensions.inbound_durability_hook.is_some()
+                    || extensions.history_sync_durability_hook.is_some()
+            }) {
+                probe_durability_backend(&persistence_manager.backend(), &runtime).await?;
             }
 
             self.finish(runtime, persistence_manager, transport_factory, http_client)
@@ -671,6 +876,8 @@ impl ClientBuilder {
             }
             None => runtime,
         };
+
+        validate_clock_alignment(&runtime, &persistence_manager)?;
 
         #[cfg(feature = "client-lifecycle")]
         let lifecycle_handler = self.lifecycle;
@@ -709,8 +916,14 @@ impl ClientBuilder {
                 #[cfg(feature = "plugins")]
                 plugin_host,
                 noise_cert_policy: options.noise_cert_policy,
-                history_sync_admission: self.history_sync_admission,
-                connect_admission: self.connect_admission,
+                additional_static_media_hosts: options
+                    .additional_static_media_hosts
+                    .into_boxed_slice(),
+                offline_drain_permits: options.offline_drain_permits,
+                ..self
+                    .extensions
+                    .map(|extensions| *extensions)
+                    .unwrap_or_default()
             },
         );
         let client = assembly.client();
@@ -745,15 +958,6 @@ impl ClientBuilder {
         #[cfg(feature = "client-lifecycle")]
         let mut construction = ClientConstructionGuard::new(Arc::clone(&client));
 
-        if !self.custom_enc_handlers.is_empty() {
-            let _ = client.install_enc_handlers(self.custom_enc_handlers);
-        }
-        if let Some(hook) = self.inbound_durability_hook {
-            let _ = client.inbound_durability_hook.set(hook);
-        }
-        if let Some(hook) = self.history_sync_capture_hook {
-            let _ = client.history_sync_capture_hook.set(hook);
-        }
         if options.skip_history_sync {
             client.set_skip_history_sync(true);
         }
@@ -808,13 +1012,13 @@ impl ClientBuilder {
                 client.shutdown_lifecycle().await;
                 #[cfg(feature = "plugins")]
                 if client.plugin_host.is_some() {
-                    return Err(ClientBuilderError::PluginInstall(anyhow::anyhow!(
-                        "client shutdown raced plugin publication"
-                    )));
+                    return Err(ClientBuilderError::PluginInstall(
+                        "client shutdown raced plugin publication".into(),
+                    ));
                 }
-                return Err(ClientBuilderError::LifecycleInstall(anyhow::anyhow!(
-                    "client shutdown raced lifecycle activation"
-                )));
+                return Err(ClientBuilderError::LifecycleInstall(
+                    "client shutdown raced lifecycle activation".into(),
+                ));
             }
         }
         #[cfg(feature = "client-lifecycle")]
@@ -823,7 +1027,30 @@ impl ClientBuilder {
     }
 }
 
+#[cold]
+#[inline(never)]
 async fn probe_durability_backend(
+    backend: &Arc<dyn crate::store::traits::Backend>,
+    runtime: &Arc<dyn Runtime>,
+) -> Result<(), ClientBuilderError> {
+    let backend = Arc::clone(backend);
+    let (send, receive) = futures::channel::oneshot::channel();
+    // Construction cancellation must not abandon a probe that a backend
+    // worker may already have inserted. The runtime owns its entire lifetime.
+    runtime.spawn_detached(Box::pin(async move {
+        let result = probe_durability_backend_owned(&backend).await;
+        let _ = send.send(result);
+    }));
+    receive.await.map_err(|_| {
+        ClientBuilderError::UnsupportedDurabilityBackend(
+            "pending-inbound probe worker stopped".to_string(),
+        )
+    })?
+}
+
+#[cold]
+#[inline(never)]
+async fn probe_durability_backend_owned(
     backend: &Arc<dyn crate::store::traits::Backend>,
 ) -> Result<(), ClientBuilderError> {
     const PROBE_JID: &str = "0@s.whatsapp.net";
@@ -832,23 +1059,115 @@ async fn probe_durability_backend(
     let map_err =
         |error: StoreError| ClientBuilderError::UnsupportedDurabilityBackend(error.to_string());
 
-    backend
-        .store_pending_inbound(PROBE_JID, PROBE_JID, &probe_id, PROBE_PAYLOAD)
+    use wacore::store::traits::{
+        PendingInboundKey, PendingInboundLease, PendingInboundMutation, PendingInboundPayload,
+        PendingInboundRevision,
+    };
+    let key = PendingInboundKey {
+        chat: "0@g.us",
+        sender: "0:1@s.whatsapp.net",
+        id: &probe_id,
+    };
+    let lease = PendingInboundLease::new(Arc::new(()));
+    let bound = PROBE_PAYLOAD.len();
+    if backend
+        .read_pending_inbound_bounded(key, bound, lease.clone())
         .await
-        .map_err(map_err)?;
-    let stored = backend
-        .get_pending_inbound(PROBE_JID, PROBE_JID, &probe_id)
-        .await
-        .map_err(map_err)?;
-    backend
-        .delete_pending_inbound(PROBE_JID, PROBE_JID, &probe_id)
-        .await
-        .map_err(map_err)?;
-
-    if stored.as_deref() != Some(PROBE_PAYLOAD) {
+        .map_err(map_err)?
+        .is_some()
+    {
         return Err(ClientBuilderError::UnsupportedDurabilityBackend(
-            "pending-inbound buffer did not round-trip".to_string(),
+            "pending-inbound probe identity already exists".to_string(),
         ));
+    }
+    let revision = PendingInboundRevision::for_bytes(PROBE_PAYLOAD);
+    let payload =
+        PendingInboundPayload::new(bytes::Bytes::from_static(PROBE_PAYLOAD), lease.clone());
+    let replaced = backend
+        .replace_pending_inbound_if(key, PendingInboundRevision::missing(), payload, bound)
+        .await;
+    if replaced
+        .as_ref()
+        .is_ok_and(|mutation| *mutation != PendingInboundMutation::Applied)
+    {
+        return Err(ClientBuilderError::UnsupportedDurabilityBackend(
+            "pending-inbound conditional insert did not apply".to_string(),
+        ));
+    }
+    // Attempt conditional cleanup even if the round-trip read fails. Never
+    // delete a replacement or an unrelated row through an unconditional path.
+    let stored = backend
+        .read_pending_inbound_bounded(key, bound, lease.clone())
+        .await;
+    let grouped = if replaced.is_ok() {
+        backend
+            .read_pending_inbound_group_bounded(
+                PendingInboundKey {
+                    chat: key.chat,
+                    sender: PROBE_JID,
+                    id: key.id,
+                },
+                bound,
+                lease.clone(),
+            )
+            .await
+    } else {
+        Ok(None)
+    };
+    // A reported insertion error can follow a visible commit. Its cleanup
+    // shares the successful probe's conditional-delete path, but only after
+    // the exact probe revision became visible. Never delete a successor.
+    let deleted = if replaced.is_ok()
+        || stored.as_ref().is_ok_and(|record| {
+            record
+                .as_ref()
+                .is_some_and(|record| record.revision() == revision)
+        }) {
+        backend
+            .delete_pending_inbound_if(key, revision, bound, lease.clone())
+            .await
+    } else {
+        Ok(PendingInboundMutation::Conflict)
+    };
+    replaced.map_err(map_err)?;
+    let stored = stored.map_err(map_err)?;
+    let grouped = grouped.map_err(map_err)?;
+    if grouped
+        .as_ref()
+        .map(|(sender, record)| (sender.as_str(), record.bytes()))
+        != Some((key.sender, PROBE_PAYLOAD))
+        || stored.as_ref().map(|record| record.bytes()) != Some(PROBE_PAYLOAD)
+        || stored.as_ref().map(|record| record.revision()) != Some(revision)
+        || deleted.map_err(map_err)? != PendingInboundMutation::Applied
+        || backend
+            .read_pending_inbound_bounded(key, bound, lease)
+            .await
+            .map_err(map_err)?
+            .is_some()
+    {
+        return Err(ClientBuilderError::UnsupportedDurabilityBackend(
+            "bounded pending-inbound CAS did not round-trip and clean up".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_clock_alignment(
+    runtime: &Arc<dyn Runtime>,
+    persistence: &PersistenceManager,
+) -> Result<(), ClientBuilderError> {
+    let runtime = runtime.instance_clock();
+    let storage = persistence.backend_ref().instance_clock();
+    if !cfg!(feature = "instance-clock") && (runtime.is_some() || storage.is_some()) {
+        return Err(ClientBuilderError::InstanceClockFeatureDisabled);
+    }
+    let aligned = match (runtime, storage) {
+        (None, None) => true,
+        (Some(runtime), Some(storage)) => Arc::ptr_eq(runtime, storage),
+        _ => false,
+    };
+    if !aligned {
+        return Err(ClientBuilderError::InstanceClockMismatch);
     }
     Ok(())
 }
@@ -891,13 +1210,25 @@ impl Drop for ClientConstructionGuard {
 
 #[derive(Default)]
 pub(super) struct ClientExtensions {
+    #[cfg(feature = "mobile-core")]
+    pub(super) mobile_session: Option<crate::mobile_session::MobileSession>,
+    pub(super) inbound_durability_hook: Option<Arc<dyn InboundDurabilityHook>>,
+    pub(super) history_sync_capture_hook: Option<Arc<dyn HistorySyncCaptureHook>>,
+    pub(super) history_sync_durability_hook: Option<Arc<dyn HistorySyncDurabilityHook>>,
+    pub(super) group_notification_durability_hook: Option<Arc<dyn GroupNotificationDurabilityHook>>,
+    pub(super) custom_enc_handlers: Option<HashMap<String, Arc<dyn EncHandler>>>,
+    pub(super) retry_admission: Option<Arc<dyn crate::RetryAdmission>>,
+    pub(super) decrypt_failure_admission: Option<Arc<dyn crate::DecryptFailureAdmission>>,
+
     #[cfg(feature = "client-lifecycle")]
     pub(super) lifecycle: Option<Arc<LifecycleRegistration>>,
     #[cfg(feature = "plugins")]
     pub(super) plugin_host: Option<Arc<PluginHost>>,
     pub(super) noise_cert_policy: NoiseCertPolicy,
+    pub(super) additional_static_media_hosts: Box<[wacore::download::MediaHost]>,
     pub(super) history_sync_admission: Option<Arc<dyn HistorySyncAdmission>>,
     pub(super) connect_admission: Option<Arc<dyn ConnectAdmission>>,
+    pub(super) offline_drain_permits: usize,
 }
 
 impl ClientAssembly {
@@ -972,7 +1303,7 @@ mod tests {
                 Arc<dyn crate::transport::Transport>,
                 async_channel::Receiver<crate::transport::TransportEvent>,
             ),
-            anyhow::Error,
+            crate::transport::TransportError,
         > {
             self.started
                 .send(())
@@ -982,7 +1313,7 @@ mod tests {
                 .recv()
                 .await
                 .map_err(|_| anyhow::anyhow!("transport release closed"))?;
-            Err(anyhow::anyhow!("injected transport stop"))
+            Err("injected transport stop".into())
         }
     }
 
@@ -991,7 +1322,10 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 let client = client
                     .upgrade()
@@ -1023,7 +1357,10 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 let client = client
                     .upgrade()
@@ -1057,14 +1394,17 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 assert_eq!(self.spawns.load(Ordering::SeqCst), 0);
                 *self
                     .installed_client
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client);
-                Err(anyhow::anyhow!("injected install failure"))
+                Err("injected install failure".into())
             })
         }
     }
@@ -1121,6 +1461,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mobile_persisted_role_cannot_load_through_web_builder() {
+        let builder = complete_builder().await;
+        let binding = wacore::store::MobileSessionBinding::new(
+            [1; 32],
+            builder
+                .persistence_manager
+                .as_ref()
+                .unwrap()
+                .get_device_snapshot()
+                .mobile_identity_hash(),
+            wacore::store::StoredMobilePlatform::Android,
+            vec![],
+            None,
+        )
+        .unwrap();
+        builder
+            .persistence_manager
+            .as_ref()
+            .unwrap()
+            .process_command(wacore::store::DeviceCommand::SetMobileSessionBinding(
+                binding,
+            ))
+            .await;
+        assert!(matches!(
+            builder.build().await,
+            Err(ClientBuilderError::MobileSessionConfiguration(
+                "persisted role mismatch"
+            ))
+        ));
+    }
+
+    struct RetryPolicy;
+    impl crate::RetryAdmission for RetryPolicy {
+        fn decide(&self, _: &crate::RetryContext<'_>) -> crate::RetryDecision {
+            crate::RetryDecision::Drop
+        }
+    }
+    struct DecryptPolicy;
+    impl crate::DecryptFailureAdmission for DecryptPolicy {
+        fn decide(&self, _: &crate::DecryptFailureContext<'_>) -> crate::DecryptFailureDecision {
+            crate::DecryptFailureDecision::AcknowledgeWithoutRetry
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_policies_are_assembled_with_last_registration_winning() {
+        let retry: Arc<dyn crate::RetryAdmission> = Arc::new(RetryPolicy);
+        let decrypt: Arc<dyn crate::DecryptFailureAdmission> = Arc::new(DecryptPolicy);
+        let client = complete_builder()
+            .await
+            .with_retry_admission(RetryPolicy)
+            .with_retry_admission_arc(retry.clone())
+            .with_decrypt_failure_admission(DecryptPolicy)
+            .with_decrypt_failure_admission_arc(decrypt.clone())
+            .build()
+            .await
+            .unwrap()
+            .into_client();
+        assert!(Arc::ptr_eq(
+            client.retry_admission.as_ref().unwrap(),
+            &retry
+        ));
+        assert!(Arc::ptr_eq(
+            client.decrypt_failure_admission.as_ref().unwrap(),
+            &decrypt
+        ));
+        let _ = client.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn durability_probes_round_trip_and_clean_up_without_deleting_other_rows() {
         let backend: Arc<dyn crate::store::traits::Backend> =
             Arc::new(wacore::store::in_memory::InMemoryBackend::new());
@@ -1129,9 +1539,10 @@ mod tests {
             .await
             .expect("seed unrelated row");
 
+        let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
         let (first, second) = futures::join!(
-            probe_durability_backend(&backend),
-            probe_durability_backend(&backend)
+            probe_durability_backend(&backend, &runtime),
+            probe_durability_backend(&backend, &runtime)
         );
         first.expect("first probe");
         second.expect("second probe");
@@ -1152,6 +1563,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn durability_probe_cleans_visible_insert_errors_and_cancelled_cleanup() {
+        use wacore::store::traits::ProtocolStore;
+        for cancel in [false, true] {
+            let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+            let erased: Arc<dyn crate::store::traits::Backend> = backend.clone();
+            let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
+            let gate = Arc::new(async_lock::Barrier::new(2));
+            if cancel {
+                backend.park_pending_delete(0, gate.clone());
+            } else {
+                backend.fail_next_pending_replace_after_commit();
+            }
+            let worker =
+                tokio::spawn(async move { probe_durability_backend(&erased, &runtime).await });
+            if cancel {
+                tokio::time::timeout(Duration::from_secs(5), gate.wait())
+                    .await
+                    .unwrap();
+                worker.abort();
+                assert!(matches!(worker.await, Err(error) if error.is_cancelled()));
+                backend.set_fail_pending_delete(None);
+                gate.wait().await;
+            } else {
+                assert!(worker.await.unwrap().is_err());
+            }
+            assert_eq!(
+                backend
+                    .delete_expired_pending_inbound(i64::MAX)
+                    .await
+                    .unwrap(),
+                0,
+                "a failed or cancelled construction must not strand its probe"
+            );
+        }
+    }
+
     struct CaptureOnly;
 
     #[async_trait::async_trait]
@@ -1162,9 +1610,76 @@ mod tests {
             _: &str,
             _: Option<waproto::whatsapp::message::HistorySyncType>,
             _: &[u8],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
+    }
+
+    struct HistoryRecovery;
+
+    #[async_trait::async_trait]
+    impl HistorySyncDurabilityHook for HistoryRecovery {
+        async fn on_notification(
+            &self,
+            _: &crate::HistorySyncKey,
+            _: &crate::HistorySyncMetadata<'_>,
+            _: &[u8],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+
+        async fn on_compressed_chunk(
+            &self,
+            _: &crate::HistorySyncKey,
+            _: &crate::HistorySyncMetadata<'_>,
+            _: &[u8],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn history_recovery_requires_a_capable_backend_and_preserves_registration() {
+        let hook: Arc<dyn HistorySyncDurabilityHook> = Arc::new(HistoryRecovery);
+        let (client, _) = complete_builder()
+            .await
+            .with_history_sync_durability_hook(HistoryRecovery)
+            .with_history_sync_durability_hook_arc(hook.clone())
+            .build()
+            .await
+            .unwrap()
+            .into_parts();
+        assert!(client.inbound_journal_enabled());
+        assert!(client.inbound_durability_hook.get().is_none());
+        assert!(client.history_sync_capture_hook.get().is_none());
+        assert!(Arc::ptr_eq(
+            client.history_sync_durability_hook.get().unwrap(),
+            &hook
+        ));
+
+        use diesel::{Connection, RunQueryDsl, SqliteConnection};
+        let db = format!(
+            "file:history_no_pending_{}?mode=memory&cache=shared",
+            std::process::id()
+        );
+        let backend = Arc::new(crate::store::SqliteStore::open(&db).await.unwrap());
+        let mut sql = SqliteConnection::establish(&db).unwrap();
+        diesel::sql_query("ALTER TABLE pending_inbound_messages RENAME TO unavailable_pending")
+            .execute(&mut sql)
+            .unwrap();
+        let persistence = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        let result = ClientBuilder::new()
+            .with_runtime(TokioRuntime)
+            .with_persistence_manager(persistence)
+            .with_transport_factory(MockTransportFactory::new())
+            .with_http_client(MockHttpClient)
+            .with_history_sync_durability_hook(HistoryRecovery)
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(ClientBuilderError::UnsupportedDurabilityBackend(_))
+        ));
     }
 
     struct MessageCommit;
@@ -1175,7 +1690,7 @@ mod tests {
             &self,
             _: Arc<Client>,
             _: &[crate::types::events::InboundMessage],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }
@@ -1412,34 +1927,103 @@ mod tests {
         assert_eq!(decisions.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn unused_extension_configuration_allocates_nothing() {
+        assert_eq!(
+            crate::test_alloc::min_allocs(0, ClientExtensions::default),
+            0
+        );
+        assert_eq!(crate::test_alloc::min_allocs(0, ClientBuilder::new), 0);
+        assert_eq!(
+            crate::test_alloc::min_allocs(2, || ClientBuilder::new()
+                .with_retry_admission(RetryPolicy)),
+            2
+        );
+        let shared: Arc<dyn crate::RetryAdmission> = Arc::new(RetryPolicy);
+        assert_eq!(
+            crate::test_alloc::min_allocs(1, || ClientBuilder::new()
+                .with_retry_admission_arc(shared.clone())),
+            1
+        );
+        let builder = ClientBuilder::new();
+        assert!(builder.extensions.is_none());
+        assert_eq!(size_of_val(&builder.extensions), size_of::<usize>());
+        eprintln!(
+            "ClientBuilder={} B; optional extension config={} B; configured payload={} B",
+            size_of::<ClientBuilder>(),
+            size_of_val(&builder.extensions),
+            size_of::<ClientExtensions>()
+        );
+        let extensions = ClientExtensions::default();
+        assert!(extensions.retry_admission.is_none());
+        assert!(extensions.decrypt_failure_admission.is_none());
+        assert!(extensions.custom_enc_handlers.is_none());
+        #[cfg(feature = "plugins")]
+        assert!(extensions.plugin_host.is_none());
+        #[cfg(feature = "client-lifecycle")]
+        assert!(extensions.lifecycle.is_none());
+        // Positive control: an owned opt-in policy does allocate its Arc.
+        assert_eq!(
+            crate::test_alloc::min_allocs(1, || ClientExtensions {
+                retry_admission: Some(Arc::new(RetryPolicy)),
+                ..Default::default()
+            }),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn assembly_is_inert_until_started() {
+        struct Policy(Arc<AtomicUsize>);
+        impl crate::RetryAdmission for Policy {
+            fn decide(&self, _: &crate::RetryContext<'_>) -> crate::RetryDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::RetryDecision::Accept
+            }
+        }
+        impl crate::DecryptFailureAdmission for Policy {
+            fn decide(
+                &self,
+                _: &crate::DecryptFailureContext<'_>,
+            ) -> crate::DecryptFailureDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::DecryptFailureDecision::RequestRetry
+            }
+        }
         let persistence_manager = Arc::new(
             PersistenceManager::new(crate::test_utils::create_test_backend().await)
                 .await
                 .expect("persistence manager"),
         );
-        let spawns = Arc::new(AtomicUsize::new(0));
-        let runtime = Arc::new(CountingRuntime {
-            spawns: Arc::clone(&spawns),
-        }) as Arc<dyn Runtime>;
-
-        let assembly = Client::assemble(
-            runtime,
-            persistence_manager,
-            Arc::new(MockTransportFactory::new()),
-            Arc::new(MockHttpClient),
-            None,
-            CacheConfig::default(),
-            ClientExtensions::default(),
-        );
-        assert_eq!(spawns.load(Ordering::SeqCst), 0);
-
-        let build = assembly.start();
-        // Two spawns: the LID-PN warm-up, and the startup retention sweep that
-        // reaps rows expired while the process was closed.
-        assert_eq!(spawns.load(Ordering::SeqCst), 2);
-        build.into_client().signal_shutdown_sync();
+        for configured in [false, true] {
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let decisions = Arc::new(AtomicUsize::new(0));
+            let runtime = Arc::new(CountingRuntime {
+                spawns: spawns.clone(),
+            }) as Arc<dyn Runtime>;
+            let mut extensions = ClientExtensions::default();
+            if configured {
+                let policy = Arc::new(Policy(decisions.clone()));
+                extensions.retry_admission = Some(policy.clone());
+                extensions.decrypt_failure_admission = Some(policy);
+            }
+            let assembly = Client::assemble(
+                runtime,
+                persistence_manager.clone(),
+                Arc::new(MockTransportFactory::new()),
+                Arc::new(MockHttpClient),
+                None,
+                CacheConfig::default(),
+                extensions,
+            );
+            assert_eq!(spawns.load(Ordering::SeqCst), 0);
+            let build = assembly.start();
+            // Existing LID-PN warm-up and startup retention sweep only, with or
+            // without synchronous policies. Construction never dispatches them.
+            assert_eq!(spawns.load(Ordering::SeqCst), 2);
+            assert_eq!(decisions.load(Ordering::SeqCst), 0);
+            build.into_client().signal_shutdown_sync();
+        }
     }
 
     #[tokio::test]
@@ -1461,7 +2045,7 @@ mod tests {
             .await
             .expect("client leaked during install");
         tokio::task::yield_now().await;
-        assert!(!leaked_client.is_running.load(Ordering::Acquire));
+        assert!(!leaked_client.driver_running(Ordering::Acquire));
 
         release_tx.send(()).await.expect("release installation");
         let client = build
@@ -1470,7 +2054,7 @@ mod tests {
             .expect("successful build")
             .into_client();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !client.is_running.load(Ordering::Acquire) {
+            while !client.driver_running(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1520,7 +2104,7 @@ mod tests {
                 .is_err(),
             "transport started before construction activation"
         );
-        assert!(!leaked_client.is_connecting.load(Ordering::Acquire));
+        assert!(!leaked_client.connection_attempt_active(Ordering::Acquire));
 
         install_release_tx
             .send(())
@@ -1594,7 +2178,7 @@ mod tests {
                 .expect("connect-finished sender closed")
         );
         assert!(transport_started_rx.try_recv().is_err());
-        assert!(!leaked_client.is_connecting.load(Ordering::Acquire));
+        assert!(!leaked_client.connection_attempt_active(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -1628,7 +2212,7 @@ mod tests {
             .await
             .expect("rejected run stop timeout")
             .expect("rejected run stopped");
-        assert!(!leaked_client.is_running.load(Ordering::Acquire));
+        assert!(!leaked_client.driver_running(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -1748,7 +2332,10 @@ mod tests {
         fn install(
             &self,
             _client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'_, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            '_,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             if !self.when_polled {
                 panic!("injected synchronous install panic");
             }

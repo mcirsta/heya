@@ -11,6 +11,10 @@ use std::time::Duration;
 use wacore::iq::mediaconn::MediaConnSpec;
 use wacore::time::Instant;
 
+#[derive(Debug, thiserror::Error)]
+#[error("media_conn refresh failed on a shared attempt: {0}")]
+struct SharedMediaConnError(String);
+
 /// Re-export protocol types from wacore.
 pub use wacore::iq::mediaconn::{HostType, MediaConnHost};
 
@@ -56,10 +60,15 @@ impl std::fmt::Debug for MediaConn {
 
 impl MediaConn {
     /// Check if this connection info has expired.
-    /// Uses the earlier of route TTL and auth TTL (auth may expire before routes).
+    /// Uses the process clock and the earlier route/auth TTL.
+    /// For an instance-clock client, use [`Self::is_expired_at`] with its monotonic clock.
     pub fn is_expired(&self) -> bool {
+        self.is_expired_at(Instant::now())
+    }
+
+    pub fn is_expired_at(&self, now: Instant) -> bool {
         let effective_ttl = self.auth_ttl.map_or(self.ttl, |at| self.ttl.min(at));
-        self.fetched_at.elapsed() > Duration::from_secs(effective_ttl)
+        now.saturating_duration_since(self.fetched_at) > Duration::from_secs(effective_ttl)
     }
 }
 
@@ -127,7 +136,7 @@ impl Client {
             ttl: response.ttl,
             auth_ttl: response.auth_ttl,
             hosts: response.hosts,
-            fetched_at: Instant::now(),
+            fetched_at: self.runtime.monotonic_time(),
         };
 
         // No fetch or auth invalidation followed this query: it can publish.
@@ -163,9 +172,26 @@ impl Client {
     async fn cached_media_conn(&self) -> Option<MediaConn> {
         let guard = self.media_conn.read().await;
         match &*guard {
-            Some(conn) if !conn.is_expired() => Some(conn.clone()),
+            Some(conn) if !conn.is_expired_at(self.runtime.monotonic_time()) => Some(conn.clone()),
             _ => None,
         }
+    }
+
+    /// Copy only the download route from a live cache entry. Warm downloads
+    /// need neither an owned auth token nor an intermediate host-vector clone.
+    pub(crate) async fn cached_download_route(
+        &self,
+    ) -> Result<Option<crate::download::MediaRoute>, IqError> {
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let route = self
+            .media_conn
+            .read()
+            .await
+            .as_ref()
+            .filter(|conn| !conn.is_expired_at(self.runtime.monotonic_time()))
+            .map(crate::download::MediaRoute::from);
+        self.check_media_conn_generation(generation)?;
+        Ok(route)
     }
 
     #[cfg_attr(
@@ -315,9 +341,7 @@ impl FailureClass {
             },
             // The predicates all answer false for these, leader or waiter
             // alike; the message keeps the cause readable.
-            Self::Other(message) => IqError::ParseError(anyhow::anyhow!(
-                "media_conn refresh failed on a shared attempt: {message}"
-            )),
+            Self::Other(message) => IqError::ParseError(Box::new(SharedMediaConnError(message))),
         }
     }
 }
@@ -453,6 +477,41 @@ mod tests {
     use std::time::Duration;
     use wacore_binary::builder::NodeBuilder;
     use wacore_binary::node::Node;
+
+    #[tokio::test]
+    async fn cached_download_route_preserves_order_expiry_and_generation_fence() {
+        let (client, _) = create_iq_test_client().await;
+        *client.media_conn.write().await = Some(MediaConn {
+            auth: "synthetic-auth-not-needed-for-downloads".into(),
+            ttl: 3600,
+            auth_ttl: Some(1200),
+            hosts: vec![
+                MediaConnHost::new("first.invalid".into()),
+                MediaConnHost::new("second.invalid".into()),
+            ],
+            fetched_at: Instant::now(),
+        });
+        let route = client.cached_download_route().await.unwrap().unwrap();
+        assert_eq!(
+            route
+                .hosts
+                .iter()
+                .map(|h| h.hostname.as_str())
+                .collect::<Vec<_>>(),
+            ["first.invalid", "second.invalid"]
+        );
+        client.media_conn.write().await.as_mut().unwrap().auth_ttl = Some(0);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(client.cached_download_route().await.unwrap().is_none());
+        client.media_conn.write().await.as_mut().unwrap().auth_ttl = Some(1200);
+        let held = client.media_conn.write().await;
+        let mut pending = Box::pin(client.cached_download_route());
+        assert!(futures::poll!(&mut pending).is_pending());
+        client.advance_generation_for_test(1, Ordering::AcqRel);
+        drop(held);
+        assert!(matches!(pending.await, Err(IqError::NotConnected)));
+        assert!(client.media_conn_flight.lock().unwrap().is_none());
+    }
 
     /// Callers in one burst: parallel AppState collections plus simultaneous
     /// media downloads all ask for the connection at once on a cold cache.
@@ -917,7 +976,7 @@ mod tests {
         drive_pending_until(old.as_mut(), || transport.sent().len() == 1).await;
         let mut old_waiter = Box::pin(client.refresh_media_conn(true));
         assert!(futures::poll!(&mut old_waiter).is_pending());
-        client.connection_generation.fetch_add(1, Ordering::AcqRel);
+        client.advance_generation_for_test(1, Ordering::AcqRel);
         let mut current = Box::pin(client.refresh_media_conn(true));
         drive_pending_until(current.as_mut(), || transport.sent().len() == 2).await;
         answer_frame(&client, &transport, 0, "retired-auth", 3600).await;

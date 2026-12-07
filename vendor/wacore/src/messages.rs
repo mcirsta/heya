@@ -1,15 +1,60 @@
-use anyhow::{Result, anyhow};
 use base64::Engine as _;
-use buffa::MessageView;
 use compact_str::CompactString;
 use sha2::{Digest, Sha256};
+use waproto::protobuf::MessageView;
 // Encode/decode of proto trees is routed through `waproto::codec` so the tree is
 // instantiated once in waproto; tests still call the trait methods directly.
 #[cfg(test)]
-use buffa::Message as _;
+use waproto::protobuf::Message as _;
 use waproto::whatsapp as wa;
 
 pub struct MessageUtils;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PaddingError {
+    #[error("plaintext is empty, cannot unpad")]
+    Empty,
+    #[error("invalid padding length: {0}")]
+    InvalidLength(usize),
+    #[error("invalid padding bytes")]
+    InvalidBytes,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PlaintextDecodeError {
+    #[error("{0}")]
+    Padding(#[from] PaddingError),
+    #[error("{0}")]
+    Wire(#[from] waproto::protobuf::DecodeError),
+    #[error("Failed to decode decrypted plaintext: {0}")]
+    Decode(#[source] waproto::protobuf::DecodeError),
+    #[error("inline history-sync payload had no decoded notification")]
+    MissingHistoryNotification,
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum ParticipantHashError {
+    #[error("participant list is too large to hash: {0} bytes of rendered JIDs")]
+    InputTooLarge(usize),
+    #[error("failed to encode phash: {0:?}")]
+    Encoding(base64::EncodeSliceError),
+    #[error("phash is not valid utf-8: {0:?}")]
+    Utf8(#[source] std::str::Utf8Error),
+}
+
+debug_as_display!(ParticipantHashError);
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MessageInfoError {
+    #[error("{0}")]
+    Attribute(#[from] wacore_binary::BinaryError),
+    #[error("message stanza has an empty required 'id' attribute")]
+    EmptyId,
+}
 
 /// Names a JID-valued protobuf string field without requiring it to exist as a
 /// `String`: the DSM destination, and the group id on the sender-key
@@ -163,7 +208,7 @@ impl MessageUtils {
     /// over the whole tree on this per-recipient send hot path.
     pub fn encode_and_pad(msg: &wa::Message) -> Vec<u8> {
         let pad = Self::random_pad_len();
-        let mut cache = buffa::SizeCache::new();
+        let mut cache = waproto::protobuf::SizeCache::new();
         let size = waproto::codec::message_compute_size(msg, &mut cache);
         let mut buf = Vec::with_capacity(size + pad as usize);
         waproto::codec::message_write_to(msg, &mut cache, &mut buf);
@@ -196,13 +241,13 @@ impl MessageUtils {
         );
         push_wire_tag(
             TAG_SENDER_KEY_DISTRIBUTION_MESSAGE,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut buf,
         );
         push_varint(inner_len as u64, &mut buf);
         push_wire_tag(
             TAG_SKDM_GROUP_ID,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut buf,
         );
         push_varint(group_len as u64, &mut buf);
@@ -229,11 +274,11 @@ impl MessageUtils {
     ) -> Vec<u8> {
         let pad = Self::random_pad_len();
         // Size the extra mci once; the same cache feeds the write below.
-        let mut c_cache = buffa::SizeCache::new();
+        let mut c_cache = waproto::protobuf::SizeCache::new();
         let extra_inner = extra_context
             .map(|c| waproto::codec::message_context_info_compute_size(c, &mut c_cache));
         let extra_len = extra_inner.map_or(0, |sz| len_delimited_len(TAG_MESSAGE_CONTEXT_INFO, sz));
-        let mut msg_cache = buffa::SizeCache::new();
+        let mut msg_cache = waproto::protobuf::SizeCache::new();
         let msg_size = waproto::codec::message_compute_size(msg, &mut msg_cache);
         let mut buf = Vec::with_capacity(msg_size + extra_len + pad as usize);
         waproto::codec::message_write_to(msg, &mut msg_cache, &mut buf);
@@ -259,7 +304,7 @@ impl MessageUtils {
         extra_context: Option<&wa::MessageContextInfo>,
     ) -> Vec<u8> {
         let pad = Self::random_pad_len();
-        let mut c_cache = buffa::SizeCache::new();
+        let mut c_cache = waproto::protobuf::SizeCache::new();
         let extra_inner = extra_context
             .map(|c| waproto::codec::message_context_info_compute_size(c, &mut c_cache));
         let extra_len = extra_inner.map_or(0, |sz| len_delimited_len(TAG_MESSAGE_CONTEXT_INFO, sz));
@@ -325,13 +370,13 @@ impl MessageUtils {
         const MAX_PAD: usize = 16;
 
         let mci_field_len = extra_context.map_or(0, |m| {
-            let mut c = buffa::SizeCache::new();
+            let mut c = waproto::protobuf::SizeCache::new();
             len_delimited_len(
                 TAG_MESSAGE_CONTEXT_INFO,
                 waproto::codec::message_context_info_compute_size(m, &mut c),
             )
         });
-        let mut msg_cache = buffa::SizeCache::new();
+        let mut msg_cache = waproto::protobuf::SizeCache::new();
         let content_len = waproto::codec::message_compute_size(message, &mut msg_cache);
         let dest_len = destination_jid.encoded_len();
 
@@ -352,13 +397,13 @@ impl MessageUtils {
         let mut own_devices = Vec::with_capacity(own_cap);
         push_wire_tag(
             TAG_DEVICE_SENT_MESSAGE,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut own_devices,
         );
         push_varint(dsm_len as u64, &mut own_devices); // DeviceSentMessage length
         push_wire_tag(
             TAG_DSM_DESTINATION_JID,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut own_devices,
         );
         push_varint(dest_len as u64, &mut own_devices);
@@ -396,7 +441,7 @@ impl MessageUtils {
         const MAX_PAD: usize = 16;
 
         let mci_field_len = extra_context.map_or(0, |m| {
-            let mut c = buffa::SizeCache::new();
+            let mut c = waproto::protobuf::SizeCache::new();
             len_delimited_len(
                 TAG_MESSAGE_CONTEXT_INFO,
                 waproto::codec::message_context_info_compute_size(m, &mut c),
@@ -414,13 +459,13 @@ impl MessageUtils {
         let mut own_devices = Vec::with_capacity(own_cap);
         push_wire_tag(
             TAG_DEVICE_SENT_MESSAGE,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut own_devices,
         );
         push_varint(dsm_len as u64, &mut own_devices); // DeviceSentMessage length
         push_wire_tag(
             TAG_DSM_DESTINATION_JID,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut own_devices,
         );
         push_varint(dest_len as u64, &mut own_devices);
@@ -455,13 +500,13 @@ impl MessageUtils {
         // mci struct (not a temp Vec): it is small and encoded straight into each buffer.
         let mci = message.message_context_info.take();
         let mci_field_len = mci.as_ref().map_or(0, |m| {
-            let mut c = buffa::SizeCache::new();
+            let mut c = waproto::protobuf::SizeCache::new();
             len_delimited_len(
                 TAG_MESSAGE_CONTEXT_INFO,
                 waproto::codec::message_context_info_compute_size(m, &mut c),
             )
         });
-        let mut msg_cache = buffa::SizeCache::new();
+        let mut msg_cache = waproto::protobuf::SizeCache::new();
         let content_len = waproto::codec::message_compute_size(&message, &mut msg_cache);
         let dest_len = destination_jid.encoded_len();
 
@@ -474,13 +519,13 @@ impl MessageUtils {
         let mut own_devices = Vec::with_capacity(own_cap);
         push_wire_tag(
             TAG_DEVICE_SENT_MESSAGE,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut own_devices,
         );
         push_varint(dsm_len as u64, &mut own_devices); // DeviceSentMessage length
         push_wire_tag(
             TAG_DSM_DESTINATION_JID,
-            buffa::encoding::WireType::LengthDelimited,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
             &mut own_devices,
         );
         push_varint(dest_len as u64, &mut own_devices);
@@ -511,7 +556,7 @@ impl MessageUtils {
     )]
     pub fn participant_list_hash<'a>(
         devices: impl IntoIterator<Item = &'a wacore_binary::Jid>,
-    ) -> Result<CompactString> {
+    ) -> Result<CompactString, ParticipantHashError> {
         // Format every device into one shared arena and sort range views over
         // it instead of a heap String per device (this runs over the full
         // device set of a send). Sorting the slices is the same lexicographic
@@ -534,7 +579,17 @@ impl MessageUtils {
             jid.push_phash_form_to(&mut arena);
             ranges.push((start as u32, arena.len() as u32));
         }
-        // The offsets above only ever grow, so one check on the finished arena
+        Self::hash_participant_ranges(&arena, &mut ranges)
+    }
+
+    // Keep the sort and hash shared across the public iterator API's
+    // monomorphizations; only rendering the input depends on the iterator.
+    #[inline(never)]
+    fn hash_participant_ranges(
+        arena: &str,
+        ranges: &mut [(u32, u32)],
+    ) -> Result<CompactString, ParticipantHashError> {
+        // The rendered offsets only ever grow, so one check on the finished arena
         // covers every one of them: if the whole arena addresses in a `u32`,
         // then so did each `start` and `end` recorded from it. A device set
         // that large cannot come from a group -- it would need ~100M JIDs --
@@ -543,10 +598,7 @@ impl MessageUtils {
         // rather than trusted. Checking here instead of per JID keeps it to a
         // single comparison, and the ranges are not read before this point.
         if u32::try_from(arena.len()).is_err() {
-            return Err(anyhow!(
-                "participant list is too large to hash: {} bytes of rendered JIDs",
-                arena.len()
-            ));
+            return Err(ParticipantHashError::InputTooLarge(arena.len()));
         }
         // Compare and hash over the bytes, not the `String`: indexing a `str`
         // re-checks a UTF-8 boundary at both ends of every probe, and the sort
@@ -562,7 +614,15 @@ impl MessageUtils {
         // only bought a string match and a per-`update` enum dispatch, plus two
         // fallible steps that could not fail once the name was a literal.
         let mut h = Sha256::new();
-        for &(start, end) in &ranges {
+        if let Some((&(mut start, mut end), rest)) = ranges.split_first() {
+            // Adjacent ranges already form one slice in the sorted byte stream.
+            for &(next_start, next_end) in rest {
+                if next_start != end {
+                    h.update(&arena[start as usize..end as usize]);
+                    start = next_start;
+                }
+                end = next_end;
+            }
             h.update(&arena[start as usize..end as usize]);
         }
 
@@ -580,9 +640,8 @@ impl MessageUtils {
         out[..2].copy_from_slice(b"2:");
         let encoded = base64::prelude::BASE64_STANDARD_NO_PAD
             .encode_slice(&full_hash[..6], &mut out[2..])
-            .map_err(|e| anyhow!("failed to encode phash: {:?}", e))?;
-        let out = std::str::from_utf8(&out[..2 + encoded])
-            .map_err(|e| anyhow!("phash is not valid utf-8: {:?}", e))?;
+            .map_err(ParticipantHashError::Encoding)?;
+        let out = std::str::from_utf8(&out[..2 + encoded]).map_err(ParticipantHashError::Utf8)?;
         Ok(CompactString::from(out))
     }
 
@@ -597,27 +656,27 @@ impl MessageUtils {
         Self::participant_list_hash(participants).is_ok_and(|computed| computed == expected)
     }
 
-    pub fn unpadded_message_len(plaintext: &[u8], version: u8) -> Result<usize> {
+    pub fn unpadded_message_len(plaintext: &[u8], version: u8) -> Result<usize, PaddingError> {
         if version == 3 {
             return Ok(plaintext.len());
         }
         if plaintext.is_empty() {
-            return Err(anyhow::anyhow!("plaintext is empty, cannot unpad"));
+            return Err(PaddingError::Empty);
         }
         let pad_len = plaintext[plaintext.len() - 1] as usize;
         if pad_len == 0 || pad_len > plaintext.len() {
-            return Err(anyhow::anyhow!("invalid padding length: {}", pad_len));
+            return Err(PaddingError::InvalidLength(pad_len));
         }
         let (data, padding) = plaintext.split_at(plaintext.len() - pad_len);
         for &byte in padding {
             if byte != pad_len as u8 {
-                return Err(anyhow::anyhow!("invalid padding bytes"));
+                return Err(PaddingError::InvalidBytes);
             }
         }
         Ok(data.len())
     }
 
-    pub fn unpad_message_ref(plaintext: &[u8], version: u8) -> Result<&[u8]> {
+    pub fn unpad_message_ref(plaintext: &[u8], version: u8) -> Result<&[u8], PaddingError> {
         let unpadded_len = Self::unpadded_message_len(plaintext, version)?;
         Ok(&plaintext[..unpadded_len])
     }
@@ -628,13 +687,15 @@ impl MessageUtils {
 /// Unpads the plaintext (using the given padding version) and decodes the
 /// protobuf bytes into a WhatsApp Message. This is the pure,
 /// runtime-independent portion of `handle_decrypted_plaintext`.
-pub fn decode_plaintext(padded_plaintext: &[u8], padding_version: u8) -> Result<wa::Message> {
+pub fn decode_plaintext(
+    padded_plaintext: &[u8],
+    padding_version: u8,
+) -> Result<wa::Message, PlaintextDecodeError> {
     let plaintext_slice = MessageUtils::unpad_message_ref(padded_plaintext, padding_version)?;
     // Route through the pinned codec entry point so the Message decode tree
     // (BotMetadata/ProtocolMessage/ContextInfo merge_field, etc.) is
     // instantiated once in waproto instead of copied into every calling crate.
-    waproto::codec::message_decode(plaintext_slice)
-        .map_err(|e| anyhow::anyhow!("Failed to decode decrypted plaintext: {e}"))
+    waproto::codec::message_decode(plaintext_slice).map_err(PlaintextDecodeError::Decode)
 }
 
 /// History-sync metadata detached from a decoded plaintext while the large
@@ -669,7 +730,7 @@ impl From<wa::message::HistorySyncNotification> for DetachedHistorySyncNotificat
 pub fn decode_plaintext_detached_history_sync(
     padded_plaintext: Vec<u8>,
     padding_version: u8,
-) -> Result<(wa::Message, Option<DetachedHistorySyncNotification>)> {
+) -> Result<(wa::Message, Option<DetachedHistorySyncNotification>), PlaintextDecodeError> {
     decode_unpadded_detached_history_sync(unpad_plaintext(padded_plaintext, padding_version)?)
 }
 
@@ -679,7 +740,10 @@ pub fn decode_plaintext_detached_history_sync(
 /// bytes in between are worth having on their own: a payload that unpads
 /// cleanly but does not decode is a protocol change, while one that fails here
 /// is a corrupt frame. Returns `Bytes`, so passing it on costs a refcount bump.
-pub fn unpad_plaintext(padded_plaintext: Vec<u8>, padding_version: u8) -> Result<bytes::Bytes> {
+pub fn unpad_plaintext(
+    padded_plaintext: Vec<u8>,
+    padding_version: u8,
+) -> Result<bytes::Bytes, PaddingError> {
     let unpadded_len = MessageUtils::unpadded_message_len(&padded_plaintext, padding_version)?;
     Ok(bytes::Bytes::from(padded_plaintext).slice(0..unpadded_len))
 }
@@ -690,7 +754,7 @@ pub fn unpad_plaintext(padded_plaintext: Vec<u8>, padding_version: u8) -> Result
 /// Only the generated schema tags needed to reach the inline byte field are
 /// inspected. The field is removed from a lazily rewritten wire buffer before
 /// the regular generated decoder runs, so the large payload is never copied
-/// into the owned protobuf tree. Every other field is still decoded by Buffa's
+/// into the owned protobuf tree. Every other field is still decoded by the
 /// generated implementation, keeping protobuf merge and unknown-field
 /// semantics in one place.
 ///
@@ -698,7 +762,7 @@ pub fn unpad_plaintext(padded_plaintext: Vec<u8>, padding_version: u8) -> Result
 /// [`decode_plaintext_detached_history_sync`] to do both in one call.
 pub fn decode_unpadded_detached_history_sync(
     source: bytes::Bytes,
-) -> Result<(wa::Message, Option<DetachedHistorySyncNotification>)> {
+) -> Result<(wa::Message, Option<DetachedHistorySyncNotification>), PlaintextDecodeError> {
     // Mirror `unwrap_device_sent`: once a DSM carries an inner message, only
     // that message is dispatched. Inspecting just this generated-tag path
     // avoids decoding/materializing the complete MessageView graph.
@@ -728,15 +792,15 @@ pub fn decode_unpadded_detached_history_sync(
     #[cfg(feature = "tracing")]
     let _materialize_guard = materialize_span.enter();
     let encoded = redaction.rewritten.as_deref().unwrap_or(&source);
-    let mut message = waproto::codec::message_decode(encoded)
-        .map_err(|e| anyhow::anyhow!("Failed to decode decrypted plaintext: {e}"))?;
+    let mut message =
+        waproto::codec::message_decode(encoded).map_err(PlaintextDecodeError::Decode)?;
 
     let mut history_sync =
         take_history_sync_notification(&mut message).map(DetachedHistorySyncNotification::from);
     if let Some(payload_range) = redaction.detached_value {
         let detached = history_sync
             .as_mut()
-            .ok_or_else(|| anyhow!("inline history-sync payload had no decoded notification"))?;
+            .ok_or(PlaintextDecodeError::MissingHistoryNotification)?;
         detached.inline_payload = Some(source.slice(payload_range));
     }
 
@@ -769,13 +833,63 @@ struct WireRedaction {
     detached_value: Option<std::ops::Range<usize>>,
 }
 
+/// Original notification fragments, including unknown fields. Concatenating
+/// repeated singular submessages preserves protobuf merge semantics. Slices
+/// share the carrier so even large inline payloads are not copied here.
+pub fn history_sync_notification_wire(
+    source: &bytes::Bytes,
+) -> Result<Vec<bytes::Bytes>, waproto::protobuf::DecodeError> {
+    let path = if contains_nested_message_field(source, DEVICE_SENT_INNER_MESSAGE_PATH)? {
+        DEVICE_SENT_HISTORY_PAYLOAD_PATH
+    } else {
+        DIRECT_HISTORY_PAYLOAD_PATH
+    };
+    let mut fragments = Vec::new();
+    collect_nested_wire(source, &path[..path.len() - 1], &mut fragments)?;
+    Ok(fragments)
+}
+
+fn collect_nested_wire(
+    source: &bytes::Bytes,
+    path: &[u32],
+    fragments: &mut Vec<bytes::Bytes>,
+) -> Result<(), waproto::protobuf::DecodeError> {
+    let Some((&field, rest)) = path.split_first() else {
+        fragments.push(source.clone());
+        return Ok(());
+    };
+    let mut remaining = source.as_ref();
+    while !remaining.is_empty() {
+        let mut after_tag = remaining;
+        let tag = waproto::protobuf::encoding::Tag::decode(&mut after_tag)?;
+        if tag.field_number() == field
+            && tag.wire_type() == waproto::protobuf::encoding::WireType::LengthDelimited
+        {
+            let range = length_delimited_value_range(source.len(), after_tag)?;
+            collect_nested_wire(&source.slice(range.clone()), rest, fragments)?;
+            remaining = &source[range.end..];
+        } else {
+            waproto::protobuf::encoding::skip_field_depth(
+                tag,
+                &mut after_tag,
+                waproto::protobuf::RECURSION_LIMIT,
+            )?;
+            remaining = after_tag;
+        }
+    }
+    Ok(())
+}
+
 /// Whether a nested message field path is set on the wire.
 ///
 /// This deliberately recognizes only length-delimited fields, the schema wire
 /// type for every segment in the supplied generated-tag paths. A mismatched
 /// known field is left for the regular decoder to reject with its canonical
 /// error after routing has been selected.
-fn contains_nested_message_field(message: &[u8], path: &[u32]) -> Result<bool, buffa::DecodeError> {
+fn contains_nested_message_field(
+    message: &[u8],
+    path: &[u32],
+) -> Result<bool, waproto::protobuf::DecodeError> {
     let Some((&field_number, remaining_path)) = path.split_first() else {
         return Ok(false);
     };
@@ -783,9 +897,9 @@ fn contains_nested_message_field(message: &[u8], path: &[u32]) -> Result<bool, b
     let mut remaining = message;
     while !remaining.is_empty() {
         let mut after_tag = remaining;
-        let tag = buffa::encoding::Tag::decode(&mut after_tag)?;
+        let tag = waproto::protobuf::encoding::Tag::decode(&mut after_tag)?;
         if tag.field_number() == field_number
-            && tag.wire_type() == buffa::encoding::WireType::LengthDelimited
+            && tag.wire_type() == waproto::protobuf::encoding::WireType::LengthDelimited
         {
             let value_range = length_delimited_value_range(message.len(), after_tag)?;
             if remaining_path.is_empty()
@@ -795,7 +909,11 @@ fn contains_nested_message_field(message: &[u8], path: &[u32]) -> Result<bool, b
             }
             remaining = &message[value_range.end..];
         } else {
-            buffa::encoding::skip_field_depth(tag, &mut after_tag, buffa::RECURSION_LIMIT)?;
+            waproto::protobuf::encoding::skip_field_depth(
+                tag,
+                &mut after_tag,
+                waproto::protobuf::RECURSION_LIMIT,
+            )?;
             remaining = after_tag;
         }
     }
@@ -810,7 +928,7 @@ fn redact_nested_bytes_field(
     message: &[u8],
     absolute_offset: usize,
     path: &[u32],
-) -> Result<WireRedaction, buffa::DecodeError> {
+) -> Result<WireRedaction, waproto::protobuf::DecodeError> {
     let Some((&field_number, remaining_path)) = path.split_first() else {
         return Ok(WireRedaction::default());
     };
@@ -822,10 +940,10 @@ fn redact_nested_bytes_field(
     while !remaining.is_empty() {
         let field_start = message.len() - remaining.len();
         let mut after_tag = remaining;
-        let tag = buffa::encoding::Tag::decode(&mut after_tag)?;
+        let tag = waproto::protobuf::encoding::Tag::decode(&mut after_tag)?;
 
         if tag.field_number() == field_number
-            && tag.wire_type() == buffa::encoding::WireType::LengthDelimited
+            && tag.wire_type() == waproto::protobuf::encoding::WireType::LengthDelimited
         {
             let tag_end = message.len() - after_tag.len();
             let value_range = length_delimited_value_range(message.len(), after_tag)?;
@@ -859,7 +977,11 @@ fn redact_nested_bytes_field(
 
             remaining = &message[value_range.end..];
         } else {
-            buffa::encoding::skip_field_depth(tag, &mut after_tag, buffa::RECURSION_LIMIT)?;
+            waproto::protobuf::encoding::skip_field_depth(
+                tag,
+                &mut after_tag,
+                waproto::protobuf::RECURSION_LIMIT,
+            )?;
             remaining = after_tag;
         }
     }
@@ -873,15 +995,16 @@ fn redact_nested_bytes_field(
 fn length_delimited_value_range(
     message_len: usize,
     mut after_tag: &[u8],
-) -> Result<std::ops::Range<usize>, buffa::DecodeError> {
-    let value_len = buffa::encoding::decode_varint(&mut after_tag)?;
-    let value_len = usize::try_from(value_len).map_err(|_| buffa::DecodeError::MessageTooLarge)?;
+) -> Result<std::ops::Range<usize>, waproto::protobuf::DecodeError> {
+    let value_len = waproto::protobuf::encoding::decode_varint(&mut after_tag)?;
+    let value_len =
+        usize::try_from(value_len).map_err(|_| waproto::protobuf::DecodeError::MessageTooLarge)?;
     let value_start = message_len - after_tag.len();
     let value_end = value_start
         .checked_add(value_len)
-        .ok_or(buffa::DecodeError::MessageTooLarge)?;
+        .ok_or(waproto::protobuf::DecodeError::MessageTooLarge)?;
     if value_end > message_len {
-        return Err(buffa::DecodeError::UnexpectedEof);
+        return Err(waproto::protobuf::DecodeError::UnexpectedEof);
     }
     Ok(value_start..value_end)
 }
@@ -890,21 +1013,19 @@ fn length_delimited_value_range(
 pub fn decode_plaintext_view(
     padded_plaintext: &[u8],
     padding_version: u8,
-) -> Result<wa::MessageView<'_>> {
+) -> Result<wa::MessageView<'_>, PlaintextDecodeError> {
     let plaintext_slice = MessageUtils::unpad_message_ref(padded_plaintext, padding_version)?;
-    wa::MessageView::decode_view(plaintext_slice)
-        .map_err(|e| anyhow::anyhow!("Failed to decode decrypted plaintext: {e}"))
+    wa::MessageView::decode_view(plaintext_slice).map_err(PlaintextDecodeError::Decode)
 }
 
-/// Decode a plaintext buffer into a self-contained Buffa view.
+/// Decode a plaintext buffer into a self-contained protobuf view.
 pub fn decode_plaintext_owned_view(
     padded_plaintext: Vec<u8>,
     padding_version: u8,
-) -> Result<wa::MessageOwnedView> {
+) -> Result<wa::MessageOwnedView, PlaintextDecodeError> {
     let unpadded_len = MessageUtils::unpadded_message_len(&padded_plaintext, padding_version)?;
     let plaintext = bytes::Bytes::from(padded_plaintext).slice(0..unpadded_len);
-    wa::MessageOwnedView::decode(plaintext)
-        .map_err(|e| anyhow::anyhow!("Failed to decode decrypted plaintext: {e}"))
+    wa::MessageOwnedView::decode(plaintext).map_err(PlaintextDecodeError::Decode)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -916,14 +1037,14 @@ pub struct SenderKeyDistributionOnlyPlaintext<'a> {
 pub fn sender_key_distribution_only_plaintext(
     padded_plaintext: &[u8],
     padding_version: u8,
-) -> Result<Option<SenderKeyDistributionOnlyPlaintext<'_>>> {
+) -> Result<Option<SenderKeyDistributionOnlyPlaintext<'_>>, PlaintextDecodeError> {
     let plaintext_slice = MessageUtils::unpad_message_ref(padded_plaintext, padding_version)?;
     if !has_only_sender_key_distribution_top_level_fields(plaintext_slice)? {
         return Ok(None);
     }
 
-    let view = wa::MessageView::decode_view(plaintext_slice)
-        .map_err(|e| anyhow::anyhow!("Failed to decode decrypted plaintext: {e}"))?;
+    let view =
+        wa::MessageView::decode_view(plaintext_slice).map_err(PlaintextDecodeError::Decode)?;
     let axolotl_sender_key_distribution_message = view
         .sender_key_distribution_message
         .as_option()
@@ -936,14 +1057,14 @@ pub fn sender_key_distribution_only_plaintext(
 
 pub fn has_only_sender_key_distribution_top_level_fields(
     encoded: &[u8],
-) -> Result<bool, buffa::DecodeError> {
+) -> Result<bool, waproto::protobuf::DecodeError> {
     // Generated tag constants, so a proto renumber updates the classifier
     // instead of silently misrouting SKDM-only messages.
     use waproto::tags::message as m;
     let mut cur = encoded;
     let mut has_sender_key_distribution = false;
     while !cur.is_empty() {
-        let tag = buffa::encoding::Tag::decode(&mut cur)?;
+        let tag = waproto::protobuf::encoding::Tag::decode(&mut cur)?;
         match tag.field_number() {
             m::SENDER_KEY_DISTRIBUTION_MESSAGE
             | m::FAST_RATCHET_KEY_SENDER_KEY_DISTRIBUTION_MESSAGE => {
@@ -952,7 +1073,11 @@ pub fn has_only_sender_key_distribution_top_level_fields(
             m::MESSAGE_CONTEXT_INFO => {}
             _ => return Ok(false),
         }
-        buffa::encoding::skip_field_depth(tag, &mut cur, buffa::RECURSION_LIMIT)?;
+        waproto::protobuf::encoding::skip_field_depth(
+            tag,
+            &mut cur,
+            waproto::protobuf::RECURSION_LIMIT,
+        )?;
     }
     Ok(has_sender_key_distribution)
 }
@@ -1007,12 +1132,12 @@ fn push_varint(mut v: u64, out: &mut Vec<u8>) {
 }
 
 #[inline]
-fn wire_tag_value(field: u32, wire_type: buffa::encoding::WireType) -> u64 {
+fn wire_tag_value(field: u32, wire_type: waproto::protobuf::encoding::WireType) -> u64 {
     (u64::from(field) << PROTOBUF_WIRE_TYPE_BITS) | wire_type as u64
 }
 
 #[inline]
-fn push_wire_tag(field: u32, wire_type: buffa::encoding::WireType, out: &mut Vec<u8>) {
+fn push_wire_tag(field: u32, wire_type: waproto::protobuf::encoding::WireType, out: &mut Vec<u8>) {
     push_varint(wire_tag_value(field, wire_type), out);
 }
 
@@ -1021,7 +1146,11 @@ fn push_wire_tag(field: u32, wire_type: buffa::encoding::WireType, out: &mut Vec
 /// point that lets the shared content be reused without re-encoding it.
 #[inline]
 fn push_len_delimited(field: u32, bytes: &[u8], out: &mut Vec<u8>) {
-    push_wire_tag(field, buffa::encoding::WireType::LengthDelimited, out);
+    push_wire_tag(
+        field,
+        waproto::protobuf::encoding::WireType::LengthDelimited,
+        out,
+    );
     push_varint(bytes.len() as u64, out);
     out.extend_from_slice(bytes);
 }
@@ -1044,7 +1173,7 @@ fn varint_len(mut v: u64) -> usize {
 fn len_delimited_len(field: u32, payload_len: usize) -> usize {
     varint_len(wire_tag_value(
         field,
-        buffa::encoding::WireType::LengthDelimited,
+        waproto::protobuf::encoding::WireType::LengthDelimited,
     )) + varint_len(payload_len as u64)
         + payload_len
 }
@@ -1054,7 +1183,7 @@ fn len_delimited_len(field: u32, payload_len: usize) -> usize {
 /// `message_context_info` field on both plaintexts.
 #[inline]
 fn push_message_field(field: u32, msg: &wa::MessageContextInfo, out: &mut Vec<u8>) {
-    let mut cache = buffa::SizeCache::new();
+    let mut cache = waproto::protobuf::SizeCache::new();
     let size = waproto::codec::message_context_info_compute_size(msg, &mut cache);
     push_message_field_sized(field, msg, size, &mut cache, out);
 }
@@ -1068,10 +1197,14 @@ fn push_message_field_sized(
     field: u32,
     msg: &wa::MessageContextInfo,
     size: usize,
-    cache: &mut buffa::SizeCache,
+    cache: &mut waproto::protobuf::SizeCache,
     out: &mut Vec<u8>,
 ) {
-    push_wire_tag(field, buffa::encoding::WireType::LengthDelimited, out);
+    push_wire_tag(
+        field,
+        waproto::protobuf::encoding::WireType::LengthDelimited,
+        out,
+    );
     push_varint(size as u64, out);
     waproto::codec::message_context_info_write_to(msg, cache, out);
 }
@@ -1109,11 +1242,11 @@ pub fn unwrap_device_sent(mut msg: wa::Message) -> wa::Message {
                 inner.message_context_info.take(),
                 msg.message_context_info.as_option(),
             )
-            .map(buffa::MessageField::some)
+            .map(waproto::protobuf::MessageField::some)
             .unwrap_or_default();
             return inner;
         }
-        msg.device_sent_message = buffa::MessageField::some(dsm);
+        msg.device_sent_message = waproto::protobuf::MessageField::some(dsm);
     }
     msg
 }
@@ -1159,13 +1292,18 @@ pub fn is_sender_key_distribution_only(msg: &mut wa::Message) -> bool {
 
     // proto fields only encode when non-default, so encoded length 0 means all
     // remaining fields are at default — i.e. the message has no user content.
-    let mut cache = buffa::SizeCache::new();
+    let mut cache = waproto::protobuf::SizeCache::new();
     let only = waproto::codec::message_compute_size(msg, &mut cache) == 0;
 
-    msg.sender_key_distribution_message = skdm.map(buffa::MessageField::some).unwrap_or_default();
-    msg.fast_ratchet_key_sender_key_distribution_message =
-        fast.map(buffa::MessageField::some).unwrap_or_default();
-    msg.message_context_info = ctx.map(buffa::MessageField::some).unwrap_or_default();
+    msg.sender_key_distribution_message = skdm
+        .map(waproto::protobuf::MessageField::some)
+        .unwrap_or_default();
+    msg.fast_ratchet_key_sender_key_distribution_message = fast
+        .map(waproto::protobuf::MessageField::some)
+        .unwrap_or_default();
+    msg.message_context_info = ctx
+        .map(waproto::protobuf::MessageField::some)
+        .unwrap_or_default();
 
     only
 }
@@ -1350,11 +1488,12 @@ impl<'a> MessageAttrs<'a> {
 /// This is a pure function that extracts message metadata from a node's
 /// attributes. It requires the own JID and optional LID to determine
 /// `is_from_me`.
+#[inline(never)]
 pub fn parse_message_info(
     node: &wacore_binary::NodeRef<'_>,
     own_jid: &wacore_binary::Jid,
     own_lid: Option<&wacore_binary::Jid>,
-) -> Result<crate::types::message::MessageInfo> {
+) -> Result<crate::types::message::MessageInfo, MessageInfoError> {
     use crate::types::message::{
         AddressingMode, EditAttribute, MessageCategory, MessageInfo, MessageSource, PollType,
         ReportingBytes, StanzaMessageType,
@@ -1363,10 +1502,9 @@ pub fn parse_message_info(
 
     let mut attrs = MessageAttrs::resolve(node);
     let id = attrs.required_string(MessageAttr::Id)?;
-    anyhow::ensure!(
-        !id.is_empty(),
-        "message stanza has an empty required 'id' attribute"
-    );
+    if id.is_empty() {
+        return Err(MessageInfoError::EmptyId);
+    }
     let id = CompactString::from(id.as_ref());
     let from = attrs.required_jid(MessageAttr::From)?;
     let addressing_mode = attrs
@@ -1527,7 +1665,7 @@ pub fn parse_message_info(
     // The display name only exists inside the <verified_name> child's cert protobuf.
     let verified_name = node
         .get_optional_child("verified_name")
-        .and_then(|vn| crate::stanza::business::VerifiedName::try_from_node(vn).ok())
+        .map(crate::stanza::business::VerifiedName::from_node)
         .map(Box::new);
 
     // <meta> child attrs (WAWebHandleMsgParser b()) and <reporting> children
@@ -1535,9 +1673,29 @@ pub fn parse_message_info(
     // Built only when one of the children is present, so the common message
     // carries no `MsgMetaInfo` at all.
     let mut meta_info: Option<Box<crate::types::message::MsgMetaInfo>> = None;
+    let is_status_stanza = matches!(
+        crate::stanza::wire_tags::StanzaTag::try_from(node.tag.as_ref()),
+        Ok(crate::stanza::wire_tags::StanzaTag::Status)
+    ) && !from.is_newsletter();
+    if is_status_stanza && from.is_group() {
+        meta_info
+            .get_or_insert_with(Default::default)
+            .is_group_status = true;
+    }
     if let Some(meta) = node.get_optional_child("meta") {
         let meta_info = meta_info.get_or_insert_with(Default::default);
         let mut ma = meta.attrs();
+        if crate::scheduled::is_scheduled_meta(meta) {
+            meta_info.scheduled =
+                crate::scheduled::ScheduledMessageMetadata::from_meta(meta, source.is_from_me)
+                    .map(Box::new);
+        }
+        meta_info.is_group_status |=
+            ma.optional_string("is_group_status").as_deref() == Some("true");
+        meta_info.session_scope = ma
+            .optional_string("session_scope")
+            .filter(|scope| matches!(scope.as_ref(), "default" | "status" | "pq"))
+            .map(CompactString::from);
         meta_info.content_type = ma.optional_string("content_type").map(CompactString::from);
         meta_info.appdata = ma.optional_string("appdata").map(CompactString::from);
         // msmsg addon path needs the trio (target_id, target_sender_jid,
@@ -1620,6 +1778,7 @@ pub fn parse_message_info(
     drop(attrs.into_errors());
 
     Ok(MessageInfo {
+        is_status_stanza,
         source,
         id,
         server_id,
@@ -1646,6 +1805,35 @@ pub fn parse_message_info(
 #[allow(clippy::disallowed_methods)]
 mod plaintext_view_tests {
     use super::*;
+
+    #[test]
+    fn padding_errors_distinguish_invalid_frames() {
+        assert_eq!(
+            MessageUtils::unpadded_message_len(&[], 2),
+            Err(PaddingError::Empty)
+        );
+        assert_eq!(
+            MessageUtils::unpadded_message_len(&[0], 2),
+            Err(PaddingError::InvalidLength(0))
+        );
+        assert_eq!(
+            MessageUtils::unpadded_message_len(&[1, 2], 2),
+            Err(PaddingError::InvalidBytes)
+        );
+        assert_eq!(MessageUtils::unpadded_message_len(&[], 3), Ok(0));
+    }
+
+    #[test]
+    fn plaintext_decode_retains_protobuf_error() {
+        use std::error::Error;
+        let error = decode_plaintext(&[0x80], 3).unwrap_err();
+        assert!(matches!(error, PlaintextDecodeError::Decode(_)));
+        assert!(
+            error
+                .source()
+                .is_some_and(|source| source.is::<waproto::protobuf::DecodeError>())
+        );
+    }
 
     fn padded(msg: &wa::Message) -> Vec<u8> {
         MessageUtils::pad_message_v2(msg.encode_to_vec())
@@ -1675,10 +1863,10 @@ mod plaintext_view_tests {
         {
             let mut proto_ = wa::Message::default();
             proto_.conversation = Some(text.to_owned());
-            proto_.protocol_message = buffa::MessageField::some({
+            proto_.protocol_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ProtocolMessage::default();
                 proto.history_sync_notification =
-                    buffa::MessageField::some(history_notification(payload));
+                    waproto::protobuf::MessageField::some(history_notification(payload));
                 proto
             });
             proto_
@@ -1752,10 +1940,10 @@ mod plaintext_view_tests {
         let inner_payload = vec![0x11; 64];
         let inner = message_with_history(inner_payload.clone(), "inner");
         let mut wrapped = wrap_device_sent(inner, "1@s.whatsapp.net".into());
-        wrapped.protocol_message = buffa::MessageField::some({
+        wrapped.protocol_message = waproto::protobuf::MessageField::some({
             let mut proto = wa::message::ProtocolMessage::default();
             proto.history_sync_notification =
-                buffa::MessageField::some(history_notification(vec![0x22; 32]));
+                waproto::protobuf::MessageField::some(history_notification(vec![0x22; 32]));
             proto
         });
 
@@ -1778,7 +1966,8 @@ mod plaintext_view_tests {
     fn sender_key_distribution_only_plaintext_returns_borrowed_axolotl() {
         let msg = {
             let mut proto = wa::Message::default();
-            proto.sender_key_distribution_message = buffa::MessageField::some(skdm(&[1, 2, 3]));
+            proto.sender_key_distribution_message =
+                waproto::protobuf::MessageField::some(skdm(&[1, 2, 3]));
             proto
         };
         let padded = padded(&msg);
@@ -1798,7 +1987,8 @@ mod plaintext_view_tests {
         let msg = {
             let mut proto = wa::Message::default();
             proto.conversation = Some("hello".to_string());
-            proto.sender_key_distribution_message = buffa::MessageField::some(skdm(&[1, 2, 3]));
+            proto.sender_key_distribution_message =
+                waproto::protobuf::MessageField::some(skdm(&[1, 2, 3]));
             proto
         };
         let padded = padded(&msg);
@@ -1814,7 +2004,7 @@ mod plaintext_view_tests {
         let msg = {
             let mut proto = wa::Message::default();
             proto.fast_ratchet_key_sender_key_distribution_message =
-                buffa::MessageField::some(skdm(&[4, 5, 6]));
+                waproto::protobuf::MessageField::some(skdm(&[4, 5, 6]));
             proto
         };
         let padded = padded(&msg);
@@ -1833,6 +2023,62 @@ mod parse_message_info_tests {
     use std::str::FromStr;
     use wacore_binary::Jid;
     use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn status_context_preserves_envelope_and_group_identity() {
+        let own = Jid::pn("15550000001");
+        for (tag, from, group_status) in [
+            ("status", "120363000000000001@g.us", true),
+            ("message", "120363000000000001@g.us", false),
+            ("status", "15550000002@s.whatsapp.net", false),
+        ] {
+            let node = NodeBuilder::new(tag)
+                .attr("id", "STATUS-CONTEXT")
+                .attr("from", from)
+                .attr("participant", "100000000000002@lid")
+                .attr("type", "media")
+                .attr("t", "1700000000")
+                .build();
+            let info = parse_message_info(&node.as_node_ref(), &own, None).unwrap();
+            assert_eq!(info.is_status_stanza, tag == "status");
+            assert_eq!(info.source.chat.to_string(), from);
+            assert_eq!(
+                info.meta_info
+                    .as_ref()
+                    .is_some_and(|meta| meta.is_group_status),
+                group_status
+            );
+        }
+    }
+
+    #[test]
+    fn status_meta_scope_rejects_unknown_values() {
+        let own = Jid::pn("15550000001");
+        for (scope, expected) in [
+            ("status", Some("status")),
+            ("default", Some("default")),
+            ("pq", Some("pq")),
+            ("STATUS", None),
+            ("unknown", None),
+        ] {
+            let node = NodeBuilder::new("message")
+                .attr("id", "STATUS-META")
+                .attr("from", "120363000000000001@g.us")
+                .attr("participant", "100000000000002@lid")
+                .attr("type", "reaction")
+                .attr("t", "1700000000")
+                .children([NodeBuilder::new("meta")
+                    .attr("is_group_status", "true")
+                    .attr("session_scope", scope)
+                    .build()])
+                .build();
+            let info = parse_message_info(&node.as_node_ref(), &own, None).unwrap();
+            assert!(!info.is_status_stanza);
+            let meta = info.meta_info.unwrap();
+            assert!(meta.is_group_status);
+            assert_eq!(meta.session_scope.as_deref(), expected);
+        }
+    }
 
     #[test]
     fn self_sync_recipient_alias_is_explicit_and_scoped_to_lid_dm() {
@@ -1976,6 +2222,14 @@ mod parse_message_info_tests {
                 "invalid identity or routing attributes must be rejected: {node:?}"
             );
         }
+        assert!(matches!(
+            parse_message_info(&cases[0].as_node_ref(), &own_pn, None),
+            Err(MessageInfoError::EmptyId)
+        ));
+        assert!(matches!(
+            parse_message_info(&cases[1].as_node_ref(), &own_pn, None),
+            Err(MessageInfoError::Attribute(_))
+        ));
     }
 
     #[test]
@@ -2042,7 +2296,7 @@ mod parse_message_info_tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn envelope_verified_name_cert_is_decoded() {
-        use buffa::Message;
+        use waproto::protobuf::Message;
         let details = {
             let mut proto = wa::verified_name_certificate::Details::default();
             proto.verified_name = Some("Fictitious Biz Ltd".into());
@@ -2352,7 +2606,7 @@ mod parse_message_info_tests {
             }
         }
 
-        let devices = vec![
+        let mut devices = vec![
             dev("5511999990000", 0, 14, wacore_binary::Server::Pn),
             dev("111", 0, 0, wacore_binary::Server::Pn),
             dev("1110", 0, 0, wacore_binary::Server::Pn),
@@ -2377,6 +2631,28 @@ mod parse_message_info_tests {
         assert_eq!(
             MessageUtils::participant_list_hash(&devices).unwrap(),
             expected
+        );
+        assert_eq!(
+            MessageUtils::participant_list_hash(devices.as_slice()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            MessageUtils::participant_list_hash(devices.iter().rev()).unwrap(),
+            expected
+        );
+        devices.sort_by_cached_key(Jid::to_phash_form_string);
+        assert_eq!(
+            MessageUtils::participant_list_hash(&devices).unwrap(),
+            expected
+        );
+        devices.rotate_left(2);
+        assert_eq!(
+            MessageUtils::participant_list_hash(&devices).unwrap(),
+            expected
+        );
+        assert_eq!(
+            MessageUtils::participant_list_hash(std::iter::empty()).unwrap(),
+            "2:47DEQpj8"
         );
     }
 
@@ -2838,7 +3114,7 @@ mod device_sent_tests {
         );
     }
 
-    // Unpad (v2) + buffa-decode a padded plaintext.
+    // Unpad (v2) and decode a padded plaintext.
     fn decode_padded(b: &[u8]) -> wa::Message {
         wa::Message::decode_from_slice(MessageUtils::unpad_message_ref(b, 2).unwrap()).unwrap()
     }
@@ -2967,12 +3243,12 @@ mod device_sent_tests {
 
     /// Pin the spliced field numbers to the generated schema: encode a probe
     /// with only the relevant field set and read the first protobuf key. If the
-    /// .proto ever renumbers one of these fields, Buffa regenerates and this fails
+    /// .proto ever renumbers one of these fields, the generated tags change and this fails
     /// with a precise message, so the hand-written framing cannot silently drift.
     #[test]
     fn splice_tags_match_generated_schema() {
         fn first_field_number(mut bytes: &[u8]) -> u32 {
-            buffa::encoding::Tag::decode(&mut bytes)
+            waproto::protobuf::encoding::Tag::decode(&mut bytes)
                 .expect("probe should start with a valid protobuf tag")
                 .field_number()
         }
@@ -3040,7 +3316,7 @@ mod device_sent_tests {
 
             let reference = {
                 let mut proto = wa::Message::default();
-                proto.sender_key_distribution_message = buffa::MessageField::some({
+                proto.sender_key_distribution_message = waproto::protobuf::MessageField::some({
                     let mut proto = wa::message::SenderKeyDistributionMessage::default();
                     proto.group_id = Some(jid.to_string());
                     proto.axolotl_sender_key_distribution_message = Some(axolotl.clone());
@@ -3075,7 +3351,7 @@ mod device_sent_tests {
     #[test]
     fn skdm_wrapper_tags_match_generated_schema() {
         fn first_field_number(mut bytes: &[u8]) -> u32 {
-            buffa::encoding::Tag::decode(&mut bytes)
+            waproto::protobuf::encoding::Tag::decode(&mut bytes)
                 .expect("probe should start with a valid protobuf tag")
                 .field_number()
         }
@@ -3334,5 +3610,49 @@ mod device_sent_tests {
             decode_padded(&MessageUtils::encode_and_pad(&plain)),
             "encode_and_pad_with_context(None) must equal encode_and_pad"
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_history_wire_tests {
+    use super::*;
+
+    #[test]
+    fn notification_wire_preserves_unknown_fields_and_repeated_message_fragments() {
+        let first = [0xc0, 0x3e, 0x7b];
+        let second = [0xc8, 0x3e, 0x01];
+        let mut protocol = Vec::new();
+        for fragment in [&first, &second] {
+            push_len_delimited(
+                waproto::tags::message::protocol_message::HISTORY_SYNC_NOTIFICATION,
+                fragment,
+                &mut protocol,
+            );
+        }
+        let mut message = Vec::new();
+        push_len_delimited(
+            waproto::tags::message::PROTOCOL_MESSAGE,
+            &protocol,
+            &mut message,
+        );
+        for wrapped in [false, true] {
+            let source = if wrapped {
+                let mut dsm = Vec::new();
+                push_len_delimited(TAG_DSM_MESSAGE, &message, &mut dsm);
+                let mut outer = Vec::new();
+                push_len_delimited(TAG_DEVICE_SENT_MESSAGE, &dsm, &mut outer);
+                bytes::Bytes::from(outer)
+            } else {
+                bytes::Bytes::copy_from_slice(&message)
+            };
+            let fragments = history_sync_notification_wire(&source).unwrap();
+            assert_eq!(
+                fragments,
+                vec![
+                    bytes::Bytes::copy_from_slice(&first),
+                    bytes::Bytes::copy_from_slice(&second)
+                ]
+            );
+        }
     }
 }

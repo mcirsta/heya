@@ -10,7 +10,7 @@ use crate::{
 };
 use whatsapp_rust::{
     prelude::wa,
-    waproto::{buffa::MessageField, codec},
+    waproto::{codec, protobuf::MessageField},
 };
 const OWN: &str = "15550000009@s.whatsapp.net";
 const GROUP: &str = "15550000000-123@g.us";

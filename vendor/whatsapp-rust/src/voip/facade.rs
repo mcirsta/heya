@@ -1,11 +1,9 @@
-//! The incoming-call facade: `client.voip().accept(&incoming).audio(src, sink).start()` ->
-//! [`CallHandle`]. It internalizes the preaccept -> offer-decrypt -> accept -> relay-connect ->
-//! engine-spawn orchestration the example drove by hand, so a consumer never touches call-signaling
-//! builders, the relay socket, the Signal session, or the sans-IO engine directly. Behind the `voip`
-//! feature; reject/terminate stay feature-free in `super`.
+//! Native call builders and the shared lifecycle used by injected hosts. Signal sessions stay
+//! host-owned; media runs through the registry's selected backend. Native group/video extensions
+//! retain their Client access, while direct PCM calls use the same host-neutral startup and handle.
 
 use std::future::Future;
-#[cfg(test)]
+#[cfg(all(test, feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,12 +13,14 @@ use log::warn;
 use portable_atomic::{AtomicU64, Ordering as PortableOrdering};
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
+#[cfg(all(test, feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
 use wacore::stanza::call::{
-    AcceptParams, CAPABILITY_OFFER, CAPABILITY_PREACCEPT, CAPABILITY_STANDARD_OPUS_OFFER,
-    CAPABILITY_STANDARD_OPUS_PREACCEPT, CAPABILITY_STANDARD_OPUS_VIDEO_OFFER,
-    CAPABILITY_VIDEO_OFFER, OfferDeviceKey, OfferParams, TerminateParams, VideoStateParams,
-    build_accept, build_offer, build_preaccept_with_capability, build_terminate, build_video_state,
-    standard_opus_voip_settings,
+    CAPABILITY_OFFER, CAPABILITY_PREACCEPT, CAPABILITY_STANDARD_OPUS_OFFER,
+    CAPABILITY_STANDARD_OPUS_VIDEO_OFFER, CAPABILITY_VIDEO_OFFER, standard_opus_voip_settings,
+};
+use wacore::stanza::call::{
+    OfferDeviceKey, OfferParams, TerminateParams, VideoStateParams, build_offer, build_terminate,
+    build_video_state,
 };
 use wacore::stanza::group_call::{
     GroupInviteOfferParams, InitialGroupOfferParams, build_group_invite_offer,
@@ -31,6 +31,7 @@ use wacore::types::call::{CallAction, IncomingCall, VideoState};
 use wacore::types::group_call::{
     CallLinkMedia, GROUP_CALL_MAX_PARTICIPANTS, GROUP_CALL_MAX_REMOTE_PARTICIPANTS,
     GroupCallDevice, GroupCallParticipant, GroupCallUpdate, ScreenShareState,
+    group_call_min_remote_participants,
 };
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use wacore::voip::transport::RelayTransportFactory;
@@ -42,14 +43,15 @@ use wacore::voip_control::control::{
 use wacore::voip_control::relay_parse::RelayData;
 use wacore::voip_control::{
     CallDirection, CallEvent, CallPhase, MediaAudioCodec as AudioCodec,
-    MediaAudioFormat as AudioFormat, MediaAudioRtpProfile as AudioRtpProfile,
-    MediaKeyframeUrgency as KeyframeUrgency, MediaVideoUpgradeToken as VideoUpgradeToken,
-    VideoFrame, VideoInput, VoipMediaSession,
+    MediaAudioFormat as AudioFormat, MediaKeyframeUrgency as KeyframeUrgency,
+    MediaVideoUpgradeToken as VideoUpgradeToken, VideoFecConfig, VideoFrame, VideoInput,
+    VideoTeardownHook, VoipMediaSession,
 };
 use wacore_binary::{Jid, JidExt as _, Server};
 use waproto::whatsapp as wa;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::direct::{CallAckFuture, DirectCallHost, DirectCallKeys};
 use crate::client::{CallError, Client, ResponseWaiter};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
@@ -59,6 +61,11 @@ use crate::voip::video::{TimedVideoFrame, VideoSink, VideoSource};
 #[derive(Clone)]
 enum AudioEndpoints {
     Pcm {
+        source: Arc<dyn AudioSource>,
+        sink: Arc<dyn AudioSink>,
+    },
+    /// PCM I/O on standard Opus instead of MLOW (decoded by the native libopus codec).
+    PcmOpus {
         source: Arc<dyn AudioSource>,
         sink: Arc<dyn AudioSink>,
     },
@@ -76,6 +83,10 @@ impl AudioEndpoints {
                 .format(wacore::voip_control::MediaAudioFormat::MLOW_16KHZ_60MS)
                 .io(wacore::voip_control::MediaAudioIo::Pcm)
                 .build(),
+            Self::PcmOpus { .. } => wacore::voip_control::MediaAudioSpec::builder()
+                .format(wacore::voip_control::MediaAudioFormat::OPUS_16KHZ_60MS)
+                .io(wacore::voip_control::MediaAudioIo::Pcm)
+                .build(),
             Self::Encoded { format, .. } => wacore::voip_control::MediaAudioSpec::builder()
                 .format(*format)
                 .io(wacore::voip_control::MediaAudioIo::Encoded)
@@ -90,7 +101,7 @@ impl AudioEndpoints {
     /// The neutral opening ports this endpoint pair maps to, moving the trait objects across.
     fn into_ports(self) -> wacore::voip_control::MediaAudioPorts {
         match self {
-            Self::Pcm { source, sink } => {
+            Self::Pcm { source, sink } | Self::PcmOpus { source, sink } => {
                 wacore::voip_control::MediaAudioPorts::Pcm { source, sink }
             }
             Self::Encoded { source, sink, .. } => {
@@ -110,6 +121,23 @@ macro_rules! impl_media_builder_methods {
             K: AudioSink,
         {
             self.audio = Some(AudioEndpoints::Pcm {
+                source: Arc::new(source),
+                sink: Arc::new(sink),
+            });
+            self
+        }
+
+        /// Like [`audio`](Self::audio), but negotiate standard Opus instead of MLOW.
+        ///
+        /// MLOW's decoder drops the peer's 10 ms frames at talkspurt starts, so the first second of
+        /// what the callee says can go missing (#1098). Opus does not, and the native build decodes
+        /// it with libopus.
+        pub fn audio_opus<S, K>(mut self, source: S, sink: K) -> Self
+        where
+            S: AudioSource,
+            K: AudioSink,
+        {
+            self.audio = Some(AudioEndpoints::PcmOpus {
                 source: Arc::new(source),
                 sink: Arc::new(sink),
             });
@@ -160,6 +188,249 @@ macro_rules! impl_media_builder_methods {
     };
 }
 
+async fn build_direct_spec(
+    client: &dyn DirectCallHost,
+    incoming: &IncomingCall,
+    enable_video: bool,
+    audio: wacore::voip_control::MediaAudioSpec,
+    generation: u64,
+) -> Result<(wacore::voip_control::MediaSessionSpec, String), CallError> {
+    let CallAction::Offer {
+        call_id,
+        call_creator,
+        ..
+    } = &incoming.action
+    else {
+        return Err(CallError::NotAnOffer);
+    };
+    let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
+    let key = wacore::voip_control::MediaSessionKey::builder()
+        .call_id(call_id.clone())
+        .generation(generation)
+        .build();
+    let media = incoming
+        .media()
+        .ok_or(CallError::Media("offer carried no media block"))?;
+    let enc = media
+        .enc_for(Some(&own_lid))
+        .ok_or(CallError::Media("offer carried no callKey for this device"))?;
+
+    let enc_type = EncType::from_wire(&enc.enc_type).ok_or(CallError::Media("unknown enc type"))?;
+    let plaintext = client
+        .decrypt(call_creator, enc_type, &enc.ciphertext)
+        .await
+        .map_err(|e| CallError::Decrypt(e.to_string()))?;
+    let unpadded = MessageUtils::unpad_message_ref(&plaintext, enc.version)
+        .map_err(|e| CallError::Decrypt(e.to_string()))?;
+    let msg = waproto::codec::message_decode(unpadded)
+        .map_err(|e| CallError::Decrypt(format!("decode call message: {e}")))?;
+    let call_key = msg
+        .call
+        .into_option()
+        .and_then(|c| c.call_key)
+        .ok_or(CallError::Media("offer carried no callKey"))?;
+
+    // E2E SRTP keys derive from the participant LIDs: ours for send, the peer's for recv. Each
+    // crypto layer normalizes the JID with its own rule, so pass the raw JIDs through.
+    let self_lid = own_lid.to_string();
+    let peer_lid = call_creator.to_string();
+    let relay = media
+        .relay
+        .as_ref()
+        .ok_or(CallError::Media("offer carried no <relay>"))?;
+
+    let mut spec = wacore::voip_control::MediaSessionSpec::from_relay(
+        CallDirection::Incoming,
+        key,
+        &self_lid,
+        &peer_lid,
+        call_key,
+        relay,
+    )
+    .map_err(|e| CallError::Setup(e.to_string()))?;
+    spec.audio = audio;
+    spec.enable_video = enable_video;
+    Ok((spec, call_id.clone()))
+}
+
+pub(super) async fn call_direct_pcm(
+    host: Arc<dyn DirectCallHost>,
+    peer: &Jid,
+    source: Arc<dyn AudioSource>,
+    sink: Arc<dyn AudioSink>,
+) -> Result<CallHandle, CallError> {
+    start_direct_outgoing(host, peer, AudioEndpoints::Pcm { source, sink }, None).await
+}
+
+pub(super) async fn accept_direct_pcm(
+    host: Arc<dyn DirectCallHost>,
+    incoming: &IncomingCall,
+    source: Arc<dyn AudioSource>,
+    sink: Arc<dyn AudioSink>,
+) -> Result<CallHandle, CallError> {
+    start_direct_accept(
+        host,
+        incoming,
+        AudioEndpoints::Pcm { source, sink },
+        None,
+        false,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn start_direct_accept(
+    client: Arc<dyn DirectCallHost>,
+    incoming: &IncomingCall,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+    local_only_on_cancel: bool,
+    #[cfg(test)] cleanup_completed: Option<async_channel::Sender<()>>,
+) -> Result<CallHandle, CallError> {
+    let epoch = client.call_state().epoch();
+    let CallAction::Offer {
+        call_id,
+        call_creator,
+        is_video: offered_video,
+        audio: offered_audio,
+        ..
+    } = &incoming.action
+    else {
+        return Err(CallError::NotAnOffer);
+    };
+    if incoming.group.is_none() && client.call_registry().is_group_call(call_id) {
+        // A retained direct offer cannot borrow a newer group generation with the same ID.
+        return Err(CallError::CallEndedDuringSetup);
+    }
+    if incoming.group.is_some() {
+        return Err(CallError::Media(
+            "direct call control does not accept group offers",
+        ));
+    }
+    if call_id.is_empty() {
+        return Err(CallError::EmptyCallId);
+    }
+    if video
+        .as_ref()
+        .is_some_and(|video| !video.has_valid_timing())
+    {
+        return Err(CallError::Media(
+            "video RTP timestamp stride must be non-zero",
+        ));
+    }
+    if video.is_some() && !offered_video {
+        return Err(CallError::VideoNotOffered);
+    }
+    let mut audio_config = audio.config();
+    let selected = peer_selected_codec_from_offer(incoming, audio_config.format);
+    let plan = negotiated_audio_plan(
+        audio_config.format,
+        matches!(&audio, AudioEndpoints::Encoded { .. }),
+        selected,
+    )?;
+    audio_config.format = plan.engine_format;
+    if !offered_audio.is_empty()
+        && !offered_audio.iter().any(|codec| {
+            codec.enc.eq_ignore_ascii_case("opus") && codec.rate == plan.wire_format.signaling_rate
+        })
+    {
+        return Err(CallError::AudioFormatNotOffered(
+            plan.wire_format.signaling_rate,
+        ));
+    }
+    if incoming.media().is_none() {
+        return Err(CallError::Media("offer carried no media block"));
+    }
+    let mut session = wacore::voip_control::CallSession::new_incoming(
+        call_id,
+        incoming.from.clone(),
+        call_creator.clone(),
+    );
+    session.audio_format = Some(plan.wire_format);
+    session.is_video = video.is_some();
+    session.peer_video_orientation = incoming
+        .video_orientation
+        .map(|orientation| (incoming.from.clone(), orientation));
+    let has_video = video.is_some();
+    let mut registration =
+        RegisteredCall::new_direct(&*client, session, incoming.ringing_generation()).await?;
+    client.call_state().ensure_epoch(epoch)?;
+    let mut teardown = AnswerTeardown::for_host(&client, &registration);
+    teardown.local_only_on_cancel = local_only_on_cancel;
+    #[cfg(test)]
+    {
+        teardown.cleanup_completed = cleanup_completed;
+    }
+    let (preaccept, accept) = build_answer_signaling(
+        incoming,
+        plan.wire_format,
+        video.is_some(),
+        false,
+        &client.generate_request_id(),
+        &client.generate_request_id(),
+    )?;
+    teardown.arm();
+    registration.disarm();
+    let result = async {
+        let (spec, _) = send_preaccept_then_prepare(
+            &*client,
+            &registration,
+            &mut teardown,
+            Some(preaccept),
+            build_direct_spec(
+                &*client,
+                incoming,
+                video.is_some(),
+                audio_config,
+                registration.generation,
+            ),
+        )
+        .await?;
+        if !client.is_connected() {
+            return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
+        }
+        registration.ensure_current()?;
+        send_answer_node(&*client, &registration, &mut teardown, accept).await?;
+        open_registered_media_host(
+            client.clone(),
+            &registration,
+            spec,
+            audio,
+            video,
+            None,
+            plan.engine_switch,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(handle) => {
+            teardown.disarm();
+            if let Some(own_lid) = client.own_lid() {
+                registration.registry.set_group_invite_self_device(
+                    &handle.call_id,
+                    handle.generation,
+                    GroupCallDevice::new(own_lid)
+                        .with_capability(1, offer_capability(has_video, plan.wire_format)),
+                );
+                if let Some(peer) = incoming.media().and_then(|media| media.peer_device.clone()) {
+                    registration.registry.set_group_invite_peer_device(
+                        &handle.call_id,
+                        handle.generation,
+                        peer,
+                    );
+                }
+            }
+            Ok(handle)
+        }
+        Err(error) => {
+            teardown.terminate(&*client).await;
+            Err(error)
+        }
+    }
+}
+
 /// Builder returned by [`Voip::accept`](crate::Voip::accept). Holds the offer and, once
 /// [`audio`](Self::audio) is called, the source/sink; [`start`](Self::start) prepares the engine,
 /// sends the callee's `<preaccept>` then `<accept>`, and starts the media plane. Borrows the
@@ -169,6 +440,7 @@ pub struct AcceptCall<'a> {
     pub(crate) incoming: &'a IncomingCall,
     audio: Option<AudioEndpoints>,
     video: Option<VideoEndpoints>,
+    local_only_on_cancel: bool,
     #[cfg(test)]
     cleanup_completed: Option<async_channel::Sender<()>>,
 }
@@ -200,6 +472,7 @@ impl<'a> AcceptCall<'a> {
             incoming,
             audio: None,
             video: None,
+            local_only_on_cancel: false,
             #[cfg(test)]
             cleanup_completed: None,
         }
@@ -212,6 +485,19 @@ impl<'a> AcceptCall<'a> {
     }
 
     impl_media_builder_methods!();
+
+    /// End only local resources if this startup future is dropped.
+    ///
+    /// By default cancellation schedules a best-effort peer termination. A host whose authority
+    /// can expire while setup is pending can opt out of that detached signaling. Local teardown
+    /// then completes synchronously on drop; an in-flight answer may still have reached the peer,
+    /// so remote termination is unconfirmed. Explicit setup errors retain normal peer cleanup
+    /// while the future is alive. This does not change the returned handle's lifetime policy.
+    #[must_use]
+    pub fn local_only_on_cancel(mut self) -> Self {
+        self.local_only_on_cancel = true;
+        self
+    }
 
     /// Send `<preaccept>`, decrypt the callKey, send `<accept>`, then connect the relay and spawn and
     /// register the call driver. The returned [`CallHandle`] controls the live call. The
@@ -229,6 +515,22 @@ impl<'a> AcceptCall<'a> {
         )
     )]
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
+        if self.incoming.group.is_none() {
+            let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
+            let mut handle = start_direct_accept(
+                self.client.direct_host()?,
+                self.incoming,
+                audio,
+                self.video.take(),
+                self.local_only_on_cancel,
+                #[cfg(test)]
+                self.cleanup_completed.take(),
+            )
+            .await?;
+            handle.client = client_weak(self.client);
+            return Ok(handle);
+        }
+
         // Take the audio endpoints out first; the offline setup (decrypt + config + addr) only
         // borrows `&self`, so move the fields before those borrows to avoid a partial-move clash.
         let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
@@ -269,10 +571,6 @@ impl<'a> AcceptCall<'a> {
             return Err(CallError::EmptyCallId);
         }
         let video = self.video.take();
-        let peer_invite_device = self
-            .incoming
-            .media()
-            .and_then(|media| media.peer_device.clone());
         let has_video = video.is_some();
         if video.as_ref().is_some_and(|v| !v.has_valid_timing()) {
             return Err(CallError::Media(
@@ -395,6 +693,7 @@ impl<'a> AcceptCall<'a> {
             RegisteredCall::new(self.client, session).await
         };
         let mut teardown = AnswerTeardown::new(self.client, &registration);
+        teardown.local_only_on_cancel = self.local_only_on_cancel;
         #[cfg(test)]
         {
             teardown.cleanup_completed = self.cleanup_completed.take();
@@ -413,66 +712,71 @@ impl<'a> AcceptCall<'a> {
         // write. RegisteredCall::drop must not reap the generation before teardown can claim it.
         teardown.arm();
         registration.disarm();
-        let (preaccept, accept) = if needs_group_relay {
-            // An invitation with no relay must answer first to trigger the relay allocation. Use
-            // the selected media answer once, rather than sending a second pair after the wait.
-            send_answer_node(self.client, &registration, &mut teardown, preaccept).await?;
-            send_answer_node(self.client, &registration, &mut teardown, accept).await?;
-            group = Some(
-                match wacore::runtime::timeout(
-                    &*self.client.runtime,
-                    OFFER_ACK_RELAY_TIMEOUT,
-                    wait_for_group_relay(&registry, call_id, registration.generation),
-                )
-                .await
+        // Keep every post-answer error on the awaited cleanup path. Only dropping this future
+        // may select local-only cancellation; a timeout or invalid relay is still a setup failure.
+        let result = async {
+            let (preaccept, accept) = if needs_group_relay {
+                // An invitation with no relay must answer first to trigger the relay allocation. Use
+                // the selected media answer once, rather than sending a second pair after the wait.
+                send_answer_node(self.client, &registration, &mut teardown, preaccept).await?;
+                send_answer_node(self.client, &registration, &mut teardown, accept).await?;
+                group = Some(
+                    match wacore::runtime::timeout(
+                        &*self.client.runtime,
+                        OFFER_ACK_RELAY_TIMEOUT,
+                        wait_for_group_relay(&registry, call_id, registration.generation),
+                    )
+                    .await
+                    {
+                        Ok(result) => result?,
+                        Err(_) => return Err(CallError::ResponseTimeout),
+                    },
+                );
+                if group
+                    .as_ref()
+                    .is_some_and(|group| (group.media == "video") != *offered_video)
                 {
-                    Ok(result) => result?,
-                    Err(_) => return Err(CallError::ResponseTimeout),
-                },
-            );
-            if group
-                .as_ref()
-                .is_some_and(|group| (group.media == "video") != *offered_video)
-            {
-                return Err(CallError::Response(
-                    "group offer signaling and roster media modes differ".to_string(),
-                ));
+                    return Err(CallError::Response(
+                        "group offer signaling and roster media modes differ".to_string(),
+                    ));
+                }
+                (None, None)
+            } else {
+                (Some(preaccept), Some(accept))
+            };
+            let (spec, built_call_id) = send_preaccept_then_prepare(
+                self.client,
+                &registration,
+                &mut teardown,
+                preaccept,
+                self.build_spec(has_video, audio_config, group, registration.generation),
+            )
+            .await?;
+            debug_assert_eq!(built_call_id, registration.call_id);
+            // The decrypt above may await on the network (prekey fetch). If the connection dropped
+            // meanwhile, cleanup_connection_state reaped the pending registration. Preserve the
+            // connection-specific error before checking the generation.
+            if !self.client.is_socket_connected() {
+                return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
             }
-            (None, None)
-        } else {
-            (Some(preaccept), Some(accept))
-        };
-        let (spec, built_call_id) = send_preaccept_then_prepare(
-            self.client,
-            &registration,
-            &mut teardown,
-            preaccept,
-            self.build_spec(has_video, audio_config, group, registration.generation),
-        )
-        .await?;
-        debug_assert_eq!(built_call_id, registration.call_id);
-        // The decrypt above may await on the network (prekey fetch). If the connection dropped
-        // meanwhile, cleanup_connection_state reaped the pending registration. Preserve the
-        // connection-specific error before checking the generation.
-        if !self.client.is_socket_connected() {
-            return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
+            registration.ensure_current()?;
+            // Final acceptance waits until media setup succeeded and the registered generation is still
+            // current; only then may the caller apply the participant keys and enter the call.
+            if let Some(accept) = accept {
+                send_answer_node(self.client, &registration, &mut teardown, accept).await?;
+            }
+            open_registered_media(
+                self.client,
+                &registration,
+                spec,
+                audio,
+                video,
+                // Incoming group epoch is applied through the roster replay, not here.
+                None,
+                engine_switch,
+            )
+            .await
         }
-        registration.ensure_current()?;
-        // Final acceptance waits until media setup succeeded and the registered generation is still
-        // current; only then may the caller apply the participant keys and enter the call.
-        if let Some(accept) = accept {
-            send_answer_node(self.client, &registration, &mut teardown, accept).await?;
-        }
-        let result = open_registered_media(
-            self.client,
-            &registration,
-            spec,
-            audio,
-            video,
-            // Incoming group epoch is applied through the roster replay, not here.
-            None,
-            engine_switch,
-        )
         .await;
         let handle = match result {
             Ok(handle) => {
@@ -485,21 +789,6 @@ impl<'a> AcceptCall<'a> {
                 return Err(error);
             }
         };
-        if !is_group && let Some(own_lid) = self.client.lid() {
-            self.client.call_registry().set_group_invite_self_device(
-                &handle.call_id,
-                handle.generation,
-                GroupCallDevice::new(own_lid)
-                    .with_capability(1, offer_capability(has_video, wire_format)),
-            );
-            if let Some(peer_device) = peer_invite_device {
-                self.client.call_registry().set_group_invite_peer_device(
-                    &handle.call_id,
-                    handle.generation,
-                    peer_device,
-                );
-            }
-        }
         Ok(handle)
     }
 
@@ -557,53 +846,7 @@ impl<'a> AcceptCall<'a> {
             return Ok((spec, call_id.clone()));
         }
 
-        let media = self
-            .incoming
-            .media()
-            .ok_or(CallError::Media("offer carried no media block"))?;
-        let enc = media
-            .enc_for(Some(&own_lid))
-            .ok_or(CallError::Media("offer carried no callKey for this device"))?;
-
-        let enc_type =
-            EncType::from_wire(&enc.enc_type).ok_or(CallError::Media("unknown enc type"))?;
-        let plaintext = self
-            .client
-            .signal()
-            .decrypt_message(call_creator, enc_type, &enc.ciphertext)
-            .await
-            .map_err(|e| CallError::Decrypt(e.to_string()))?;
-        let unpadded = MessageUtils::unpad_message_ref(&plaintext, enc.version)
-            .map_err(|e| CallError::Decrypt(e.to_string()))?;
-        let msg = waproto::codec::message_decode(unpadded)
-            .map_err(|e| CallError::Decrypt(format!("decode call message: {e}")))?;
-        let call_key = msg
-            .call
-            .into_option()
-            .and_then(|c| c.call_key)
-            .ok_or(CallError::Media("offer carried no callKey"))?;
-
-        // E2E SRTP keys derive from the participant LIDs: ours for send, the peer's for recv. Each
-        // crypto layer normalizes the JID with its own rule, so pass the raw JIDs through.
-        let self_lid = own_lid.to_string();
-        let peer_lid = call_creator.to_string();
-        let relay = media
-            .relay
-            .as_ref()
-            .ok_or(CallError::Media("offer carried no <relay>"))?;
-
-        let mut spec = wacore::voip_control::MediaSessionSpec::from_relay(
-            CallDirection::Incoming,
-            key,
-            &self_lid,
-            &peer_lid,
-            call_key,
-            relay,
-        )
-        .map_err(|e| CallError::Setup(e.to_string()))?;
-        spec.audio = audio;
-        spec.enable_video = enable_video;
-        Ok((spec, call_id.clone()))
+        build_direct_spec(self.client, self.incoming, enable_video, audio, generation).await
     }
 }
 
@@ -630,33 +873,6 @@ impl<'a> OutgoingCall<'a> {
 
     impl_media_builder_methods!();
 
-    /// Resolve a PN callee to its LID, querying the server when the local cache misses so a first-ever
-    /// call to a never-messaged contact still works. The cache-only `get_current_lid` returns `None`
-    /// for an unknown PN; a usync device-list query side-effect-learns the LID↔PN mapping (warming the
-    /// cache synchronously), so we retry the cache after it. A persisting miss means the server has no
-    /// LID for this PN, which is unrecoverable for key derivation, so reject.
-    async fn resolve_callee_lid(
-        &self,
-        pn: &Jid,
-    ) -> Result<wacore_binary::CompactString, CallError> {
-        if let Some(lid) = self.client.lid_pn_cache.get_current_lid(&pn.user).await {
-            return Ok(lid);
-        }
-        // The query's device records are not used here; it is the LID-PN learning side effect we want.
-        self.client
-            .signal()
-            .get_user_devices(std::slice::from_ref(pn))
-            .await
-            .map_err(|e| CallError::Setup(e.to_string()))?;
-        self.client
-            .lid_pn_cache
-            .get_current_lid(&pn.user)
-            .await
-            .ok_or(CallError::Media(
-                "no known LID for the PN callee; cannot derive media keys",
-            ))
-    }
-
     /// Generate the callKey, encrypt it per peer device, send the `<offer>`, register the outgoing
     /// call, and return a dormant [`CallHandle`]. The initiator's relay is NOT in the offer; it
     /// arrives in the server's `<ack type=offer>` reply, so the media engine attaches later via
@@ -674,106 +890,15 @@ impl<'a> OutgoingCall<'a> {
     )]
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
         let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
-        let video = self.video.take();
-        if video.as_ref().is_some_and(|v| !v.has_valid_timing()) {
-            return Err(CallError::Media(
-                "video RTP timestamp stride must be non-zero",
-            ));
-        }
-
-        // WA Web `_e()`: call-id is "00" + 15 random bytes as lowercase hex (32 hex chars total).
-        let call_id = gen_call_id();
-
-        // Our own LID is the send-side SRTP participant id; required for E2E key derivation.
-        let own_lid = self.client.lid().ok_or(CallError::Media("no own LID"))?;
-
-        // The media keys (SFrame/SRTP) derive from the peer's LID, so a PN callee must be resolved to
-        // its LID first; without a known LID we would derive non-matching keys, so reject. The offer
-        // is then LID-addressed end to end.
-        let peer = match self.peer.server {
-            Server::Lid => self.peer.clone(),
-            _ => {
-                let lid_user = self.resolve_callee_lid(self.peer).await?;
-                Jid::new(lid_user.as_str(), Server::Lid)
-            }
-        };
-        let call_creator = own_lid.clone();
-
-        // Resolve the peer's devices and make sure we hold a Signal session for each. Drop hosted
-        // (Cloud-API) companions, same as the DM fan-out: the rest of the client never establishes
-        // sessions for them, so encrypting a callKey to one would fail or emit an unusable <to>.
-        let fetched = self
-            .client
-            .signal()
-            .get_user_devices(std::slice::from_ref(&peer))
-            .await
-            .map_err(|e| CallError::Setup(e.to_string()))?;
-        let mut devices = drop_hosted_devices(fetched);
-        if devices.is_empty() {
-            return Err(CallError::NoDevices);
-        }
-        // The FULL callee device set the server will ring, captured BEFORE the no-account pkmsg filter
-        // (or a per-device encrypt skip) shrinks it to the encryptable survivors. The server rings
-        // EVERY device of the callee -- including ones we don't encrypt a callKey for (e.g. the primary
-        // phone we drop as pkmsg without an ADV account) -- so the sibling-dismiss target set must be
-        // this full set, or an un-dismissed device keeps ringing and times the call out. Also keeps the
-        // addressed `<destination>` offer shape when only one device survives encryption.
-        let ring_devices = devices.clone();
-
-        // A device whose encrypt would emit pkmsg needs a <device-identity> from our ADV account.
-        // Without the account we can't supply it, so offer ONLY to devices that encrypt as plain msg
-        // and drop the rest before assert_sessions/encrypt, rather than failing the whole call
-        // (consistent with the per-device encrypt skip below). This reuses the send path's pkmsg
-        // pre-flight, so a session-present-but-unacked device is correctly treated as pkmsg, not msg
-        // (a bare contains_session check would wrongly keep it and let a no-identity pkmsg <enc> out).
-        if self
-            .client
-            .persistence_manager()
-            .get_device_snapshot()
-            .account
-            .is_none()
-        {
-            // would_emit_pkmsg does a load_session + store_session round-trip (a redundant write-back
-            // in the shared pre-flight); hold the per-device session locks place_call's encrypt also
-            // takes, so it can't clobber a concurrent send advancing the same session.
-            let lock_jids = self.client.build_session_lock_keys(&devices).await;
-            let session_guards = self.client.session_guards_for(&lock_jids).await;
-
-            let mut would_pkmsg = Vec::with_capacity(devices.len());
-            for d in &devices {
-                would_pkmsg.push(
-                    self.client
-                        .would_emit_pkmsg(d)
-                        .await
-                        .map_err(|e| CallError::Setup(e.to_string()))?,
-                );
-            }
-            drop(session_guards);
-            devices = keep_non_pkmsg_devices(devices, &would_pkmsg)?;
-        }
-
-        self.client
-            .signal()
-            .assert_sessions(&devices)
-            .await
-            .map_err(|e| CallError::Setup(e.to_string()))?;
-
-        place_call(
-            self.client,
-            call_id,
-            &peer,
-            &call_creator,
-            &own_lid,
-            &devices,
-            &ring_devices,
-            audio,
-            video,
-        )
-        .await
+        let host = self.client.direct_host()?;
+        let mut handle = start_direct_outgoing(host, self.peer, audio, self.video.take()).await?;
+        handle.client = client_weak(self.client);
+        Ok(handle)
     }
 }
 
-/// Builder for a native ad-hoc or group-bound call with at least two remote users.
+/// Builder for a native ad-hoc call with at least two remote users, or a group-bound call with at
+/// least one.
 pub struct OutgoingGroupCall<'a> {
     client: &'a Client,
     targets: &'a [Jid],
@@ -825,6 +950,17 @@ impl<'a> OutgoingGroupCall<'a> {
                 "video RTP timestamp stride must be non-zero",
             ));
         }
+        let min_remote = group_call_min_remote_participants(self.group_jid.is_some());
+        let roster_error = || {
+            let kind = if self.group_jid.is_some() {
+                "group-bound"
+            } else {
+                "group"
+            };
+            CallError::Setup(format!(
+                "{kind} call requires {min_remote}..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
+            ))
+        };
         let own_lid = self.client.lid().ok_or(CallError::Media("no own LID"))?;
         let own_user = own_lid.to_non_ad();
         let own_pn = self.client.pn().map(|jid| jid.to_non_ad());
@@ -842,9 +978,7 @@ impl<'a> OutgoingGroupCall<'a> {
             candidates.push(target);
         }
         if candidates.len() > GROUP_CALL_MAX_REMOTE_PARTICIPANTS {
-            return Err(CallError::Setup(format!(
-                "group call requires 2..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
-            )));
+            return Err(roster_error());
         }
         let resolved = futures::future::join_all(candidates.into_iter().map(|target| async move {
             match target.server {
@@ -876,15 +1010,11 @@ impl<'a> OutgoingGroupCall<'a> {
             }
             targets.push(resolved);
             if targets.len() > GROUP_CALL_MAX_REMOTE_PARTICIPANTS {
-                return Err(CallError::Setup(format!(
-                    "group call requires 2..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
-                )));
+                return Err(roster_error());
             }
         }
-        if !(2..=GROUP_CALL_MAX_REMOTE_PARTICIPANTS).contains(&targets.len()) {
-            return Err(CallError::Setup(format!(
-                "group call requires 2..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
-            )));
+        if !(min_remote..=GROUP_CALL_MAX_REMOTE_PARTICIPANTS).contains(&targets.len()) {
+            return Err(roster_error());
         }
 
         let devices = drop_hosted_devices(
@@ -989,8 +1119,11 @@ impl<'a> OutgoingGroupCall<'a> {
             .ok_or(CallError::CallEndedDuringSetup)?;
         let transition_guard = transition_lock.lock().await;
         registration.ensure_current()?;
-        let applied =
-            registry.apply_group_update_if_current(ack_update.clone(), registration.generation);
+        // The ack carries the roster the service accepted and not yet the update-plane integers,
+        // so it is admitted as the initial partial snapshot a call may hold. Waiting for the first
+        // `group_update` instead would stall an accepted call before its relay is set up.
+        let applied = registry
+            .apply_initial_offer_ack_if_current(ack_update.clone(), registration.generation);
         if !matches!(
             applied,
             wacore::voip_control::group::GroupStateApply::Applied
@@ -1284,16 +1417,19 @@ impl VideoEndpoints {
 
 /// Drop hosted (Cloud-API) companions from the offer's device set: the client never establishes
 /// Signal sessions for them, so a callKey `<enc>` to one would fail or emit an unusable `<to>`.
-fn drop_hosted_devices(mut devices: Vec<Jid>) -> Vec<Jid> {
+pub(super) fn drop_hosted_devices(mut devices: Vec<Jid>) -> Vec<Jid> {
     devices.retain(|d| !d.is_hosted());
     devices
 }
 
 /// Keep only the devices whose encrypt stays a plain `msg` (not pkmsg), given `would_pkmsg` flags
-/// parallel to `devices`. Used when we hold no ADV account and so can't attach the `<device-identity>`
-/// a pkmsg `<enc>` requires. Errors `MissingDeviceIdentity` when every device would be pkmsg (nothing
+/// parallel to `devices`. Used for a companion with no ADV account, whose pkmsg
+/// `<enc>` requires an attached `<device-identity>`. Explicit primary policies may omit it. Errors `MissingDeviceIdentity` when every device would be pkmsg (nothing
 /// left to offer), rather than letting an unvalidatable pkmsg out or failing the whole call silently.
-fn keep_non_pkmsg_devices(devices: Vec<Jid>, would_pkmsg: &[bool]) -> Result<Vec<Jid>, CallError> {
+pub(super) fn keep_non_pkmsg_devices(
+    devices: Vec<Jid>,
+    would_pkmsg: &[bool],
+) -> Result<Vec<Jid>, CallError> {
     debug_assert_eq!(devices.len(), would_pkmsg.len());
     let kept: Vec<Jid> = devices
         .into_iter()
@@ -1306,118 +1442,28 @@ fn keep_non_pkmsg_devices(devices: Vec<Jid>, would_pkmsg: &[bool]) -> Result<Vec
     Ok(kept)
 }
 
-pub(crate) fn offer_capability(video: bool, audio: AudioFormat) -> &'static [u8] {
-    let standard_opus = matches!(audio.rtp_profile, AudioRtpProfile::StandardOpus);
-    match (video, standard_opus) {
-        (true, true) => &CAPABILITY_STANDARD_OPUS_VIDEO_OFFER,
-        (false, true) => &CAPABILITY_STANDARD_OPUS_OFFER,
-        (true, false) => &CAPABILITY_VIDEO_OFFER,
-        (false, false) => &CAPABILITY_OFFER,
-    }
-}
-
-/// The codec the offering peer's `<capability>` selects, or `None` when the local choice stands.
-///
-/// Mirrors `reset_voip_params_if_no_capability`: a peer that announced nothing resets nothing, a
-/// peer whose blob is unreadable resets everything, and MLow needs both sides to have asked for it.
-/// Only the MLow/Opus pair at one RTP timing is swappable, so a locally-selected profile outside
-/// that pair (the 48 kHz RFC 7587 one) is left exactly as the consumer configured it.
-/// What the peer's capability decides about a call that has not started yet.
-///
-/// Three facts come out of one selection and they are not the same fact: which format the ENGINE is
-/// built with, which one the SIGNALING announces, and whether the engine has to be switched after
-/// construction. They coincide for a PCM endpoint and part company for an encoded one, whose format
-/// is a promise the APPLICATION made about the bytes it will hand us -- the source is already built
-/// and carries no per-frame codec, so nothing can tell it the call chose the other one.
-#[derive(Debug, PartialEq, Eq)]
-struct NegotiatedAudioPlan {
-    /// What the engine is constructed with. For an encoded endpoint this stays the source's own
-    /// format, because that is what `audio.format` means to the engine: what arrives from the
-    /// application, not what goes on the wire. Overwriting it is what let escape-profile bytes
-    /// reach a native-Opus peer with their rewritten TOCs intact -- the engine compares the two to
-    /// decide whether to translate, and had been told they agreed.
-    engine_format: AudioFormat,
-    /// What the peer is told, and what the wire actually carries.
-    wire_format: AudioFormat,
-    /// Set when the engine must be moved off the format it was built with, before media flows.
-    engine_switch: Option<AudioCodec>,
-}
+pub(crate) use wacore::voip_control::signaling_plan::offer_capability;
+use wacore::voip_control::signaling_plan::{NegotiatedAudioPlan, peer_selected_codec_from_offer};
 
 fn negotiated_audio_plan(
     configured: AudioFormat,
     encoded_endpoint: bool,
     selected: Option<AudioCodec>,
 ) -> Result<NegotiatedAudioPlan, CallError> {
-    let unchanged = NegotiatedAudioPlan {
-        engine_format: configured,
-        wire_format: configured,
-        engine_switch: None,
-    };
-    let Some(codec) = selected else {
-        return Ok(unchanged);
-    };
-    // A codec with no sibling at this timing cannot be reached without re-signalling, so the call
-    // stays as configured rather than silently changing what the peer was told.
-    let Some(format) = configured.sibling_for(codec) else {
-        return Ok(unchanged);
-    };
-    // Only a change of CODEC is unanswerable: the source emits one grammar and cannot be told to
-    // emit another, so the application has to pick again. A change of container is answerable --
-    // the escape profile and native Opus carry the same Opus bytes, and the engine is what stops
-    // rewriting their TOCs.
-    if encoded_endpoint && configured.codec != codec {
-        return Err(CallError::EncodedAudioCodecNotNegotiated {
-            configured: configured.codec,
-            selected: codec,
-        });
-    }
-    Ok(NegotiatedAudioPlan {
-        engine_format: if encoded_endpoint { configured } else { format },
-        wire_format: format,
-        engine_switch: encoded_endpoint.then_some(codec),
-    })
-}
-
-fn peer_selected_codec_from_offer(
-    incoming: &IncomingCall,
-    format: AudioFormat,
-) -> Option<AudioCodec> {
-    use wacore::stanza::call::{CAPABILITY_INDEX_MLOW_V1, CapabilityBit, capability_bit};
-    use wacore::voip_control::{MediaAudioCodec as AudioCodec, MediaAudioFormat as AudioFormat};
-
-    // 1:1 only, and the guard lives here rather than at the call site because the question itself
-    // does not have a call-wide answer for a group. A group offer carries the capability of the ONE
-    // device that invited us, while the engine applies the call's format to every participant: read
-    // as a decision, it decodes the whole roster under one member's grammar and every member still
-    // on negotiated MLOW goes silent. A group answers per participant instead, which the engine's
-    // own classification and probe provide.
-    if incoming.group.is_some() {
-        return None;
-    }
-    if format != AudioFormat::MLOW_16KHZ_60MS
-        && format != AudioFormat::OPUS_16KHZ_60MS
-        && format != AudioFormat::OPUS_MLOW_16KHZ_60MS
-    {
-        return None;
-    }
-    let peer = incoming
-        .media()
-        .and_then(|media| media.peer_device.as_ref())
-        .map_or(CapabilityBit::Unknown, |device| {
-            capability_bit(
-                device.capability_version,
-                device.capability(),
-                CAPABILITY_INDEX_MLOW_V1,
-            )
-        });
-    // The capability gates MLOW's CONTAINER, not the codec inside it -- the escape profile carries
-    // standard Opus in MLOW's framing, and a peer that cleared the bit cannot parse that either.
-    let local_mlow = format.rtp_profile == AudioRtpProfile::Mlow;
-    let effective_mlow = wacore::stanza::call::mlow_after_peer_capability(local_mlow, peer);
-    (effective_mlow != local_mlow).then_some(if effective_mlow {
-        AudioCodec::Mlow
-    } else {
-        AudioCodec::Opus
+    wacore::voip_control::signaling_plan::negotiated_audio_plan(
+        configured,
+        encoded_endpoint,
+        selected,
+    )
+    .map_err(|error| match error {
+        wacore::voip_control::signaling_plan::AudioPlanError::EncodedAudioCodecNotNegotiated {
+            configured,
+            selected,
+        } => CallError::EncodedAudioCodecNotNegotiated {
+            configured,
+            selected,
+        },
+        _ => CallError::Media("unsupported audio negotiation plan"),
     })
 }
 
@@ -1440,9 +1486,32 @@ fn group_offer_epoch_update<'a>(
     current_update: &'a GroupCallUpdate,
     retained_epoch: Option<u32>,
 ) -> Option<&'a GroupCallUpdate> {
-    (ack_update.rekey_requested
-        && retained_epoch.is_none_or(|transaction| transaction < ack_update.transaction_id))
-    .then_some(current_update)
+    if !ack_update.rekey_requested {
+        return None;
+    }
+    // A transaction-zero roster is the ack's partial one: no roster transaction has been
+    // ordered, so there is no valid key transaction to fan out under — `build_group_enc_rekey`
+    // refuses zero and an accepted ack would abort its own call setup. The request is parked
+    // on the call at admission instead and taken from there by the first fresh ordered roster
+    // on the update path (`take_group_rekey_request_if_current`), whether or not that update
+    // repeats the flag.
+    if current_update.transaction_id == 0 {
+        return None;
+    }
+    // The retained-equal/newer suppression answers the ordering question against the
+    // transaction that carries the request: the ack's own when it states one, and the overtaking
+    // roster's when the ack's transaction is zero — an ordered roster that arrived first makes
+    // the ack stale, so nothing parks its request and this comparison is all that answers it;
+    // comparing against zero would suppress every fan-out while a retained older epoch sits
+    // beside the newer roster.
+    let requested = if ack_update.transaction_id == 0 {
+        current_update.transaction_id
+    } else {
+        ack_update.transaction_id
+    };
+    retained_epoch
+        .is_none_or(|transaction| transaction < requested)
+        .then_some(current_update)
 }
 
 fn ensure_call_link_admitted_media(
@@ -1471,16 +1540,6 @@ fn ensure_call_link_admitted_snapshot(
     ensure_call_link_admitted_media(update, requested)
 }
 
-fn answer_preaccept_capability(video: bool, audio: AudioFormat) -> &'static [u8] {
-    let standard_opus = matches!(audio.rtp_profile, AudioRtpProfile::StandardOpus);
-    match (video, standard_opus) {
-        (true, true) => &CAPABILITY_STANDARD_OPUS_OFFER,
-        (false, true) => &CAPABILITY_STANDARD_OPUS_PREACCEPT,
-        (true, false) => &CAPABILITY_OFFER,
-        (false, false) => &CAPABILITY_PREACCEPT,
-    }
-}
-
 fn build_answer_signaling(
     incoming: &IncomingCall,
     audio: AudioFormat,
@@ -1489,61 +1548,19 @@ fn build_answer_signaling(
     preaccept_id: &str,
     accept_id: &str,
 ) -> Result<(wacore_binary::Node, wacore_binary::Node), CallError> {
-    let CallAction::Offer {
-        call_id,
-        call_creator,
-        ..
-    } = &incoming.action
-    else {
-        return Err(CallError::NotAnOffer);
-    };
-    let audio_rate = audio.signaling_rate.to_string();
-    let audio_rates = [audio_rate.as_str()];
-    let standard_opus = matches!(audio.rtp_profile, AudioRtpProfile::StandardOpus);
-    let target = if is_group {
-        Jid::new(call_id, Server::Call)
-    } else {
-        incoming.from.clone()
-    };
-    let preaccept = build_preaccept_with_capability(
-        call_id,
-        &target,
-        call_creator,
+    wacore::voip_control::signaling_plan::build_answer_signaling(
+        incoming,
+        audio,
+        video,
+        is_group,
         preaccept_id,
-        &audio_rates,
-        answer_preaccept_capability(video, audio),
-        video,
-    );
-    // Captured video accepts mirror the offer's peer experiment metadata; audio accepts omit it.
-    let metadata = if video { incoming.media() } else { None };
-    let accept = build_accept(&AcceptParams {
-        call_id,
-        to: &target,
-        id: accept_id,
-        call_creator,
-        audio_rates: &audio_rates,
-        relay_te: None,
-        rte: None,
-        voip_settings: standard_opus
-            .then(|| standard_opus_voip_settings(audio.rtp_clock_rate == 48_000)),
-        // A captured from-start video accept carries no capability child; audio answers advertise
-        // the selected MLOW/standard-Opus capability.
-        capability: if video {
-            None
-        } else if standard_opus {
-            Some(&CAPABILITY_STANDARD_OPUS_OFFER)
-        } else {
-            Some(&CAPABILITY_OFFER)
-        },
-        video,
-        peer_abtest_bucket: metadata.and_then(|offer| offer.peer_abtest_bucket.as_deref()),
-        peer_abtest_bucket_id_list: metadata
-            .and_then(|offer| offer.peer_abtest_bucket_id_list.as_deref()),
-    });
-    Ok((preaccept, accept))
+        accept_id,
+    )
+    .ok_or(CallError::NotAnOffer)
 }
 
 #[cfg(test)]
+#[cfg(all(feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
 async fn send_answer_signaling_with_ids(
     client: &Client,
     incoming: &IncomingCall,
@@ -1566,25 +1583,40 @@ async fn send_answer_signaling_with_ids(
 }
 
 async fn send_answer_node(
-    client: &Client,
+    client: &dyn DirectCallHost,
     registration: &RegisteredCall,
     teardown: &mut AnswerTeardown,
     node: wacore_binary::Node,
 ) -> Result<(), CallError> {
     registration.ensure_current()?;
+    let accepted = node
+        .get_optional_child(wacore::types::call::CallActionTag::Accept.as_str())
+        .is_some();
     // A failed transport write is delivery-ambiguous. Arm before the await so both an error and
     // cancellation explicitly end this generation; a peer-ended generation fails the guarded claim.
     teardown.arm();
     if let Err(error) = client.send_node(node).await {
         teardown.terminate(client).await;
-        return Err(error.into());
+        return Err(error);
     }
     registration.ensure_current()?;
+    if accepted
+        && !registration
+            .registry
+            .is_group_call_if_current(&registration.call_id, registration.generation)
+    {
+        // Signaling acceptance precedes media readiness, which advances the call to Active.
+        let _ = registration.registry.transition_if_current(
+            &registration.call_id,
+            registration.generation,
+            CallPhase::Connecting,
+        );
+    }
     Ok(())
 }
 
 async fn send_preaccept_then_prepare<T>(
-    client: &Client,
+    client: &dyn DirectCallHost,
     registration: &RegisteredCall,
     teardown: &mut AnswerTeardown,
     preaccept: Option<wacore_binary::Node>,
@@ -1660,6 +1692,10 @@ async fn fanout_group_epoch_for_generation(
     // preparation failure would make an identical redelivery stale, so own teardown from the first
     // fallible step instead of leaving the generation alive without its requested epoch.
     let teardown = GroupRekeyTeardown::new(client, update, generation, true);
+    let sender_role = client.sending_identity_role();
+    sender_role
+        .validate()
+        .map_err(|_| CallError::MissingDeviceIdentity)?;
     let own_lid = client.lid().ok_or(CallError::Media("no own LID"))?;
     let own_pn = client.pn();
     let mut seen = std::collections::HashSet::new();
@@ -1690,7 +1726,7 @@ async fn fanout_group_epoch_for_generation(
     let raw_epoch = Zeroizing::new(rand::random::<[u8; 32]>().to_vec());
     let mut message = {
         let mut proto = wa::Message::default();
-        proto.call = buffa::MessageField::some({
+        proto.call = waproto::protobuf::MessageField::some({
             let mut proto = wa::message::Call::default();
             proto.call_key = Some(raw_epoch.to_vec());
             proto
@@ -1713,7 +1749,9 @@ async fn fanout_group_epoch_for_generation(
     let encrypted = {
         let lock_jids = client.build_session_lock_keys(&recipients).await;
         let session_guards = client.session_guards_for(&lock_jids).await;
-        if device.account.is_none() {
+        if device.account.is_none()
+            && wacore::send::needs_device_identity_for_role(true, None, sender_role).is_err()
+        {
             for recipient in &recipients {
                 if client
                     .would_emit_pkmsg(recipient)
@@ -1725,9 +1763,9 @@ async fn fanout_group_epoch_for_generation(
             }
         }
         let plan = wacore::send::SessionPlan::assume_ready(recipients.len());
-        let mut adapter = client.signal_adapter();
+        let mut adapter = client.signal_adapter().with_session_fence(session_guards);
         let mut stores = adapter.as_signal_stores();
-        let encrypted = wacore::send::encrypt_for_devices_with_sessions_raw(
+        wacore::send::encrypt_for_devices_with_sessions_raw(
             &*client.runtime,
             &mut stores,
             &recipients,
@@ -1735,11 +1773,7 @@ async fn fanout_group_epoch_for_generation(
             plan,
         )
         .await
-        .map_err(|error| CallError::Setup(error.to_string()));
-        drop(session_guards);
-        encrypted
     };
-    let encrypted = encrypted?;
     // This path asserts sessions upstream instead of establishing them, so
     // nothing else has counted a device the fan-out could not encrypt for.
     // Recorded before the checks below, which can return early.
@@ -1747,15 +1781,19 @@ async fn fanout_group_epoch_for_generation(
         .stats
         .record_unkeyable_devices(UnkeyableDevice::Encrypt, encrypted.unkeyed_at_encrypt);
     ensure_group_rekey_generation(client, &update.call_id, generation)?;
-    let device_identity = wacore::send::needs_device_identity(
+    let device_identity = wacore::send::needs_device_identity_for_role(
         encrypted.includes_prekey_message,
         device.account.as_deref(),
+        sender_role,
     )
     .map_err(|_| CallError::MissingDeviceIdentity)?;
-    client
-        .persist_signal_state_pre_wire()
+    let encrypted =
+        wacore::session_engine::publication::PreparedSignal::new(encrypted).begin_commit();
+    let confirmation = client
+        .confirm_signal_state_pre_wire(None)
         .await
         .map_err(|error| CallError::Setup(error.to_string()))?;
+    let encrypted = encrypted.confirm(confirmation).into_payload();
     ensure_group_rekey_generation(client, &update.call_id, generation)?;
     publish_group_epoch_ciphertexts(
         client,
@@ -1764,6 +1802,7 @@ async fn fanout_group_epoch_for_generation(
         &recipients,
         &encrypted,
         device_identity.as_deref(),
+        sender_role,
     )
     .await?;
     Ok(GroupEpochFanout {
@@ -1783,6 +1822,7 @@ async fn publish_group_epoch_ciphertexts(
     recipients: &[Jid],
     encrypted: &wacore::send::EncryptForDevicesRaw,
     device_identity: Option<&[u8]>,
+    sender_role: wacore::send::SenderIdentityRole,
 ) -> Result<(), CallError> {
     let complete = encrypted.devices.len() == recipients.len()
         && recipients.iter().all(|recipient| {
@@ -1801,7 +1841,7 @@ async fn publish_group_epoch_ciphertexts(
             continue;
         };
         nodes.push(
-            wacore::stanza::group_call::build_group_enc_rekey(
+            wacore::stanza::group_call::build_group_enc_rekey_for_role(
                 &wacore::stanza::group_call::GroupEncRekeyParams {
                     call_id: &update.call_id,
                     id: &client.generate_request_id(),
@@ -1815,6 +1855,7 @@ async fn publish_group_epoch_ciphertexts(
                     },
                     device_identity,
                 },
+                sender_role,
             )
             .map_err(|error| CallError::Response(error.to_string()))?,
         );
@@ -1837,10 +1878,10 @@ async fn publish_group_epoch_ciphertexts(
 /// outgoing call can't survive a disconnect; the registry's `abort_all` already covers attached calls,
 /// but those have no media-task drop-guard yet, so this is their only end-notify path. Called from the
 /// client's connection teardown.
-pub(crate) fn drain_pending_outgoing_on_disconnect(client: &Client) {
+pub(super) fn drain_direct_pending(client: &dyn DirectCallHost) {
     let drained: Vec<PendingOutgoing> = {
         let mut map = client
-            .voip_state()
+            .call_state()
             .pending_outgoing_calls
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1854,6 +1895,8 @@ pub(crate) fn drain_pending_outgoing_on_disconnect(client: &Client) {
 /// Generate the callKey, encrypt it per device, send the `<offer>`, register the outgoing call, and
 /// park the relay-attach material. Split from device resolution (usync) so it is offline testable
 /// with a seeded device list. The relay attach is the only live-only piece.
+#[cfg(test)]
+#[cfg(all(feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
 async fn place_call(
     client: &Client,
@@ -1861,122 +1904,117 @@ async fn place_call(
     peer: &Jid,
     call_creator: &Jid,
     own_lid: &Jid,
-    // The devices we encrypt the callKey for (the offer's `<enc>` recipients).
     devices: &[Jid],
-    // The FULL callee device set the server rings (a superset of `devices` -- it includes devices we
-    // can't encrypt for). Drives the sibling-dismiss target set and the addressed offer shape.
     ring_devices: &[Jid],
     audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
 ) -> Result<CallHandle, CallError> {
-    // The offer keeps the addressed `<destination><to jid>` shape whenever the callee is multi-device
-    // (computed before any pkmsg/encrypt filtering), even if one encryptable survivor remains.
-    let multi_device = ring_devices.len() > 1;
-    // Diagnostic: the resolved callee device set drives sibling-dismiss. If a multi-device callee
-    // shows only one here, a device-list resolution gap (e.g. the primary missing) is why a sibling
-    // keeps ringing -- a lone device has no sibling to dismiss.
-    log::debug!(
-        "voip: call {call_id} resolved {} callee device(s) (sibling-dismiss {}): [{}]",
-        ring_devices.len(),
-        if multi_device { "armed" } else { "off" },
-        // Observed (PII-safe) device list, matching the rest of the call paths; the args only format
-        // when debug logging is enabled, so the join is free otherwise.
-        ring_devices
-            .iter()
-            .map(|j| j.observe().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    // The callKey we generate is what the engine and SFrame key from; the peer learns it by
-    // decrypting the per-device <enc> we send below.
+    let epoch = client.call_state().epoch();
     let call_key = rand::random::<[u8; 32]>();
-    let padded = MessageUtils::encode_and_pad(&{
-        let mut proto = wa::Message::default();
-        proto.call = buffa::MessageField::some({
-            let mut proto = wa::message::Call::default();
-            proto.call_key = Some(call_key.to_vec());
-            proto
-        });
-        proto
-    });
+    let plaintext = encode_call_key(&call_key);
+    let keys =
+        super::direct_client::encrypt_known_call_keys(client, devices, ring_devices, &plaintext)
+            .await?;
+    let mut handle = place_call_prepared(
+        client.direct_host()?,
+        call_id,
+        peer,
+        call_creator,
+        own_lid,
+        audio,
+        video,
+        call_key.to_vec(),
+        keys,
+        epoch,
+    )
+    .await?;
+    handle.client = client_weak(client);
+    Ok(handle)
+}
 
-    // Encrypt the callKey for each peer device, reusing the message send path's per-device encrypt
-    // core (`encrypt_for_devices_with_sessions_raw`): same parallel fan-out + skip-on-fail contract.
-    // A per-device failure (no session, identity/backend error) only SKIPS that device (mirrors the
-    // message send fan-out's log+skip): aborting the whole offer would strand the already-encrypted
-    // devices with an advanced Signal chain for a ciphertext they never receive, making a later send
-    // undecryptable. The offer is built from the survivors.
-    //
-    // Take the per-device session locks once (the send path's batch model) instead of a per-device
-    // lock; concurrent ratchet mutations would corrupt session state.
-    let raw = {
-        let lock_jids = client.build_session_lock_keys(devices).await;
-        let _session_guards = client.session_guards_for(&lock_jids).await;
+fn encode_call_key(call_key: &[u8]) -> Vec<u8> {
+    let mut message = wa::Message::default();
+    let mut call = wa::message::Call::default();
+    call.call_key = Some(call_key.to_vec());
+    message.call = waproto::protobuf::MessageField::some(call);
+    MessageUtils::encode_and_pad(&message)
+}
 
-        // Sessions were asserted upstream (`OutgoingCall::start`), so skip the network session-ensure and
-        // encrypt against the existing sessions directly: a device whose session is somehow still
-        // missing fails its encrypt and is skipped, exactly as the old per-device loop did.
-        let plan = wacore::send::SessionPlan::assume_ready(devices.len());
-        let mut adapter = client.signal_adapter();
-        let mut stores = adapter.as_signal_stores();
-        let raw = wacore::send::encrypt_for_devices_with_sessions_raw(
-            &*client.runtime,
-            &mut stores,
-            devices,
-            &padded,
-            plan,
-        )
-        .await
-        .map_err(|e| CallError::Setup(e.to_string()))?;
-        // Before the persist below, which can bail with `?`: the devices this
-        // fan-out dropped are dropped whether or not the offer goes out.
-        client
-            .stats
-            .record_unkeyable_devices(UnkeyableDevice::Encrypt, raw.unkeyed_at_encrypt);
-        drop(_session_guards);
-        client
-            .persist_signal_state_pre_wire()
-            .await
-            .map_err(|e| CallError::Setup(e.to_string()))?;
-        raw
-    };
-
-    // The raw fan-out yields survivors in completion order; re-order to the input `devices` order so
-    // the offer addresses devices deterministically (the offer's `<destination><to>` order).
-    let mut device_keys: Vec<OfferDeviceKey> = Vec::with_capacity(raw.devices.len());
-    for device in devices {
-        if let Some(one) = raw.devices.iter().find(|d| &d.device_jid == device) {
-            device_keys.push(OfferDeviceKey {
-                device_jid: one.device_jid.clone(),
-                ciphertext: one.ciphertext.clone(),
-                enc_type: one.enc_type.to_string(),
-            });
-        }
+async fn start_direct_outgoing(
+    client: Arc<dyn DirectCallHost>,
+    peer: &Jid,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+) -> Result<CallHandle, CallError> {
+    if !matches!(peer.server, Server::Pn | Server::Lid) || peer.user.is_empty() {
+        return Err(CallError::Media(
+            "direct calls require a PN or LID user JID",
+        ));
     }
-    // Every device failed to encrypt: there is no one to address the offer to.
+    let epoch = client.call_state().epoch();
+    if video.as_ref().is_some_and(|v| !v.has_valid_timing()) {
+        return Err(CallError::Media(
+            "video RTP timestamp stride must be non-zero",
+        ));
+    }
+    let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
+    if own_lid.server != Server::Lid || own_lid.user.is_empty() {
+        return Err(CallError::Media("direct calls require an own LID user JID"));
+    }
+    let peer = client.resolve_peer(peer).await?;
+    client.call_state().ensure_epoch(epoch)?;
+    if peer.server != Server::Lid || peer.user.is_empty() {
+        return Err(CallError::Media(
+            "resolved call peer must be a LID user JID",
+        ));
+    }
+    let call_key = rand::random::<[u8; 32]>();
+    let keys = client
+        .prepare_keys(&peer, &encode_call_key(&call_key))
+        .await?;
+    client.call_state().ensure_epoch(epoch)?;
+    place_call_prepared(
+        client,
+        gen_call_id(),
+        &peer,
+        &own_lid,
+        &own_lid,
+        audio,
+        video,
+        call_key.to_vec(),
+        keys,
+        epoch,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn place_call_prepared(
+    client: Arc<dyn DirectCallHost>,
+    call_id: String,
+    peer: &Jid,
+    call_creator: &Jid,
+    own_lid: &Jid,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+    call_key: Vec<u8>,
+    keys: DirectCallKeys,
+    epoch: u64,
+) -> Result<CallHandle, CallError> {
+    let DirectCallKeys {
+        device_keys,
+        ring_devices,
+        device_identity,
+    } = keys;
     if device_keys.is_empty() {
         return Err(CallError::NoDevices);
     }
-
-    // A pkmsg device must be able to validate our identity, so attach the encoded ADV account
-    // identity (same blob the message send path attaches alongside a pkmsg). A pkmsg without a
-    // <device-identity> advances our sender chain while the peer can't validate or consume the pre-key
-    // message, so `needs_device_identity` refuses here before any registration/send.
-    let account = client
-        .persistence_manager()
-        .get_device_snapshot()
-        .account
-        .clone();
-    let device_identity = match wacore::send::needs_device_identity(
-        raw.includes_prekey_message,
-        account.as_deref(),
-    ) {
-        Ok(bytes) => bytes,
-        Err(_) => return Err(CallError::MissingDeviceIdentity),
-    };
-
-    // A privacy-restricted callee rejects the offer unless it carries our stored token for them.
-    let privacy_token = client.lookup_tc_token_for_jid(peer).await;
+    let multi_device = ring_devices.len() > 1;
+    let privacy_token = client.read_token(peer).await?;
+    client.call_state().ensure_epoch(epoch)?;
+    if !client.is_connected() {
+        return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
+    }
 
     // The offer needs a stanza id so the server can ack-correlate it: the initiator's relay rides
     // back on the `<ack type=offer>` reply to THIS id, not on a later <call>.
@@ -2002,7 +2040,7 @@ async fn place_call(
     // Register the ack-waiter for the offer's stanza id BEFORE send_node so a fast server reply can't
     // arrive before we are listening. The ack carries the relay; the spawned task below attaches the
     // engine when it resolves.
-    let ack_rx = client.register_ack_waiter(&offer_stanza_id);
+    let ack = client.watch_ack(&offer_stanza_id)?;
 
     // Register the outgoing call AND park the relay-attach material BEFORE send_node, mirroring the
     // incoming register-before-connect ordering. The handle starts dormant; the ack-waiter task
@@ -2022,9 +2060,16 @@ async fn place_call(
     // dropped as pkmsg without an ADV account) still rings and must be dismissed, or it times the call
     // out. Retained for a single-device callee too: it has no sibling to dismiss, but it is still the
     // device a `<terminate>` has to reach if the call is cancelled before anyone answers.
-    session.ring_devices = ring_devices.to_vec();
+    session.ring_devices = ring_devices;
     let _ = session.transition_to(CallPhase::Calling);
     let generation = registry.insert(session);
+    let mut startup = OutgoingStartTeardown {
+        registry: registry.clone(),
+        pending: client.call_state().pending_outgoing_calls.clone(),
+        call_id: call_id.clone(),
+        generation,
+        armed: true,
+    };
     registry.set_group_invite_self_device(
         &call_id,
         generation,
@@ -2061,7 +2106,7 @@ async fn place_call(
 
     // Park the material needed to spawn the engine once the relay arrives. Keyed by call-id.
     client
-        .voip_state()
+        .call_state()
         .pending_outgoing_calls
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2071,7 +2116,7 @@ async fn place_call(
                 generation,
                 self_lid: own_lid.to_string(),
                 peer_lid: peer.to_string(),
-                call_key: call_key.to_vec(),
+                call_key,
                 audio,
                 video,
                 video_shared: video_shared.clone(),
@@ -2082,31 +2127,56 @@ async fn place_call(
             },
         );
 
+    // Cleanup may have run during the host's synchronous ACK registration or backend reservation.
+    // Both entries are now published, so check before the first write can suspend.
+    client.call_state().ensure_epoch(epoch)?;
+    if !registry.is_current(&call_id, generation) {
+        return Err(CallError::CallEndedDuringSetup);
+    }
+
     // If the send fails, undo the registration: drop the (generation-guarded) pending entry, reap our
     // registry generation, drop the dangling ack-waiter, and wake any wait_ended() waiter, then
     // propagate. Guarded so a same-call-id replacement that already superseded us isn't evicted.
     if let Err(e) = client.send_node(offer).await {
         let removed = take_pending_if_current(
-            &client.voip_state().pending_outgoing_calls,
+            &client.call_state().pending_outgoing_calls,
             &call_id,
             generation,
         );
         registry.remove_if_current(&call_id, generation);
         // No ack will ever arrive for the failed offer; drop the waiter so it can't leak.
-        client.response_waiters_guard().remove(&offer_stanza_id);
+        drop(ack);
         if removed.is_some() {
             ended.notify();
         }
-        return Err(e.into());
+        return Err(e);
     }
 
+    client.call_state().ensure_epoch(epoch)?;
+    if !registry.is_current(&call_id, generation) {
+        return Err(CallError::CallEndedDuringSetup);
+    }
     // Prevents 463 nacks on later offers to this contact (WA Web's post-offer sendTcToken).
-    spawn_call_tc_token_issuance(client, peer);
+    let token_host = client.clone();
+    let token_peer = peer.clone();
+    client.runtime().spawn_detached(Box::pin(async move {
+        token_host.issue_token(&token_peer).await;
+    }));
 
     // The relay arrives in the `<ack type=offer>` reply to the offer's stanza id (live-only, needs a
     // real server). Wait on the ack-waiter with a bounded timeout; attach the engine when the relay
     // lands, else fail the call so a parked wait_ended() resolves.
-    spawn_outgoing_relay_waiter(client, call_id.clone(), generation, offer_stanza_id, ack_rx);
+    spawn_direct_relay_waiter(
+        client.clone(),
+        call_id.clone(),
+        generation,
+        ack,
+        Some((peer.clone(), call_creator.clone())),
+    );
+
+    // No await between transferring ownership and returning the handle: cancellation before this
+    // point owns local cleanup, including an offer write whose delivery is ambiguous.
+    startup.armed = false;
 
     Ok(CallHandle {
         call_id: call_id.clone(),
@@ -2114,8 +2184,9 @@ async fn place_call(
         peer_jid: peer.clone(),
         call_creator: call_creator.clone(),
         client_registry: registry.clone(),
-        pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
-        client: client_weak(client),
+        pending_outgoing_calls: client.call_state().pending_outgoing_calls.clone(),
+        client: std::sync::Weak::new(),
+        host: Some(Arc::downgrade(&client)),
         muted,
         video: video_shared,
         events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
@@ -2141,21 +2212,51 @@ const OFFER_ACK_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 const ERR_DISCONNECTED_DURING_SETUP: &str = "connection dropped during call setup";
 
 /// Spawn the task that turns the offer's `<ack>` into a connected media engine: await the ack-waiter
-/// (bounded), and on a node carrying a `<relay>` attach the engine via [`attach_outgoing_relay`]
+/// (bounded), and on a node carrying a `<relay>` attach the engine via [`attach_outgoing_relay_host`]
 /// (reusing its for_outgoing + generation handling). On timeout / no relay / closed channel the call
 /// failed to connect, so drain its pending entry and notify `ended` to resolve wait_ended().
+#[cfg(test)]
+#[cfg(all(feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
 fn spawn_outgoing_relay_waiter(
     client: &Client,
     call_id: String,
     generation: u64,
-    offer_stanza_id: String,
+    ack_guard: crate::request::ResponseWaiterGuard,
     ack_rx: futures::channel::oneshot::Receiver<Arc<wacore_binary::OwnedNodeRef>>,
+    caller: Option<(Jid, Jid)>,
 ) {
-    // Upgrade the client's self-weak so the task owns an Arc<Client> for the duration of the wait.
-    let Some(client) = client.self_weak.get().and_then(|w| w.upgrade()) else {
+    let Ok(host) = client.direct_host() else {
         return;
     };
-    let runtime = client.runtime.clone();
+    let ack = Box::pin(async move {
+        let _guard = ack_guard;
+        ack_rx
+            .await
+            .map(|node| node.to_owned_node())
+            .map_err(|_| CallError::Response("connection dropped before offer ACK".into()))
+    });
+    spawn_direct_relay_waiter(host, call_id, generation, ack, caller);
+}
+
+fn spawn_direct_relay_waiter(
+    client: Arc<dyn DirectCallHost>,
+    call_id: String,
+    generation: u64,
+    ack: CallAckFuture,
+    caller: Option<(Jid, Jid)>,
+) {
+    let ended = client
+        .call_state()
+        .pending_outgoing_calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&call_id)
+        .filter(|pending| pending.generation == generation)
+        .map(|pending| pending.ended.clone());
+    let Some(ended) = ended else {
+        return;
+    };
+    let runtime = client.runtime();
     runtime
         .clone()
         .spawn(Box::pin(async move {
@@ -2164,32 +2265,61 @@ fn spawn_outgoing_relay_waiter(
             // now that the reason reaches the caller: an ack that arrived carrying no relay and an
             // ack that never arrived are different faults, and telling somebody the server's reply
             // lacked something when there was no reply sends them looking in the wrong place.
-            let relay =
-                match wacore::runtime::timeout(&*runtime, OFFER_ACK_RELAY_TIMEOUT, ack_rx).await {
-                    // The ack node re-encoded as OwnedNodeRef; find its <relay> child and parse it (same
-                    // path the incoming offer uses). handle_ack_response already removed our waiter entry.
-                    Ok(Ok(ack)) => wacore::stanza::call::find_relay(ack.get())
-                        .and_then(wacore::voip_control::relay_parse::parse_relay_data)
-                        .ok_or("the server acked the offer but carried no relay"),
-                    // Sender dropped (disconnect cleared the waiter map) or the timeout elapsed:
-                    // handle_ack_response never ran, so our still-registered waiter entry must be dropped
-                    // here or send_keepalive suppresses pings for the life of the connection.
-                    Ok(Err(_)) => {
-                        client.response_waiters_guard().remove(&offer_stanza_id);
-                        Err("the connection dropped before the server acked the offer")
+            let waiting = wacore::runtime::timeout(&*runtime, OFFER_ACK_RELAY_TIMEOUT, ack);
+            let ending = ended.wait();
+            futures::pin_mut!(waiting, ending);
+            let response = match futures::future::select(waiting, ending).await {
+                futures::future::Either::Left((response, _)) => response,
+                futures::future::Either::Right(((), _)) => return,
+            };
+            let relay = match response {
+                // The ack node re-encoded as OwnedNodeRef; find its <relay> child and parse it (same
+                // path the incoming offer uses). handle_ack_response already removed our waiter entry.
+                Ok(Ok(ack)) => {
+                    if !client.call_registry().is_current(&call_id, generation) {
+                        return;
                     }
-                    Err(_) => {
-                        client.response_waiters_guard().remove(&offer_stanza_id);
-                        Err("the server did not ack the offer in time")
+                    let relay = if let Some(error) = ack
+                        .attrs
+                        .get("error")
+                        .map(|value| value.as_str())
+                        .filter(|error| !error.is_empty() && *error != "0")
+                    {
+                        Err(format!("the server rejected the offer: {error}"))
+                    } else {
+                        wacore::stanza::call::find_relay(&ack.as_node_ref())
+                            .and_then(wacore::voip_control::relay_parse::parse_relay_data)
+                            .ok_or_else(|| {
+                                "the server acked the offer but carried no relay".to_string()
+                            })
+                    };
+                    if let (Ok(relay), Some((peer, call_creator))) = (&relay, &caller) {
+                        let devices = offer_ack_devices(&ack.as_node_ref());
+                        send_caller_relay_latency(
+                            &client,
+                            &call_id,
+                            peer,
+                            call_creator,
+                            relay,
+                            &devices,
+                        )
+                        .await;
                     }
-                };
+                    relay
+                }
+                // Sender dropped (disconnect cleared the waiter map) or the timeout elapsed:
+                // handle_ack_response never ran, so our still-registered waiter entry must be dropped
+                // here or send_keepalive suppresses pings for the life of the connection.
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("the server did not ack the offer in time".to_string()),
+            };
 
             match relay {
                 Ok(relay) => {
-                    if let Err(e) = attach_outgoing_relay(&client, &call_id, &relay).await {
+                    if let Err(e) = attach_outgoing_relay_host(&*client, &call_id, &relay).await {
                         warn!("voip: failed to attach outgoing relay for {call_id}: {e}");
-                        fail_pending_outgoing_with(
-                            &client,
+                        fail_pending_outgoing_host(
+                            &*client,
                             &call_id,
                             generation,
                             Some(e.to_string()),
@@ -2198,8 +2328,8 @@ fn spawn_outgoing_relay_waiter(
                 }
                 Err(reason) => {
                     warn!("voip: {reason} for {call_id}; call failed");
-                    fail_pending_outgoing_with(
-                        &client,
+                    fail_pending_outgoing_host(
+                        &*client,
                         &call_id,
                         generation,
                         Some(reason.to_string()),
@@ -2210,23 +2340,102 @@ fn spawn_outgoing_relay_waiter(
         .detach();
 }
 
-/// Fire-and-forget issuance of our trusted-contact token to the callee after an outgoing offer,
-/// mirroring WA Web's `sendTcToken` in StartCall.js. Rate-limited by the sender bucket so repeat
-/// calls to the same contact within a window don't re-issue. Best-effort: a failed issuance only
-/// risks a later re-issue, never the call itself.
-fn spawn_call_tc_token_issuance(client: &Client, peer: &Jid) {
-    let Some(client) = client.self_weak.get().and_then(|w| w.upgrade()) else {
+/// The callee devices the server lists in its `<ack type=offer>` (`<user><device jid>`).
+fn offer_ack_devices(ack: &wacore_binary::NodeRef<'_>) -> Vec<Jid> {
+    fn walk(node: &wacore_binary::NodeRef<'_>, out: &mut Vec<Jid>) {
+        let Some(children) = node.children() else {
+            return;
+        };
+        for child in children.iter() {
+            match child.tag.as_ref() {
+                // Relay blocks carry keys/tokens and never devices; skip them.
+                "relay" => {}
+                "device" => {
+                    if let Some(jid) = child.attrs().optional_jid("jid")
+                        && !out.contains(&jid)
+                    {
+                        out.push(jid);
+                    }
+                }
+                _ => walk(child, out),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(ack, &mut out);
+    out
+}
+
+/// How long to watch for the server's ack of a caller-side `<relaylatency>`/`<transport>`.
+/// Diagnostic only: nothing waits on it.
+const CALLER_SIGNAL_ACK_WATCH: Duration = Duration::from_secs(5);
+
+/// Send a caller-side call stanza with a fresh `<call id>` and log whether the server acks it.
+///
+/// #1098: as the caller the library sent neither `<relaylatency>` nor `<transport>`, and the relay
+/// then never routed the callee's RTP to us. Both need an `id` on the `<call>` wrapper, or the
+/// server ignores them (reported on the issue by a second implementation).
+pub(crate) async fn send_caller_call_signal_host(
+    client: &Arc<dyn DirectCallHost>,
+    mut node: wacore_binary::Node,
+    what: &'static str,
+    call_id: &str,
+) {
+    let id = client.generate_request_id();
+    node.attrs.insert("id", id.clone());
+    let ack = client.watch_ack(&id);
+    if let Err(error) = client.send_node(node).await {
+        warn!("voip: failed to send caller {what} for {call_id}: {error}");
+        return;
+    }
+    let Ok(ack) = ack else {
         return;
     };
-    let runtime = client.runtime.clone();
-    let peer = peer.clone();
-    runtime
-        .spawn(Box::pin(async move {
-            if client.should_issue_tc_token(&peer).await {
-                client.issue_tc_token_after_send(&peer).await;
-            }
-        }))
-        .detach();
+    let runtime = client.runtime();
+    let call_id = call_id.to_string();
+    runtime.clone().spawn_detached(Box::pin(async move {
+        match wacore::runtime::timeout(&*runtime, CALLER_SIGNAL_ACK_WATCH, ack).await {
+            Ok(Ok(_)) => log::info!("voip: server acked caller {what} for {call_id}"),
+            _ => log::warn!("voip: no server ack for caller {what} for {call_id}"),
+        }
+    }));
+}
+
+/// #1098: announce, as the caller, the relay we dial, the way the phone does for its own calls.
+async fn send_caller_relay_latency(
+    client: &Arc<dyn DirectCallHost>,
+    call_id: &str,
+    peer: &Jid,
+    call_creator: &Jid,
+    relay: &RelayData,
+    devices: &[Jid],
+) {
+    let Some(endpoint) = wacore::voip_control::relay_parse::get_media_relay_endpoint(relay) else {
+        return;
+    };
+    let Some(address) = endpoint.ipv4_te2_bytes else {
+        warn!(
+            "voip: caller relaylatency for {call_id} skipped: {} has no te2",
+            endpoint.relay_name
+        );
+        return;
+    };
+    let node =
+        wacore::stanza::call::build_relay_latency(&wacore::stanza::call::RelayLatencyParams {
+            call_id,
+            to: peer,
+            call_creator,
+            latency_ms: endpoint.c2r_rtt_ms.unwrap_or(40),
+            relay_name: &endpoint.relay_name,
+            address_bytes: &address,
+            devices,
+        });
+    log::info!(
+        "voip: caller relaylatency for {call_id}: relay {} to {} device(s)",
+        endpoint.relay_name,
+        devices.len()
+    );
+    send_caller_call_signal_host(client, node, "relaylatency", call_id).await;
 }
 
 /// Tear down a still-dormant outgoing call that never got its relay: drop the (generation-guarded)
@@ -2318,8 +2527,17 @@ fn fail_pending_outgoing_with(
     generation: u64,
     reason: Option<String>,
 ) {
+    fail_pending_outgoing_host(client, call_id, generation, reason)
+}
+
+fn fail_pending_outgoing_host(
+    client: &dyn DirectCallHost,
+    call_id: &str,
+    generation: u64,
+    reason: Option<String>,
+) {
     let pending = take_pending_if_current(
-        &client.voip_state().pending_outgoing_calls,
+        &client.call_state().pending_outgoing_calls,
         call_id,
         generation,
     );
@@ -2352,6 +2570,10 @@ pub(crate) fn terminate_call_if_current(client: &Client, call_id: &str, generati
     fail_pending_outgoing(client, call_id, generation);
 }
 
+pub(crate) fn terminate_direct_local(client: &dyn DirectCallHost, call_id: &str, generation: u64) {
+    fail_pending_outgoing_host(client, call_id, generation, None);
+}
+
 /// "00" + 15 random bytes as lowercase hex (WA Web `_e()`): 32 hex chars total.
 fn gen_call_id() -> String {
     format!("00{}", hex::encode(rand::random::<[u8; 15]>()))
@@ -2372,7 +2594,7 @@ pub(crate) struct PendingOutgoing {
     /// still dormant. Its loop halves are handed to `open` when the relay arrives.
     video_shared: Arc<VideoShared>,
     /// Releases the local video endpoints on a terminal teardown or refused upgrade.
-    video_teardown: Box<dyn Fn() + Send + Sync>,
+    video_teardown: VideoTeardownHook,
     muted: Arc<AtomicBool>,
     ended: Arc<EndedFlag>,
     /// The reserved media session. Setup failures publish through it (it owns the public stream
@@ -2384,7 +2606,7 @@ pub(crate) struct PendingOutgoing {
 /// Take the video plumbing's loop halves and wire the out-drain, yielding the neutral channels the
 /// backend's `open` consumes. Shared by the outgoing relay-attach path and the other three.
 fn take_video_channels(
-    client: &Client,
+    client: &dyn DirectCallHost,
     video_shared: &Arc<VideoShared>,
     ended: Arc<EndedFlag>,
     generation: u64,
@@ -2393,7 +2615,7 @@ fn take_video_channels(
     let control_sender = video_shared.ctl_tx.clone();
     let (video_out, video_out_rx) = async_channel::bounded::<VideoFrame>(VIDEO_OUT_CHANNEL_CAP);
     let sink_slot = video_shared.sink_slot.clone();
-    client.runtime.spawn_detached(Box::pin(async move {
+    client.runtime().spawn_detached(Box::pin(async move {
         while let Ok(mut frame) = video_out_rx.recv().await {
             frame.generation = generation;
             let tx = sink_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2457,15 +2679,24 @@ fn relay_endpoint_from_config(
 /// The relay rides back in the server's `<ack type=offer>` reply to the offer's stanza id; the
 /// ack-waiter task captures it and calls this with the `<relay>` parsed by the same
 /// `find_relay`/`parse_relay_data` the incoming offer uses.
+#[cfg(test)]
 pub(crate) async fn attach_outgoing_relay(
     client: &Client,
+    call_id: &str,
+    relay: &RelayData,
+) -> Result<bool, CallError> {
+    attach_outgoing_relay_host(client, call_id, relay).await
+}
+
+async fn attach_outgoing_relay_host(
+    client: &dyn DirectCallHost,
     call_id: &str,
     relay: &RelayData,
 ) -> Result<bool, CallError> {
     // Remove-on-match: a second relay for the same call-id is ignored (the engine is already up).
     let pending = {
         let mut map = client
-            .voip_state()
+            .call_state()
             .pending_outgoing_calls
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2528,6 +2759,11 @@ pub(crate) async fn attach_outgoing_relay(
         );
         let ctx = wacore::voip_control::MediaOpenContext::builder()
             .audio(pending.audio.clone().into_ports())
+            .on_media_connected(
+                client
+                    .call_registry()
+                    .direct_media_connected_hook(spec.key.clone()),
+            )
             .video_channels(video_channels)
             .video_teardown(pending.video_teardown)
             // Re-read at open time, not parked at registration: a rotation the peer announced
@@ -2603,6 +2839,45 @@ pub(crate) async fn attach_outgoing_relay(
     Ok(true)
 }
 
+const CANCELLED_START_REASON: &str = "call_start_cancelled_remote_unconfirmed";
+
+/// A cancelled write has an unknown remote outcome. Close local media before returning control to
+/// a host that may have lost its authority; never schedule wire cleanup on its behalf.
+fn cancel_start_registration(
+    registry: &wacore::voip_control::registry::CallRegistry,
+    call_id: &str,
+    generation: u64,
+) {
+    registry.send_call_event_if_current(
+        call_id,
+        generation,
+        CallEvent::MediaSetupFailed(CANCELLED_START_REASON.into()),
+    );
+    registry.set_close_reason(
+        call_id,
+        generation,
+        wacore::voip_control::MediaCloseReason::SetupFailed(CANCELLED_START_REASON.into()),
+    );
+    registry.remove_if_current(call_id, generation);
+}
+
+struct OutgoingStartTeardown {
+    registry: Arc<wacore::voip_control::registry::CallRegistry>,
+    pending: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingOutgoing>>>,
+    call_id: String,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for OutgoingStartTeardown {
+    fn drop(&mut self) {
+        if self.armed {
+            cancel_start_registration(&self.registry, &self.call_id, self.generation);
+            take_pending_if_current(&self.pending, &self.call_id, self.generation);
+        }
+    }
+}
+
 /// A call generation registered before any fallible answer-side work. Until disarmed, dropping this
 /// guard removes only its own generation, so setup/signaling errors cannot leak a task-less registry
 /// entry or reap a same-call-id replacement.
@@ -2626,7 +2901,7 @@ impl RegisteredCall {
     }
 
     async fn new_inner(
-        client: &Client,
+        client: &dyn DirectCallHost,
         session: wacore::voip_control::CallSession,
         force_group: bool,
     ) -> Self {
@@ -2647,6 +2922,41 @@ impl RegisteredCall {
         } else {
             registry.insert(session)
         };
+        Self::with_generation(registry, call_id, peer_jid, call_creator, generation)
+    }
+
+    async fn new_direct(
+        client: &dyn DirectCallHost,
+        session: wacore::voip_control::CallSession,
+        offer: Option<u64>,
+    ) -> Result<Self, CallError> {
+        let Some(token) = offer else {
+            return Ok(Self::new_inner(client, session, false).await);
+        };
+        let registry = client.call_registry();
+        let call_id = session.call_id.clone();
+        let peer_jid = session.peer_jid.clone();
+        let call_creator = session.call_creator.clone();
+        let _transition = client.lock_answer_transition(&call_id).await;
+        let generation = registry
+            .insert_direct_for_offer(session, token)
+            .ok_or(CallError::CallEndedDuringSetup)?;
+        Ok(Self::with_generation(
+            registry,
+            call_id,
+            peer_jid,
+            call_creator,
+            generation,
+        ))
+    }
+
+    fn with_generation(
+        registry: Arc<wacore::voip_control::registry::CallRegistry>,
+        call_id: String,
+        peer_jid: Jid,
+        call_creator: Jid,
+        generation: u64,
+    ) -> Self {
         let ended = Arc::new(EndedFlag::default());
         // Wake setup/connect and any eventual CallHandle whenever this generation is removed,
         // including before a media task exists.
@@ -2670,20 +2980,13 @@ impl RegisteredCall {
         let session = registry
             .snapshot_if_current(call_id, generation)
             .ok_or(CallError::CallEndedDuringSetup)?;
-        let ended = Arc::new(EndedFlag::default());
-        registry.set_ended_notify(call_id, generation, {
-            let ended = ended.clone();
-            move || ended.notify()
-        });
-        Ok(Self {
+        Ok(Self::with_generation(
             registry,
-            call_id: call_id.to_string(),
-            peer_jid: session.peer_jid,
-            call_creator: session.call_creator,
+            call_id.to_string(),
+            session.peer_jid,
+            session.call_creator,
             generation,
-            ended,
-            armed: true,
-        })
+        ))
     }
 
     fn ensure_current(&self) -> Result<(), CallError> {
@@ -2713,6 +3016,8 @@ impl Drop for RegisteredCall {
 /// superseding same-call-id offer cannot be installed in the removal-before-send window.
 struct AnswerTeardown {
     client: std::sync::Weak<Client>,
+    host: Option<std::sync::Weak<dyn DirectCallHost>>,
+    epoch: u64,
     registry: Arc<wacore::voip_control::registry::CallRegistry>,
     call_id: String,
     peer_jid: Jid,
@@ -2721,6 +3026,7 @@ struct AnswerTeardown {
     armed: bool,
     claimed: bool,
     transition: Option<async_lock::MutexGuardArc<()>>,
+    local_only_on_cancel: bool,
     #[cfg(test)]
     cleanup_completed: Option<async_channel::Sender<()>>,
 }
@@ -2802,7 +3108,7 @@ impl Drop for GroupRekeyTeardown {
                 .spawn(Box::pin(async move {
                     let _transition = transition;
                     let target = Jid::new(&call_id, Server::Call);
-                    send_answer_terminate(&client, &call_id, &target, &call_creator).await;
+                    send_answer_terminate(&*client, &call_id, &target, &call_creator).await;
                 }))
                 .detach();
             return;
@@ -2814,7 +3120,7 @@ impl Drop for GroupRekeyTeardown {
                     return;
                 }
                 let target = Jid::new(&call_id, Server::Call);
-                send_answer_terminate(&client, &call_id, &target, &call_creator).await;
+                send_answer_terminate(&*client, &call_id, &target, &call_creator).await;
             }))
             .detach();
     }
@@ -2876,7 +3182,7 @@ impl Drop for GroupOfferTeardown {
                     return;
                 }
                 let target = Jid::new(&call_id, Server::Call);
-                send_answer_terminate(&client, &call_id, &target, &call_creator).await;
+                send_answer_terminate(&*client, &call_id, &target, &call_creator).await;
             }))
             .detach();
     }
@@ -2885,7 +3191,9 @@ impl Drop for GroupOfferTeardown {
 impl AnswerTeardown {
     fn new(client: &Client, registration: &RegisteredCall) -> Self {
         Self {
+            epoch: client.call_state().epoch(),
             client: client_weak(client),
+            host: None,
             registry: registration.registry.clone(),
             call_id: registration.call_id.clone(),
             peer_jid: registration.peer_jid.clone(),
@@ -2894,6 +3202,26 @@ impl AnswerTeardown {
             armed: false,
             claimed: false,
             transition: None,
+            local_only_on_cancel: false,
+            #[cfg(test)]
+            cleanup_completed: None,
+        }
+    }
+
+    fn for_host(host: &Arc<dyn DirectCallHost>, registration: &RegisteredCall) -> Self {
+        Self {
+            epoch: host.call_state().epoch(),
+            client: std::sync::Weak::new(),
+            host: Some(Arc::downgrade(host)),
+            registry: registration.registry.clone(),
+            call_id: registration.call_id.clone(),
+            peer_jid: registration.peer_jid.clone(),
+            call_creator: registration.call_creator.clone(),
+            generation: registration.generation,
+            armed: false,
+            claimed: false,
+            transition: None,
+            local_only_on_cancel: false,
             #[cfg(test)]
             cleanup_completed: None,
         }
@@ -2913,13 +3241,17 @@ impl AnswerTeardown {
         }
     }
 
-    async fn terminate(&mut self, client: &Client) {
+    async fn terminate(&mut self, client: &dyn DirectCallHost) {
         if !self.armed {
             return;
         }
         // Store the owned guard in `self`: if this future is cancelled during the terminal write,
         // Drop can move the still-held lane into its detached retry without reopening the race.
         self.transition = Some(client.lock_answer_transition(&self.call_id).await);
+        if client.call_state().epoch() != self.epoch {
+            self.disarm();
+            return;
+        }
         if self
             .registry
             .remove_if_current(&self.call_id, self.generation)
@@ -2936,9 +3268,27 @@ impl Drop for AnswerTeardown {
         if !self.armed {
             return;
         }
-        let Some(client) = self.client.upgrade() else {
+        if self.local_only_on_cancel {
+            cancel_start_registration(&self.registry, &self.call_id, self.generation);
+            self.disarm();
+            return;
+        }
+        let client: Option<Arc<dyn DirectCallHost>> = self
+            .host
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .or_else(|| {
+                self.client
+                    .upgrade()
+                    .map(|client| client as Arc<dyn DirectCallHost>)
+            });
+        let Some(client) = client else {
             return;
         };
+        if client.call_state().epoch() != self.epoch {
+            return;
+        }
+        let epoch = self.epoch;
         let call_id = self.call_id.clone();
         let peer_jid = self.peer_jid.clone();
         let call_creator = self.call_creator.clone();
@@ -2948,15 +3298,18 @@ impl Drop for AnswerTeardown {
         let transition = self.transition.take();
         #[cfg(test)]
         let completed = self.cleanup_completed.take();
-        let runtime = client.runtime.clone();
+        let runtime = client.runtime();
         runtime
             .spawn(Box::pin(async move {
                 let _transition = match transition {
                     Some(transition) => transition,
                     None => client.lock_answer_transition(&call_id).await,
                 };
+                if client.call_state().epoch() != epoch {
+                    return;
+                }
                 if claimed || registry.remove_if_current(&call_id, generation) {
-                    send_answer_terminate(&client, &call_id, &peer_jid, &call_creator).await;
+                    send_answer_terminate(&*client, &call_id, &peer_jid, &call_creator).await;
                 }
                 #[cfg(test)]
                 if let Some(completed) = completed {
@@ -2968,7 +3321,7 @@ impl Drop for AnswerTeardown {
 }
 
 pub(crate) async fn send_answer_terminate(
-    client: &Client,
+    client: &dyn DirectCallHost,
     call_id: &str,
     peer_jid: &Jid,
     call_creator: &Jid,
@@ -3008,6 +3361,30 @@ fn map_setup_error(error: wacore::voip_control::MediaSetupError) -> CallError {
 async fn open_registered_media(
     client: &Client,
     registration: &RegisteredCall,
+    spec: wacore::voip_control::MediaSessionSpec,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+    group_epoch: Option<(u32, Vec<u8>)>,
+    initial_codec: Option<AudioCodec>,
+) -> Result<CallHandle, CallError> {
+    let mut handle = open_registered_media_host(
+        client.direct_host()?,
+        registration,
+        spec,
+        audio,
+        video,
+        group_epoch,
+        initial_codec,
+    )
+    .await?;
+    handle.client = client_weak(client);
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_registered_media_host(
+    client: Arc<dyn DirectCallHost>,
+    registration: &RegisteredCall,
     mut spec: wacore::voip_control::MediaSessionSpec,
     audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
@@ -3032,7 +3409,7 @@ async fn open_registered_media(
     // Drain the loop's output into whatever sink is currently attached (swappable mid-call).
     let sink_slot = video_shared.sink_slot.clone();
     let generation = registration.generation;
-    client.runtime.spawn_detached(Box::pin(async move {
+    client.runtime().spawn_detached(Box::pin(async move {
         while let Ok(mut frame) = video_out_rx.recv().await {
             frame.generation = generation;
             let tx = sink_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3043,7 +3420,7 @@ async fn open_registered_media(
     }));
     if let Some(v) = &video {
         // `.video()` from the start: attach the endpoints now.
-        video_shared.attach_endpoints(client, &v.source, &v.sink, registration.ended.clone());
+        video_shared.attach_endpoints(&*client, &v.source, &v.sink, registration.ended.clone());
         video_shared.send_control(VideoControl::Enable);
     }
 
@@ -3052,6 +3429,7 @@ async fn open_registered_media(
 
     let ctx = wacore::voip_control::MediaOpenContext::builder()
         .audio(audio.into_ports())
+        .on_media_connected(registry.direct_media_connected_hook(spec.key.clone()))
         .video_channels(
             wacore::voip_control::MediaVideoChannels::builder()
                 .control(video_ctl)
@@ -3125,8 +3503,9 @@ async fn open_registered_media(
         peer_jid: registration.peer_jid.clone(),
         call_creator: registration.call_creator.clone(),
         client_registry: client.call_registry(),
-        pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
-        client: client_weak(client),
+        pending_outgoing_calls: client.call_state().pending_outgoing_calls.clone(),
+        client: std::sync::Weak::new(),
+        host: Some(Arc::downgrade(&client)),
         muted,
         video: video_shared,
         events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
@@ -3226,7 +3605,7 @@ impl VideoShared {
     /// fresh `VideoFeed` pumps the source; a previous feed is aborted (its source is released).
     fn attach_endpoints(
         &self,
-        client: &Client,
+        client: &dyn DirectCallHost,
         source: &Arc<dyn VideoSource>,
         sink: &Arc<dyn VideoSink>,
         ended: Arc<EndedFlag>,
@@ -3262,7 +3641,7 @@ impl VideoShared {
                 ended,
                 generation,
             };
-            client.runtime.spawn(Box::pin(feed.run()))
+            client.runtime().spawn(Box::pin(feed.run()))
         } else {
             let feed = VideoFeed {
                 source: source.clone(),
@@ -3270,7 +3649,7 @@ impl VideoShared {
                 out: self.in_tx.clone(),
                 ended,
             };
-            client.runtime.spawn(Box::pin(feed.run()))
+            client.runtime().spawn(Box::pin(feed.run()))
         };
         *self.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
@@ -3300,7 +3679,7 @@ impl VideoShared {
 }
 
 /// A registry teardown hook that releases codec endpoints on refusal or call termination.
-fn video_teardown_hook(video: &Arc<VideoShared>) -> Box<dyn Fn() + Send + Sync> {
+fn video_teardown_hook(video: &Arc<VideoShared>) -> VideoTeardownHook {
     let video = video.clone();
     Box::new(move || video.detach_endpoints())
 }
@@ -3395,6 +3774,7 @@ impl TimedVideoFeed {
                         .data(frame.data)
                         .timestamp(frame.timestamp)
                         .generation(self.generation)
+                        .maybe_captured_at(frame.captured_at)
                         .build(),
                 )
                 .fuse();
@@ -3523,6 +3903,17 @@ impl CallTermination {
     }
 }
 
+struct DirectHandleTeardown<'a> {
+    host: &'a dyn DirectCallHost,
+    call_id: &'a str,
+    generation: u64,
+}
+impl Drop for DirectHandleTeardown<'_> {
+    fn drop(&mut self) {
+        super::direct::terminate_local_if_current(self.host, self.call_id, self.generation);
+    }
+}
+
 /// Opaque handle to a live call. Drop does NOT end the call (the driver task owns its own lifetime);
 /// call [`terminate`](Self::terminate) to end it. No public fields, so the surface can grow without
 /// breaking callers. `Clone` is cheap (shared `Arc` state); every clone controls the SAME live call.
@@ -3545,6 +3936,7 @@ pub struct CallHandle {
         Arc<std::sync::Mutex<std::collections::HashMap<String, PendingOutgoing>>>,
     /// Weak so a lingering handle can't keep the client alive; upgraded to send `<video>` stanzas.
     client: std::sync::Weak<Client>,
+    host: Option<std::sync::Weak<dyn DirectCallHost>>,
     muted: Arc<AtomicBool>,
     video: Arc<VideoShared>,
     // Acquisition belongs to the call, not to any one handle clone.
@@ -3669,6 +4061,30 @@ impl CallHandle {
     /// The call-id this handle controls.
     pub fn call_id(&self) -> &str {
         &self.call_id
+    }
+
+    /// The signaling phase owned by this handle's registry generation.
+    ///
+    /// `None` means this generation was removed or superseded. A same-call-id
+    /// replacement never supplies this handle's phase. This is a signaling
+    /// snapshot, not proof that media is flowing; use [`Self::media_stats`] for
+    /// media diagnostics.
+    pub fn phase(&self) -> Option<CallPhase> {
+        self.client_registry
+            .phase_if_current(&self.call_id, self.generation)
+    }
+
+    /// Whether this direct call has reached accepted media readiness.
+    ///
+    /// Readiness means a constructed media plane and an allocated relay, plus validated acceptance
+    /// and installed receive keys for an outgoing call (or sent acceptance for an incoming call).
+    /// It does not prove that RTP arrived or audio was heard. The snapshot survives event queue
+    /// backpressure and stays true across relay reconnects until this generation ends, is replaced,
+    /// or becomes a group call. An external backend must invoke `MediaOpenContext::on_media_connected`
+    /// to publish readiness. False before readiness and for group calls.
+    pub fn media_connected(&self) -> bool {
+        self.client_registry
+            .media_connected_if_current(&self.call_id, self.generation)
     }
 
     /// Media counters for this call: what arrived, what was discarded, and where.
@@ -3955,7 +4371,7 @@ impl CallHandle {
     /// this again once the call is up to announce a state chosen while it rang.
     pub async fn set_muted(&self, muted: bool) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
         // One ordered transition per call: two cloned handles muting at once would otherwise race,
         // and the older value could land on the wire after the newer one.
         let _transition = client.lock_answer_transition(&self.call_id).await;
@@ -3977,17 +4393,16 @@ impl CallHandle {
         if muted {
             self.muted.store(true, Ordering::Relaxed);
         }
-        client
-            .voip()
-            .announce_muted_locked(
-                &self.call_id,
-                &target,
-                &self.call_creator,
-                self.generation,
-                muted,
-            )
-            .await
-            .inspect(|()| self.muted.store(muted, Ordering::Relaxed))
+        super::direct::announce_muted_locked(
+            &*client,
+            &self.call_id,
+            &target,
+            &self.call_creator,
+            self.generation,
+            muted,
+        )
+        .await
+        .inspect(|()| self.muted.store(muted, Ordering::Relaxed))
     }
 
     /// Where this call's mute state can land: the call scope once it is a group call, the peer device
@@ -4159,11 +4574,25 @@ impl CallHandle {
     /// removing it.
     ///
     /// Fire-and-forget: the engine decides whether a request goes out, and the
-    /// outcome is not reported back. **Does nothing in a group call** -- see
-    /// [`wacore::voip::CallEngine::request_peer_keyframe`] for why.
+    /// outcome is not reported back. In a group call each participant whose
+    /// video authenticated in the current session is asked. See
+    /// [`wacore::voip::CallEngine::request_peer_keyframe`].
     pub fn request_peer_keyframe(&self, urgency: KeyframeUrgency) {
         self.video
             .send_control(VideoControl::RequestPeerKeyframe(urgency));
+    }
+
+    /// Set how much forward error correction our video carries, from the next access unit on.
+    ///
+    /// On by default in a 1:1 call, as WhatsApp's own clients send it: a peer that does not ask
+    /// for retransmissions (an iPhone) otherwise freezes on any lost packet until the next
+    /// keyframe. [`CallMediaStats::video_fec_bytes_sent`] counts what it adds on top of the
+    /// encoder's bitrate. **Does nothing in a group call**, which sends no FEC.
+    ///
+    /// [`CallMediaStats::video_fec_bytes_sent`]:
+    ///     wacore::voip_control::media_stats::CallMediaStats::video_fec_bytes_sent
+    pub fn set_video_fec(&self, config: VideoFecConfig) {
+        self.video.send_control(VideoControl::SetFec(config));
     }
 
     /// Send the standalone `<video state=1 dec="H264" device_orientation="0">` used after a
@@ -4350,7 +4779,7 @@ impl CallHandle {
         let source: Arc<dyn VideoSource> = Arc::new(source);
         let sink: Arc<dyn VideoSink> = Arc::new(sink);
         self.video
-            .attach_endpoints(&client, &source, &sink, self.ended.clone());
+            .attach_endpoints(&*client, &source, &sink, self.ended.clone());
         if !self.client_registry.set_video_teardown(
             &self.call_id,
             self.generation,
@@ -4495,7 +4924,7 @@ impl CallHandle {
             }
         };
         self.video
-            .attach_endpoints(&client, &source, &sink, self.ended.clone());
+            .attach_endpoints(&*client, &source, &sink, self.ended.clone());
         if !self.client_registry.set_video_teardown(
             &self.call_id,
             self.generation,
@@ -4685,10 +5114,22 @@ impl CallHandle {
             .detach();
     }
 
+    fn upgrade_host(&self) -> Result<Arc<dyn DirectCallHost>, CallError> {
+        if let Some(host) = self.host.as_ref() {
+            return host.upgrade().ok_or(CallError::Media("call host dropped"));
+        }
+        let client = self.upgrade_client()?;
+        Ok(client)
+    }
+
     fn upgrade_client(&self) -> Result<Arc<Client>, CallError> {
         self.client
             .upgrade()
-            .ok_or(CallError::Media("client dropped"))
+            .ok_or(CallError::Media(if self.host.is_some() {
+                "operation requires native group/video call control"
+            } else {
+                "client dropped"
+            }))
     }
 
     /// Reject a video op from a handle that no longer owns its call-id (superseded by a same-call-id
@@ -4752,7 +5193,7 @@ impl CallHandle {
     /// out, which is why this reports its outcome instead of returning an error the caller must
     /// handle to hang up.
     pub async fn terminate(&self) -> CallTermination {
-        let client = match self.upgrade_client() {
+        let client = match self.upgrade_host() {
             Ok(client) => client,
             Err(error) => {
                 self.hangup_local().await;
@@ -4762,8 +5203,8 @@ impl CallHandle {
         // Armed before the first await: waiting for the lane is cancellable too, and a caller that
         // drops this future must not be left with a live call. Generation-scoped, so a superseded
         // handle tears down nothing.
-        let _teardown = crate::client::voip::LocalTeardown {
-            client: &client,
+        let _teardown = DirectHandleTeardown {
+            host: &*client,
             call_id: &self.call_id,
             generation: self.generation,
         };
@@ -4777,10 +5218,14 @@ impl CallHandle {
             return CallTermination::AlreadyEnded;
         }
         let targets = self.terminate_targets();
-        let delivery = client
-            .voip()
-            .terminate_for_generation(&self.call_id, &targets, &self.call_creator, self.generation)
-            .await;
+        let delivery = super::direct::terminate_for_generation(
+            &*client,
+            &self.call_id,
+            &targets,
+            &self.call_creator,
+            self.generation,
+        )
+        .await;
         match delivery.failure {
             None => CallTermination::PeerNotified,
             Some(error) if delivery.notified == 0 => CallTermination::LocalOnly(error),
@@ -4851,6 +5296,7 @@ mod event_ownership_tests {
                 client_registry: Arc::new(wacore::voip_control::registry::CallRegistry::new()),
                 pending_outgoing_calls: Arc::new(std::sync::Mutex::new(Default::default())),
                 client: std::sync::Weak::new(),
+                host: None,
                 muted: Arc::new(AtomicBool::new(false)),
                 video: Arc::new(VideoShared::new()),
                 events: Arc::new(std::sync::Mutex::new(Some(receiver))),
@@ -5062,7 +5508,7 @@ mod tests {
 
     #[async_trait]
     impl crate::transport::Transport for GatedSendTransport {
-        async fn send(&self, _data: Bytes) -> Result<(), anyhow::Error> {
+        async fn send(&self, _data: Bytes) -> Result<(), crate::transport::TransportError> {
             if self.attempts.fetch_add(1, Ordering::SeqCst) != self.gate_attempt {
                 return Ok(());
             }
@@ -5075,7 +5521,7 @@ mod tests {
                 .await
                 .map_err(|_| anyhow::anyhow!("send gate closed"))?;
             if self.fail_gated_send {
-                Err(anyhow::anyhow!("injected gated send failure"))
+                Err("injected gated send failure".into())
             } else {
                 Ok(())
             }
@@ -5216,8 +5662,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn group_call_by_id_uses_cached_roster_and_excludes_every_local_identity() {
+    /// A client whose own PN and LID are set, whose `peers` each have one device on record, and
+    /// whose group cache holds a group of the local user (under both identities) and `peers`.
+    async fn group_call_client(peers: &[&Jid]) -> (Arc<Client>, Jid, Jid) {
         use wacore::client::context::GroupRoutingInfo;
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
         use wacore::types::message::AddressingMode;
@@ -5231,9 +5678,7 @@ mod tests {
         ] {
             client.persistence_manager().process_command(command).await;
         }
-        let peer_a = Jid::new("222222222222222", Server::Lid);
-        let peer_b = Jid::new("333333333333333", Server::Lid);
-        for peer in [&peer_a, &peer_b] {
+        for peer in peers {
             client
                 .update_device_list(DeviceListRecord {
                     user: peer.user.as_str().into(),
@@ -5246,17 +5691,20 @@ mod tests {
                 .expect("seed device list");
         }
         let group = Jid::new("120363000000000001", Server::Group);
+        let mut members = vec![own_pn, own_lid.to_non_ad()];
+        members.extend(peers.iter().map(|peer| (*peer).clone()));
         client
             .get_group_cache()
             .insert(
                 group.clone(),
-                Arc::new(GroupRoutingInfo::new(
-                    vec![own_pn, own_lid.to_non_ad(), peer_a.clone(), peer_b.clone()],
-                    AddressingMode::Lid,
-                )),
+                Arc::new(GroupRoutingInfo::new(members, AddressingMode::Lid)),
             )
             .await;
+        (client, own_lid, group)
+    }
 
+    /// Start a call to `group`'s roster and return the offer it sends, as the users it rings.
+    async fn group_offer_users(client: &Arc<Client>, group: &Jid) -> Vec<Jid> {
         let sent = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
         let start_client = client.clone();
         let start_group = group.clone();
@@ -5275,7 +5723,7 @@ mod tests {
         let offer = &node_ref.children().expect("call action")[0];
         assert_eq!(
             offer.attrs().optional_jid("group-jid"),
-            Some(group),
+            Some(group.clone()),
             "the roster-derived call must remain bound to its source group"
         );
         let users = offer
@@ -5286,14 +5734,79 @@ mod tests {
             .iter()
             .map(|user| user.attrs().optional_jid("jid").expect("user jid"))
             .collect::<Vec<_>>();
+        start.abort();
+        let _ = start.await;
+        users
+    }
+
+    #[tokio::test]
+    async fn group_call_by_id_uses_cached_roster_and_excludes_every_local_identity() {
+        let peer_a = Jid::new("222222222222222", Server::Lid);
+        let peer_b = Jid::new("333333333333333", Server::Lid);
+        let (client, own_lid, group) = group_call_client(&[&peer_a, &peer_b]).await;
+
         assert_eq!(
-            users,
+            group_offer_users(&client, &group).await,
             [own_lid.to_non_ad(), peer_a, peer_b],
             "the own PN and LID roster entries must collapse into the single local participant"
         );
+    }
 
-        start.abort();
-        let _ = start.await;
+    #[tokio::test]
+    async fn a_two_person_group_call_rings_its_other_member() {
+        let peer = Jid::new("222222222222222", Server::Lid);
+        let (client, own_lid, group) = group_call_client(&[&peer]).await;
+
+        assert_eq!(
+            group_offer_users(&client, &group).await,
+            [own_lid.to_non_ad(), peer],
+            "a group-bound call needs only one other member"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_with_no_other_member_cannot_be_called() {
+        let (client, _own_lid, group) = group_call_client(&[]).await;
+        let (_mic_tx, mic_rx) = async_channel::unbounded::<Vec<i16>>();
+        let (speaker_tx, _speaker_rx) = async_channel::unbounded::<Vec<i16>>();
+
+        let result = client
+            .voip()
+            .group_call_by_id(&group)
+            .audio(mic_rx, speaker_tx)
+            .start()
+            .await;
+        assert!(matches!(
+            result,
+            Err(CallError::Setup(message))
+                if message
+                    == format!(
+                        "group-bound call requires 1..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
+                    )
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_ad_hoc_group_call_still_needs_two_remote_users() {
+        let peer = Jid::new("222222222222222", Server::Lid);
+        let (client, _own_lid, _group) = group_call_client(&[&peer]).await;
+        let (_mic_tx, mic_rx) = async_channel::unbounded::<Vec<i16>>();
+        let (speaker_tx, _speaker_rx) = async_channel::unbounded::<Vec<i16>>();
+
+        let result = client
+            .voip()
+            .group_call(std::slice::from_ref(&peer))
+            .audio(mic_rx, speaker_tx)
+            .start()
+            .await;
+        assert!(matches!(
+            result,
+            Err(CallError::Setup(message))
+                if message
+                    == format!(
+                        "group call requires 2..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
+                    )
+        ));
     }
 
     #[tokio::test]
@@ -5675,6 +6188,62 @@ mod tests {
         assert!(group_offer_epoch_update(&ack, &current, Some(4)).is_some());
         assert!(group_offer_epoch_update(&ack, &current, Some(5)).is_none());
         assert!(group_offer_epoch_update(&ack, &current, Some(6)).is_none());
+    }
+
+    /// An accepted ack may arrive with neither update-plane integer and still request a rekey.
+    /// Its roster holds transaction zero — no roster transaction has been ordered — and a key
+    /// fan-out is built for one transaction id, so the request waits instead of aborting the
+    /// offer on a stanza `build_group_enc_rekey` would refuse to build.
+    #[test]
+    fn a_transaction_zero_offer_ack_defers_its_rekey_request() {
+        let partial = |transaction_id: u32| {
+            GroupCallUpdate::builder()
+                .call_id("GROUP-CALL".to_string())
+                .call_creator(Jid::new("111111111111111", Server::Lid))
+                .transaction_id(transaction_id)
+                .media("audio".to_string())
+                .connected_limit(0)
+                .joinable(true)
+                .av_upgradable(true)
+                .rekey_requested(true)
+                .participants(Vec::new())
+                .build()
+        };
+        let ack = partial(0);
+
+        assert!(
+            group_offer_epoch_update(&ack, &ack, None).is_none(),
+            "the partial roster carries no valid key transaction to fan out under"
+        );
+
+        let mut ordered = partial(1);
+        ordered.rekey_requested = false;
+        assert_eq!(
+            group_offer_epoch_update(&ack, &ordered, None).map(|update| update.transaction_id),
+            Some(1),
+            "an ordered roster overtaking the ack answers its request at its own transaction"
+        );
+
+        let fulfilled = partial(1);
+        assert!(
+            group_offer_epoch_update(&fulfilled, &ordered, Some(1)).is_none(),
+            "a retained equal epoch still stands in for a new fan-out"
+        );
+
+        // When an ordered roster arrives before the ack, the ack reports stale and parks
+        // nothing: the suppression must then be judged against the roster that carries the
+        // request — against zero, every retained epoch would suppress a roster that has none.
+        let mut newer = partial(2);
+        newer.rekey_requested = false;
+        assert_eq!(
+            group_offer_epoch_update(&ack, &newer, Some(1)).map(|update| update.transaction_id),
+            Some(2),
+            "a retained epoch older than the overtaking roster does not answer this request"
+        );
+        assert!(
+            group_offer_epoch_update(&ack, &newer, Some(2)).is_none(),
+            "a retained epoch equal to the overtaking roster already answers it"
+        );
     }
 
     #[test]
@@ -6164,6 +6733,179 @@ mod tests {
         );
     }
 
+    fn register_relayless_group_offer(client: &Client) -> IncomingCall {
+        let mut incoming = incoming_offer(false);
+        incoming.group = Some(Box::new(
+            GroupCallUpdate::builder()
+                .call_id(incoming.action.call_id().to_string())
+                .call_creator(caller())
+                .transaction_id(1)
+                .media("audio".to_string())
+                .connected_limit(32)
+                .joinable(true)
+                .av_upgradable(true)
+                .rekey_requested(false)
+                .participants(Vec::new())
+                .build(),
+        ));
+        let mut session = wacore::voip_control::CallSession::new_incoming(
+            incoming.action.call_id(),
+            incoming.from.clone(),
+            incoming.action.call_creator().clone(),
+        );
+        session.group = incoming.group.as_deref().cloned();
+        let generation = client
+            .call_registry()
+            .insert_ringing_group_if_inactive(session)
+            .unwrap()
+            .unwrap();
+        incoming.set_ringing_generation(generation);
+        incoming
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_only_relayless_group_setup_errors_still_terminate() {
+        for timeout in [true, false] {
+            let (client, _) = make_sending_client().await;
+            let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+            install_noise_transport(&client, transport.clone()).await;
+            let incoming = register_relayless_group_offer(&client);
+            let call_id = incoming.action.call_id().to_string();
+            let generation = incoming.ringing_generation().unwrap();
+            let mut conflicting = incoming.group.as_deref().unwrap().clone();
+            let (_mic, source) = async_channel::unbounded::<Bytes>();
+            let (sink, _speaker) = async_channel::unbounded::<EncodedAudioFrame>();
+            let starting_client = client.clone();
+            let starting = tokio::spawn(async move {
+                starting_client
+                    .voip()
+                    .accept(&incoming)
+                    .local_only_on_cancel()
+                    .encoded_audio(AudioFormat::MLOW_16KHZ_60MS, source, sink)
+                    .start()
+                    .await
+            });
+            while transport.sent_count() < 2 {
+                assert!(!starting.is_finished());
+                tokio::task::yield_now().await;
+            }
+            if timeout {
+                tokio::time::advance(OFFER_ACK_RELAY_TIMEOUT).await;
+            } else {
+                conflicting.transaction_id = 2;
+                conflicting.media = "video".to_string();
+                conflicting.relay = Some(sample_group_relay(1));
+                assert_eq!(
+                    client
+                        .call_registry()
+                        .apply_group_update_if_current(conflicting, generation),
+                    wacore::voip_control::group::GroupStateApply::Applied
+                );
+            }
+            let error = starting.await.unwrap().err().expect("setup must fail");
+            if timeout {
+                assert!(matches!(error, CallError::ResponseTimeout));
+            } else {
+                assert!(matches!(error, CallError::Response(message)
+                    if message == "group offer signaling and roster media modes differ"));
+            }
+            assert_eq!(client.call_registry().active_count(), 0);
+            let frames = crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
+            assert_eq!(frames.len(), 3, "normal errors await exactly one terminate");
+            let bytes = wacore_binary::util::unpack(&frames[2]).unwrap();
+            let node = wacore_binary::OwnedNodeRef::new(bytes.into_owned()).unwrap();
+            assert_eq!(
+                node.get().get_attr("to").map(ToString::to_string),
+                Some(Jid::new(&call_id, Server::Call).to_string())
+            );
+            assert_eq!(node.get().children().unwrap()[0].tag.as_ref(), "terminate");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_only_relayless_group_cancellation_sends_no_terminate() {
+        let (client, _) = make_sending_client().await;
+        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+        install_noise_transport(&client, transport.clone()).await;
+        let incoming = register_relayless_group_offer(&client);
+        let (_mic, source) = async_channel::unbounded::<Bytes>();
+        let (sink, _speaker) = async_channel::unbounded::<EncodedAudioFrame>();
+        let starting_client = client.clone();
+        let starting = tokio::spawn(async move {
+            starting_client
+                .voip()
+                .accept(&incoming)
+                .local_only_on_cancel()
+                .encoded_audio(AudioFormat::MLOW_16KHZ_60MS, source, sink)
+                .start()
+                .await
+        });
+        while transport.sent_count() < 2 {
+            assert!(!starting.is_finished());
+            tokio::task::yield_now().await;
+        }
+        starting.abort();
+        assert!(starting.await.err().unwrap().is_cancelled());
+        assert_eq!(client.call_registry().active_count(), 0);
+        tokio::time::advance(OFFER_ACK_RELAY_TIMEOUT).await;
+        assert_eq!(
+            transport.sent_count(),
+            2,
+            "cancellation cannot send terminate"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_only_cancellation_during_setup_error_terminate_never_retries() {
+        let (client, _) = make_sending_client().await;
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (release, release_rx) = async_channel::bounded(1);
+        let transport = Arc::new(GatedSendTransport {
+            gate_attempt: 2,
+            fail_gated_send: false,
+            attempts: AtomicUsize::new(0),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        install_noise_transport(&client, transport.clone()).await;
+        let incoming = register_relayless_group_offer(&client);
+        let call_id = incoming.action.call_id().to_string();
+        let (_mic, source) = async_channel::unbounded::<Bytes>();
+        let (sink, _speaker) = async_channel::unbounded::<EncodedAudioFrame>();
+        let starting_client = client.clone();
+        let starting = tokio::spawn(async move {
+            starting_client
+                .voip()
+                .accept(&incoming)
+                .local_only_on_cancel()
+                .encoded_audio(AudioFormat::MLOW_16KHZ_60MS, source, sink)
+                .start()
+                .await
+        });
+        tokio::time::timeout(OFFER_ACK_RELAY_TIMEOUT * 2, entered.recv())
+            .await
+            .expect("timeout cleanup must reach terminate")
+            .unwrap();
+        assert_eq!(client.call_registry().active_count(), 0);
+        starting.abort();
+        assert!(starting.await.err().unwrap().is_cancelled());
+        assert!(
+            client
+                .answer_transition_lock(&call_id)
+                .try_lock_arc()
+                .is_some()
+        );
+        tokio::task::yield_now().await;
+        // The writer still owns the original terminate. Once released, a later send acts as a
+        // queue barrier: cancellation must not have scheduled a second terminal write behind it.
+        release.send(()).await.unwrap();
+        client
+            .send_node(wacore_binary::builder::NodeBuilder::new("presence").build())
+            .await
+            .unwrap();
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 4);
+    }
+
     #[tokio::test]
     async fn stale_direct_accept_cannot_borrow_or_replace_a_group_offer() {
         let client = make_client().await;
@@ -6493,6 +7235,10 @@ mod tests {
                     .is_err(),
                 "accept must not be emitted while the preaccept transport write is blocked"
             );
+            assert_eq!(
+                client.call_registry().phase(incoming.action.call_id()),
+                Some(CallPhase::Ringing),
+            );
 
             release_tx.send(()).await.expect("release first send");
             let accept = tokio::time::timeout(Duration::from_secs(2), accept_waiter)
@@ -6509,6 +7255,10 @@ mod tests {
 
         let (result, ()) = tokio::join!(send, observe);
         result.expect("answer signaling");
+        assert_eq!(
+            client.call_registry().phase(incoming.action.call_id()),
+            Some(CallPhase::Connecting),
+        );
         teardown.disarm();
     }
 
@@ -6542,7 +7292,7 @@ mod tests {
         };
 
         let answer = send_preaccept_then_prepare(
-            &client,
+            client.as_ref(),
             &registration,
             &mut teardown,
             Some(preaccept),
@@ -6584,7 +7334,7 @@ mod tests {
 
         let answer = async {
             send_preaccept_then_prepare(
-                &client,
+                client.as_ref(),
                 &registration,
                 &mut teardown,
                 Some(preaccept),
@@ -6595,7 +7345,7 @@ mod tests {
             )
             .await?;
             registration.ensure_current()?;
-            send_answer_node(&client, &registration, &mut teardown, accept).await
+            send_answer_node(client.as_ref(), &registration, &mut teardown, accept).await
         };
         let end_peer = async {
             preaccept_waiter.await.expect("preaccept waiter");
@@ -6714,6 +7464,7 @@ mod tests {
             client_registry: client.call_registry(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: std::sync::Weak::new(),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: Arc::new(VideoShared::new()),
             events: Arc::new(Mutex::new(Some(ev_rx))),
@@ -6768,7 +7519,7 @@ mod tests {
         async fn factory(
             &self,
             _relay: &wacore::voip_control::transport::RelayEndpointParams,
-        ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
+        ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>> {
             Ok(self.factory.clone())
         }
     }
@@ -6933,7 +7684,7 @@ mod tests {
     }
     #[async_trait]
     impl RelayTransport for MockTransport {
-        async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, data: Bytes) -> wacore::voip_control::transport::RelayResult<()> {
             self.sent.lock().unwrap().push(data);
             Ok(())
         }
@@ -6943,7 +7694,7 @@ mod tests {
     impl RelayTransportFactory for MockFactory {
         async fn connect(
             &self,
-        ) -> anyhow::Result<(
+        ) -> wacore::voip_control::transport::RelayResult<(
             Arc<dyn RelayTransport>,
             async_channel::Receiver<RelayTransportEvent>,
         )> {
@@ -6968,7 +7719,7 @@ mod tests {
         async fn factory(
             &self,
             relay: &wacore::voip_control::transport::RelayEndpointParams,
-        ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
+        ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>> {
             self.asked.lock().unwrap().push((
                 relay.addr,
                 relay.ice_ufrag.clone(),
@@ -7087,7 +7838,7 @@ mod tests {
         impl RelayTransportFactory for NeverConnects {
             async fn connect(
                 &self,
-            ) -> anyhow::Result<(
+            ) -> wacore::voip_control::transport::RelayResult<(
                 Arc<dyn RelayTransport>,
                 async_channel::Receiver<RelayTransportEvent>,
             )> {
@@ -7141,9 +7892,14 @@ mod tests {
             async fn factory(
                 &self,
                 _relay: &wacore::voip_control::transport::RelayEndpointParams,
-            ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
+            ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>>
+            {
                 let _ = self.release.recv().await;
-                anyhow::bail!("released")
+                Err(
+                    wacore::voip_control::transport::RelayTransportError::adapter(
+                        std::io::Error::other("released"),
+                    ),
+                )
             }
         }
 
@@ -7190,7 +7946,8 @@ mod tests {
             async fn factory(
                 &self,
                 _relay: &wacore::voip_control::transport::RelayEndpointParams,
-            ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
+            ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>>
+            {
                 std::future::pending().await
             }
         }
@@ -7249,11 +8006,15 @@ mod tests {
         impl RelayTransportFactory for RefusesToConnect {
             async fn connect(
                 &self,
-            ) -> anyhow::Result<(
+            ) -> wacore::voip_control::transport::RelayResult<(
                 Arc<dyn RelayTransport>,
                 async_channel::Receiver<RelayTransportEvent>,
             )> {
-                anyhow::bail!("ICE gathering produced no candidates")
+                Err(
+                    wacore::voip_control::transport::RelayTransportError::adapter(
+                        std::io::Error::other("ICE gathering produced no candidates"),
+                    ),
+                )
             }
         }
         /// Hands back a factory promptly; it is the dial behind it that refuses.
@@ -7263,7 +8024,8 @@ mod tests {
             async fn factory(
                 &self,
                 _relay: &wacore::voip_control::transport::RelayEndpointParams,
-            ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
+            ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>>
+            {
                 Ok(Arc::new(RefusesToConnect))
             }
         }
@@ -7320,7 +8082,8 @@ mod tests {
             async fn factory(
                 &self,
                 _relay: &wacore::voip_control::transport::RelayEndpointParams,
-            ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
+            ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>>
+            {
                 std::future::pending().await
             }
         }
@@ -7391,7 +8154,8 @@ mod tests {
             async fn factory(
                 &self,
                 _relay: &wacore::voip_control::transport::RelayEndpointParams,
-            ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
+            ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>>
+            {
                 std::future::pending().await
             }
         }
@@ -7426,8 +8190,13 @@ mod tests {
             async fn factory(
                 &self,
                 _relay: &wacore::voip_control::transport::RelayEndpointParams,
-            ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
-                anyhow::bail!("this browser has no WebRTC")
+            ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>>
+            {
+                Err(
+                    wacore::voip_control::transport::RelayTransportError::adapter(
+                        std::io::Error::other("this browser has no WebRTC"),
+                    ),
+                )
             }
         }
 
@@ -7446,6 +8215,94 @@ mod tests {
         assert!(
             error.to_string().contains("this browser has no WebRTC"),
             "the provider's own reason has to survive to the caller, got: {error}"
+        );
+    }
+
+    /// Records the relays it is asked for and refuses each, so a test can see the native factory
+    /// dial through it without anything reaching the network.
+    #[cfg(feature = "voip-relay-native")]
+    #[derive(Default)]
+    struct RefusingDialer {
+        dialed: Mutex<Vec<SocketAddr>>,
+    }
+
+    #[cfg(feature = "voip-relay-native")]
+    #[async_trait]
+    impl crate::voip::transport::DatagramDialer for RefusingDialer {
+        async fn dial(
+            &self,
+            relay: SocketAddr,
+        ) -> wacore::voip::transport::RelayResult<crate::voip::transport::BoxedDatagram> {
+            self.dialed.lock().unwrap().push(relay);
+            Err(wacore::voip::transport::RelayTransportError::adapter(
+                std::io::Error::other(format!("refused {relay}")),
+            ))
+        }
+    }
+
+    /// The client's datagram dialer reaches the native factory it hands the call: connecting dials
+    /// every candidate through it, and its refusal fails the connect rather than going direct.
+    #[tokio::test]
+    #[cfg(feature = "voip-relay-native")]
+    async fn an_installed_datagram_dialer_carries_the_native_relay_dial() {
+        let client = make_client().await;
+        let dialer = Arc::new(RefusingDialer::default());
+        client.set_relay_datagram_dialer(dialer.clone());
+
+        let addr: SocketAddr = "203.0.113.7:3478".parse().expect("addr");
+        let endpoint = wacore::voip_control::transport::RelayEndpointParams {
+            addr,
+            ice_ufrag: String::new(),
+            ice_pwd: String::new(),
+        };
+        let Ok(factory) = client.relay_transport_factory(&endpoint).await else {
+            panic!("a native build always has a factory");
+        };
+        // Bounded well inside the connect timeout: a refusal is immediate, so only a direct dial
+        // to the unanswering documentation address could still be running.
+        let error = match tokio::time::timeout(Duration::from_secs(5), factory.connect())
+            .await
+            .expect("a refused dial fails at once")
+        {
+            Ok(_) => panic!("a refusing dialer must not yield a channel"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(
+            dialer.dialed.lock().unwrap().as_slice(),
+            &[addr, "203.0.113.7:3480".parse().expect("addr")],
+            "both raced ports are dialled through the installed dialer"
+        );
+        assert!(error.contains("refused 203.0.113.7:3478"), "got: {error}");
+    }
+
+    /// A provider replaces the native transport outright, so an installed dialer is not consulted.
+    #[tokio::test]
+    #[cfg(feature = "voip-relay-native")]
+    async fn an_installed_provider_wins_over_the_datagram_dialer() {
+        let client = make_client().await;
+        let dialer = Arc::new(RefusingDialer::default());
+        client.set_relay_datagram_dialer(dialer.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        client.set_relay_transport_provider(Arc::new(RecordingProvider {
+            asked: asked.clone(),
+        }));
+
+        let endpoint = wacore::voip_control::transport::RelayEndpointParams {
+            addr: "203.0.113.7:3478".parse().expect("addr"),
+            ice_ufrag: String::new(),
+            ice_pwd: String::new(),
+        };
+        let Ok(factory) = client.relay_transport_factory(&endpoint).await else {
+            panic!("the installed provider answers");
+        };
+        assert!(
+            factory.connect().await.is_ok(),
+            "the provider's factory connects"
+        );
+        assert_eq!(asked.lock().unwrap().len(), 1, "the provider was asked");
+        assert!(
+            dialer.dialed.lock().unwrap().is_empty(),
+            "the dialer must not be consulted while a provider is installed"
         );
     }
 
@@ -7607,12 +8464,109 @@ mod tests {
             client_registry: client.call_registry(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: Arc::downgrade(client),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: Arc::new(VideoShared::new()),
             events: Arc::new(Mutex::new(Some(ev_rx))),
             ended: Arc::new(EndedFlag::default()),
             media: None,
         }
+    }
+
+    #[tokio::test]
+    async fn media_readiness_is_retained_without_consuming_events_and_cannot_cross_generations() {
+        let (client, sends) = make_sending_client().await;
+        let registry = client.call_registry();
+        let generation = registry.insert(mk_session());
+        let handle = registry_handle(&client, generation);
+        let cloned = handle.clone();
+        let media = registry
+            .resident_session(handle.call_id(), generation)
+            .unwrap();
+        let sender = media.event_sender();
+        while sender.try_send(CallEvent::RelayAllocated).is_ok() {}
+        let queued = sender.len();
+        let stats = media.install_fresh_stats_cell();
+        stats.on_media_connected(
+            registry.direct_media_connected_hook(
+                wacore::voip_control::MediaSessionKey::builder()
+                    .call_id(handle.call_id().to_owned())
+                    .generation(generation)
+                    .build(),
+            ),
+        );
+        assert!(!handle.media_connected());
+        stats.notify_media_connected();
+        assert!(handle.media_connected());
+        assert!(cloned.media_connected());
+        assert_eq!(handle.phase(), Some(CallPhase::Active));
+        assert_eq!(
+            sender.len(),
+            queued,
+            "lifecycle never consumes the public queue"
+        );
+        assert!(registry.transition_if_current(handle.call_id(), generation, CallPhase::Ended));
+        assert!(
+            !handle.media_connected(),
+            "a terminal generation is no longer ready before removal"
+        );
+        assert!(!registry.direct_media_connected_if_current(handle.call_id(), generation));
+        assert_eq!(handle.phase(), Some(CallPhase::Ended));
+        let replacement_generation = registry.insert(mk_session());
+        let replacement = registry_handle(&client, replacement_generation);
+        stats.notify_media_connected();
+        assert!(!handle.media_connected());
+        assert!(!replacement.media_connected());
+        assert_eq!(replacement.phase(), Some(CallPhase::Ringing));
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn handle_phase_tracks_owned_signaling_without_requiring_media() {
+        let (client, sends) = make_sending_client().await;
+        let registry = client.call_registry();
+        let generation = registry.insert(mk_session());
+        let handle = registry_handle(&client, generation);
+        let clone = handle.clone();
+
+        assert_eq!(handle.phase(), Some(CallPhase::Ringing));
+        assert!(registry.transition_if_current(
+            handle.call_id(),
+            generation,
+            CallPhase::Connecting
+        ));
+        assert_eq!(handle.phase(), Some(CallPhase::Connecting));
+        assert_eq!(clone.phase(), Some(CallPhase::Connecting));
+        assert!(
+            handle.media.is_none(),
+            "signaling does not imply media readiness"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "observation sends nothing");
+
+        registry.remove_if_current(handle.call_id(), generation);
+        assert_eq!(handle.phase(), None);
+        assert_eq!(clone.phase(), None);
+    }
+
+    #[tokio::test]
+    async fn handle_phase_never_observes_a_same_id_replacement() {
+        let (client, _sends) = make_sending_client().await;
+        let registry = client.call_registry();
+        let generation = registry.insert(mk_session());
+        let old = registry_handle(&client, generation);
+        let replacement_generation = registry.insert(mk_session());
+        let replacement = registry_handle(&client, replacement_generation);
+
+        assert_ne!(generation, replacement_generation);
+        assert_eq!(old.phase(), None);
+        assert_eq!(replacement.phase(), Some(CallPhase::Ringing));
+        assert!(registry.transition_if_current(
+            replacement.call_id(),
+            replacement_generation,
+            CallPhase::Connecting
+        ));
+        assert_eq!(old.phase(), None);
+        assert_eq!(replacement.phase(), Some(CallPhase::Connecting));
     }
 
     // The counters of a call that carried nothing are the ones worth reading, and the natural moment
@@ -7634,6 +8588,7 @@ mod tests {
             client_registry: client.call_registry(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: std::sync::Weak::new(),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: Arc::new(VideoShared::new()),
             events: Arc::new(Mutex::new(Some(ev_rx))),
@@ -8086,13 +9041,19 @@ mod tests {
     // listed here (suffixes only, so this list is not its own evidence of a caller) with the reason.
     #[test]
     fn call_stanza_builders_are_wired_to_the_runtime() {
-        // Media-plane keepalives: no public call-control method claims to send them today, and what
-        // the official client emits for them is not established here. See the audit notes.
-        const UNWIRED: &[&str] = &["transport", "relay_latency", "heartbeat"];
+        // Media-plane keepalive: no public call-control method claims to send it today, and what
+        // the official client emits for it is not established here. See the audit notes.
+        // (`transport` and `relay_latency` are sent by the caller since #1098.)
+        // Typed peer-report serialization is a public API. Runtime sending remains unwired
+        // until outbound reporting/election policy is established; never echo peer endpoints.
+        const UNWIRED: &[&str] = &["heartbeat", "relay_latency_report"];
         const CALLERS: &[&str] = &[
             "src/voip/facade.rs",
             "src/client/voip.rs",
             "src/handlers/call.rs",
+            "src/voip/direct_control.rs",
+            "src/voip/direct_ingress.rs",
+            "wacore/src/voip_control/signaling_plan.rs",
             "wacore/src/stanza/group_call.rs",
         ];
 
@@ -8700,10 +9661,10 @@ mod tests {
         }
         #[async_trait]
         impl crate::transport::Transport for CountingTransport {
-            async fn send(&self, _data: Bytes) -> Result<(), anyhow::Error> {
+            async fn send(&self, _data: Bytes) -> Result<(), crate::transport::TransportError> {
                 let attempt = self.count.fetch_add(1, Ordering::SeqCst);
                 if self.failure_after.is_some_and(|limit| attempt >= limit) {
-                    return Err(anyhow::anyhow!("injected transport send failure"));
+                    return Err("injected transport send failure".into());
                 }
                 Ok(())
             }
@@ -8980,6 +9941,173 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mobile-core")]
+    async fn mobile_call_client(policy: wacore::send::PrimaryDeviceIdentityPolicy) -> Arc<Client> {
+        let client = crate::test_utils::primary_startup_client_with_identity_policy(policy).await;
+        client
+            .persistence_manager()
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                Jid::new("111111111111111", Server::Lid),
+            )))
+            .await;
+        client.persistence_manager().flush().await.unwrap();
+        let transport = crate::transport::mock::CapturingMockTransportFactory::new().transport();
+        install_noise_transport(&client, transport).await;
+        client.set_connected_for_test(true);
+        client.enter_live_mode_for_tests();
+        assert!(
+            client
+                .persistence_manager()
+                .get_device_snapshot()
+                .account
+                .is_none()
+        );
+        assert_eq!(
+            client.sending_identity_role(),
+            wacore::send::SenderIdentityRole::MobilePrimary(policy)
+        );
+        client
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn direct_key_preparation_accepts_primary_profiles_without_adv_and_refuses_companion() {
+        use wacore::send::PrimaryDeviceIdentityPolicy::{AttachWhenAvailable, Omit};
+        for policy in [Omit, AttachWhenAvailable] {
+            let client = mobile_call_client(policy).await;
+            let recipient = peer_lid();
+            seed_peer_session(&client, &recipient).await;
+            client
+                .update_device_list(wacore::store::traits::DeviceListRecord {
+                    user: recipient.user.as_str().into(),
+                    devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                })
+                .await
+                .unwrap();
+            let keys =
+                DirectCallHost::prepare_keys(client.as_ref(), &recipient.to_non_ad(), &[9; 32])
+                    .await
+                    .expect("validated primary permits a fresh pre-key call");
+            assert_eq!(keys.ring_devices, vec![recipient.clone()]);
+            assert_eq!(keys.device_keys.len(), 1);
+            assert_eq!(keys.device_keys[0].device_jid, recipient);
+            assert_eq!(keys.device_keys[0].enc_type, "pkmsg");
+            assert!(!keys.device_keys[0].ciphertext.is_empty());
+            assert!(keys.device_identity.is_none());
+        }
+        let client = make_no_account_client().await;
+        let recipient = peer_lid();
+        seed_peer_session(&client, &recipient).await;
+        client
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user: recipient.user.as_str().into(),
+                devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            DirectCallHost::prepare_keys(client.as_ref(), &recipient.to_non_ad(), &[9; 32]).await,
+            Err(CallError::MissingDeviceIdentity)
+        ));
+        assert!(
+            client.would_emit_pkmsg(&recipient).await.unwrap(),
+            "companion preflight must preserve the fresh session"
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_group_epoch_without_adv_publishes_pkmsg_and_preserves_generation() {
+        use wacore::send::PrimaryDeviceIdentityPolicy::{AttachWhenAvailable, Omit};
+        for policy in [Omit, AttachWhenAvailable] {
+            let client = mobile_call_client(policy).await;
+            let recipient = peer_lid();
+            seed_peer_session(&client, &recipient).await;
+            let update = rekey_update(&client, std::slice::from_ref(&recipient));
+            let generation = register_group_update(&client, &update);
+            let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+            fanout_group_epoch_for_generation(&client, &update, Some(generation))
+                .await
+                .expect("primary rekey must permit missing ADV")
+                .commit(|epoch| {
+                    assert_eq!(epoch.len(), 32);
+                    Ok(())
+                })
+                .unwrap();
+            let node = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            let node = node.as_node_ref();
+            let rekey = node.get_optional_child("enc_rekey").unwrap();
+            let enc = rekey.get_optional_child("enc").unwrap();
+            assert_eq!(
+                enc.attrs().optional_string("type").as_deref(),
+                Some("pkmsg")
+            );
+            assert!(!enc.content_bytes().unwrap().is_empty());
+            assert!(rekey.get_optional_child("device-identity").is_none());
+            assert_eq!(
+                client.call_registry().generation_of(&update.call_id),
+                Some(generation)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_group_sender_role_terminates_the_committed_generation() {
+        let (client, _) = make_sending_client().await;
+        for command in [
+            crate::store::commands::DeviceCommand::SetId(Some(Jid::pn("15550000001"))),
+            crate::store::commands::DeviceCommand::SetLid(Some(Jid::new(
+                "111111111111111",
+                Server::Lid,
+            ))),
+        ] {
+            client
+                .persistence_manager()
+                .try_process_command(command)
+                .await
+                .expect("primary device-zero addresses");
+        }
+        let snapshot = client.persistence_manager().get_device_snapshot();
+        let binding = wacore::store::MobileSessionBinding::new(
+            [1; 32],
+            snapshot.mobile_identity_hash(),
+            wacore::store::StoredMobilePlatform::Android,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        client
+            .persistence_manager()
+            .try_process_command(
+                crate::store::commands::DeviceCommand::SetMobileSessionBinding(binding),
+            )
+            .await
+            .expect("valid persisted primary marker without a configured session");
+        assert_eq!(
+            client.sending_identity_role(),
+            wacore::send::SenderIdentityRole::Unknown
+        );
+        let update = rekey_update(&client, &[]);
+        register_group_update(&client, &update);
+        assert!(matches!(
+            fanout_group_epoch(&client, &update).await,
+            Err(CallError::MissingDeviceIdentity)
+        ));
+        assert!(
+            client.call_registry().snapshot(&update.call_id).is_none(),
+            "a failed role preflight must retire the already-committed rekey generation"
+        );
+    }
+
     #[tokio::test]
     async fn missing_group_identity_is_rejected_before_advancing_fresh_sessions() {
         let (client, _sent) = make_sending_client().await;
@@ -9044,6 +10172,7 @@ mod tests {
                 &recipients,
                 &encrypted,
                 None,
+                wacore::send::SenderIdentityRole::Companion,
             )
             .await,
             Err(CallError::Media(
@@ -9608,7 +10737,7 @@ mod tests {
         let (client, _count) = make_sending_client().await;
         let (handle, _call_id) = place_dormant_outgoing(&client).await;
 
-        drain_pending_outgoing_on_disconnect(&client);
+        drain_direct_pending(&*client);
 
         assert!(
             client
@@ -9636,7 +10765,7 @@ mod tests {
     impl RelayTransportFactory for GatedFactory {
         async fn connect(
             &self,
-        ) -> anyhow::Result<(
+        ) -> wacore::voip_control::transport::RelayResult<(
             Arc<dyn RelayTransport>,
             async_channel::Receiver<RelayTransportEvent>,
         )> {
@@ -9970,11 +11099,15 @@ mod tests {
     impl RelayTransportFactory for FailingFactory {
         async fn connect(
             &self,
-        ) -> anyhow::Result<(
+        ) -> wacore::voip_control::transport::RelayResult<(
             Arc<dyn RelayTransport>,
             async_channel::Receiver<RelayTransportEvent>,
         )> {
-            Err(anyhow::anyhow!("relay handshake timeout"))
+            Err(
+                wacore::voip_control::transport::RelayTransportError::adapter(
+                    std::io::Error::other("relay handshake timeout"),
+                ),
+            )
         }
     }
 
@@ -10338,7 +11471,7 @@ mod tests {
 
         #[async_trait]
         impl crate::transport::Transport for CancelAwareTransport {
-            async fn send(&self, _data: Bytes) -> Result<(), anyhow::Error> {
+            async fn send(&self, _data: Bytes) -> Result<(), crate::transport::TransportError> {
                 if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     let _ = self.first_started.try_send(());
                     self.first_release
@@ -10687,7 +11820,7 @@ mod tests {
         let mut teardown = AnswerTeardown::new(&client, &registration);
         teardown.arm();
 
-        let terminate = teardown.terminate(&client);
+        let terminate = teardown.terminate(client.as_ref());
         let replace = async {
             entered_rx
                 .recv()
@@ -10854,6 +11987,213 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn local_only_builder_cancellation_during_preaccept_reaps_synchronously() {
+        let (client, _) = make_sending_client().await;
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (_release, release) = async_channel::bounded(1);
+        let transport = Arc::new(GatedSendTransport {
+            gate_attempt: 0,
+            fail_gated_send: false,
+            attempts: AtomicUsize::new(0),
+            entered: entered_tx,
+            release,
+        });
+        install_noise_transport(&client, transport.clone()).await;
+        let (mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(1);
+        let (speaker_tx, _speaker_rx) = async_channel::bounded::<Vec<i16>>(1);
+        let start_client = client.clone();
+        let start = tokio::spawn(async move {
+            let incoming = incoming_offer(false).with_peer_device_for_test(None);
+            start_client
+                .voip()
+                .accept(&incoming)
+                .local_only_on_cancel()
+                .audio(mic_rx, speaker_tx)
+                .start()
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let registry = client.call_registry();
+        let generation = registry.generation_of("CALL-ANSWER-SIGNALING").unwrap();
+        let media = registry
+            .media_session("CALL-ANSWER-SIGNALING", generation)
+            .unwrap();
+        let events = media.subscribe();
+        start.abort();
+        assert!(start.await.err().expect("cancelled startup").is_cancelled());
+        assert_eq!(registry.active_count(), 0);
+        assert!(mic_tx.is_closed());
+        assert_eq!(
+            events.try_recv(),
+            Ok(CallEvent::MediaSetupFailed(CANCELLED_START_REASON.into()))
+        );
+        // A detached terminate would perform a second transport write after cancellation.
+        tokio::task::yield_now().await;
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_direct_offer_send_reaps_pending_waiter_and_reports_uncertainty() {
+        let (client, _sends) = make_sending_client().await;
+        let (transport, entered, _release) = gated_send_transport(0, false);
+        install_noise_transport(&client, transport).await;
+        let peer = Jid::new("333333333333333", Server::Lid);
+        let device = peer_lid();
+        seed_peer_session(&client, &device).await;
+        let own_lid = client.lid().expect("own lid");
+        let (mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(4);
+        let (speaker_tx, _speaker_rx) = async_channel::bounded::<Vec<i16>>(8);
+        let call_id = "00abcdef0123456789abcdef0123cafe".to_string();
+        let starting_client = client.clone();
+        let starting_id = call_id.clone();
+        let start = tokio::spawn(async move {
+            place_call(
+                &starting_client,
+                starting_id,
+                &peer,
+                &own_lid,
+                &own_lid,
+                std::slice::from_ref(&device),
+                std::slice::from_ref(&device),
+                pcm_audio(Arc::new(mic_rx), Arc::new(speaker_tx)),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.recv())
+            .await
+            .expect("offer send gate")
+            .expect("observer");
+        let generation = client
+            .call_registry()
+            .generation_of(&call_id)
+            .expect("registered before offer await");
+        let media = client
+            .call_registry()
+            .media_session(&call_id, generation)
+            .expect("reserved media");
+        let events = media.subscribe();
+        let waiter_count = client.response_waiters_guard().len();
+        assert!(waiter_count > 0);
+        start.abort();
+        assert!(start.await.err().expect("cancelled startup").is_cancelled());
+        assert_eq!(client.call_registry().generation_of(&call_id), None);
+        assert!(
+            client
+                .voip_state()
+                .pending_outgoing_calls
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(client.response_waiters_guard().len(), waiter_count - 1);
+        assert!(
+            mic_tx.is_closed(),
+            "startup drop releases the audio endpoints synchronously"
+        );
+        assert_eq!(
+            events.try_recv(),
+            Ok(CallEvent::MediaSetupFailed(CANCELLED_START_REASON.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_owned_direct_answer_startup_is_local_only_and_reports_uncertainty() {
+        let (client, sends) = make_sending_client().await;
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let starting_client = client.clone();
+        let start = tokio::spawn(async move {
+            let incoming = incoming_offer(false);
+            let mut registration = register_answer(&starting_client, &incoming).await;
+            let mut teardown = AnswerTeardown::new(&starting_client, &registration);
+            teardown.local_only_on_cancel = true;
+            registration.disarm();
+            let media = registration
+                .registry
+                .media_session(&registration.call_id, registration.generation)
+                .expect("reserved media");
+            let events = media.subscribe();
+            let (_, accept) = build_answer_signaling(
+                &incoming,
+                AudioFormat::MLOW_16KHZ_60MS,
+                false,
+                false,
+                "CANCEL-PREACCEPT",
+                "CANCEL-ACCEPT",
+            )
+            .expect("answer signaling");
+            send_answer_node(
+                starting_client.as_ref(),
+                &registration,
+                &mut teardown,
+                accept,
+            )
+            .await
+            .expect("accept committed");
+            ready_tx.send(events).await.expect("observer");
+            // These guards are owned inside the cancelled future, matching actual Accept.start.
+            std::future::pending::<()>().await;
+            teardown.disarm();
+            registration.disarm();
+        });
+        let events = tokio::time::timeout(Duration::from_secs(2), ready_rx.recv())
+            .await
+            .expect("accepted startup")
+            .expect("observer");
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            1,
+            "only the accepted answer was sent"
+        );
+        start.abort();
+        assert!(matches!(start.await, Err(error) if error.is_cancelled()));
+        assert_eq!(
+            client.call_registry().active_count(),
+            0,
+            "local teardown finishes before the cancelled task returns"
+        );
+        assert_eq!(
+            events.try_recv(),
+            Ok(CallEvent::MediaSetupFailed(CANCELLED_START_REASON.into()))
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            1,
+            "cancellation must not enqueue detached wire cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_guard_does_not_touch_a_replacement_generation() {
+        let (client, sends) = make_sending_client().await;
+        let registration = RegisteredCall::new(&client, mk_session()).await;
+        let mut teardown = AnswerTeardown::new(&client, &registration);
+        teardown.local_only_on_cancel = true;
+        teardown.arm();
+        let replacement = client.call_registry().insert(mk_session());
+        let events = client
+            .call_registry()
+            .media_session("CID-FACADE", replacement)
+            .expect("replacement media")
+            .subscribe();
+        drop(teardown);
+        drop(registration);
+        assert_eq!(
+            client.call_registry().generation_of("CID-FACADE"),
+            Some(replacement)
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "a stale cancellation cannot publish failure into the replacement"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
     // Finding I: attach_outgoing_relay removes the pending entry FIRST, then builds the engine. If that
     // build fails (here: a relay with an out-of-range warp_mi_tag_len makes CallEngine::new error), the
     // generation must still be reaped and `ended` notified, else the handed-out handle's wait_ended()
@@ -10902,8 +12242,13 @@ mod tests {
             async fn factory(
                 &self,
                 _relay: &wacore::voip_control::transport::RelayEndpointParams,
-            ) -> anyhow::Result<Arc<dyn RelayTransportFactory>> {
-                anyhow::bail!("this browser has no WebRTC")
+            ) -> wacore::voip_control::transport::RelayResult<Arc<dyn RelayTransportFactory>>
+            {
+                Err(
+                    wacore::voip_control::transport::RelayTransportError::adapter(
+                        std::io::Error::other("this browser has no WebRTC"),
+                    ),
+                )
             }
         }
 
@@ -10975,17 +12320,16 @@ mod tests {
         let client = make_client().await;
 
         let offer_stanza_id = "OFFER-STANZA-J".to_string();
-        let ack_rx = client.register_ack_waiter(&offer_stanza_id);
-        assert!(
-            client
-                .response_waiters_guard()
-                .contains_key(&offer_stanza_id),
-            "the ack-waiter must be registered"
+        let (ack_rx, ack_generation) = client.try_register_ack_waiter(&offer_stanza_id).unwrap();
+        let ack_guard = crate::request::ResponseWaiterGuard::new(
+            client.response_waiters.clone(),
+            offer_stanza_id.clone(),
+            ack_generation,
         );
-        // Drop the sender (re-register a NEW waiter under the same id) so ack_rx closes immediately and
-        // the task takes the no-ack closed-channel branch without waiting out the full timeout. The new
-        // waiter is what the cleanup must then remove.
-        let _shadow_rx = client.register_ack_waiter(&offer_stanza_id);
+        // Close the original receiver without replacing its map entry. A replacement belongs to
+        // another request and must survive this cleanup (covered by ResponseWaiterGuard's tests).
+        let mut ack_rx = ack_rx;
+        ack_rx.close();
 
         // No matching pending entry: the task's attach is a harmless no-op, but the response_waiters
         // cleanup must still run.
@@ -10993,8 +12337,9 @@ mod tests {
             &client,
             "00absent00absent00absent00absent".into(),
             0,
-            offer_stanza_id.clone(),
+            ack_guard,
             ack_rx,
+            None,
         );
 
         // The spawned task drops the now-dangling waiter on the no-ack path.
@@ -11798,6 +13143,7 @@ mod tests {
             client_registry: registry.clone(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: Arc::downgrade(&client),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: video_shared.clone(),
             events: Arc::new(Mutex::new(Some(ev_rx))),
@@ -11879,6 +13225,7 @@ mod tests {
             client_registry: registry.clone(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: Arc::downgrade(&client),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: video.clone(),
             events: Arc::new(Mutex::new(Some(events))),
@@ -11970,6 +13317,7 @@ mod tests {
             client_registry: registry.clone(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: Arc::downgrade(&client),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: video.clone(),
             events: Arc::new(Mutex::new(Some(events))),
@@ -12104,6 +13452,7 @@ mod tests {
             client_registry: registry.clone(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: Arc::downgrade(&client),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: video.clone(),
             events: Arc::new(Mutex::new(Some(events))),
@@ -12342,6 +13691,7 @@ mod tests {
             client_registry: registry.clone(),
             pending_outgoing_calls: client.voip_state().pending_outgoing_calls.clone(),
             client: Arc::downgrade(&client),
+            host: None,
             muted: Arc::new(AtomicBool::new(false)),
             video: video.clone(),
             events: Arc::new(Mutex::new(Some(events))),
@@ -12504,7 +13854,7 @@ mod tests {
             timestamp_stride: 4500,
         });
         let ended = Arc::new(EndedFlag::default());
-        shared.attach_endpoints(&client, &source, &sink, ended.clone());
+        shared.attach_endpoints(&*client, &source, &sink, ended.clone());
 
         assert_eq!(
             ctl_rx.recv().await.unwrap(),
@@ -12549,7 +13899,7 @@ mod tests {
         );
         let source: Arc<dyn VideoSource> = source_impl;
         let sink: Arc<dyn VideoSink> = Arc::new(vout_tx);
-        shared.attach_endpoints(&client, &source, &sink, Arc::new(EndedFlag::default()));
+        shared.attach_endpoints(&*client, &source, &sink, Arc::new(EndedFlag::default()));
         assert_eq!(
             ctl_rx.recv().await.unwrap(),
             VideoControl::SetInputGeneration(1)
@@ -12558,11 +13908,13 @@ mod tests {
             ctl_rx.recv().await.unwrap(),
             VideoControl::SetTimestampStride(6000)
         );
+        let captured_at = wacore::time::Instant::now();
         src_tx
             .send(
                 TimedVideoFrame::builder()
                     .data(vec![1, 2, 3])
                     .timestamp(12_000)
+                    .captured_at(captured_at)
                     .build(),
             )
             .await
@@ -12571,6 +13923,7 @@ mod tests {
         assert_eq!(forwarded.data, vec![1, 2, 3]);
         assert_eq!(forwarded.timestamp, 12_000);
         assert_eq!(forwarded.generation, 1);
+        assert_eq!(forwarded.captured_at, Some(captured_at));
     }
 
     #[tokio::test]
@@ -12591,7 +13944,7 @@ mod tests {
             timestamp_stride: 6000,
         });
         let ended = Arc::new(EndedFlag::default());
-        shared.attach_endpoints(&client, &old, &sink, ended.clone());
+        shared.attach_endpoints(&*client, &old, &sink, ended.clone());
         assert_eq!(
             ctl_rx.recv().await.unwrap(),
             VideoControl::SetInputGeneration(1)
@@ -12600,7 +13953,7 @@ mod tests {
             ctl_rx.recv().await.unwrap(),
             VideoControl::SetTimestampStride(6000)
         );
-        shared.attach_endpoints(&client, &new, &sink, ended);
+        shared.attach_endpoints(&*client, &new, &sink, ended);
         new_tx.send(vec![7, 7, 7]).await.unwrap();
         assert_eq!(
             ctl_rx.recv().await.unwrap(),
@@ -12717,9 +14070,9 @@ mod tests {
         // own and let the timeout report the deadlock instead of hanging the suite.
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            shared.attach_endpoints(&client, &source, &sink, ended.clone());
+            shared.attach_endpoints(&*client, &source, &sink, ended.clone());
             // Replacing an existing feed aborts it...
-            shared.attach_endpoints(&client, &source, &sink, ended.clone());
+            shared.attach_endpoints(&*client, &source, &sink, ended.clone());
             // ...and so does releasing the endpoints.
             shared.detach_endpoints();
             let _ = done_tx.send(());
@@ -12769,8 +14122,9 @@ mod control_only_tests {
     use super::*;
     use wacore::voip_control::fake_backend::FakeMediaBackend;
     use wacore::voip_control::{
-        CallDirection, MediaCommand, MediaEvent, MediaOpenContext, MediaSessionKey,
-        MediaSessionSpec, MediaSetupError, VoipMediaBackend, VoipMediaSession,
+        CallDirection, CallSession, MediaAudioIo, MediaAudioSpec, MediaCloseReason, MediaCommand,
+        MediaEvent, MediaOpenContext, MediaSessionKey, MediaSessionSpec, MediaSetupError,
+        MediaStats, VoipMediaBackend, VoipMediaSession,
     };
 
     async fn client_with_fake_backend() -> (Arc<Client>, Arc<FakeMediaBackend>) {
@@ -12809,7 +14163,7 @@ mod control_only_tests {
             .update_device_list(wacore::store::traits::DeviceListRecord {
                 user: Arc::from("333333333333333"),
                 devices: vec![wacore::store::traits::DeviceInfo::new(0, None)].into_boxed_slice(),
-                timestamp: wacore::time::now_utc().timestamp(),
+                timestamp: wacore::time::now_utc().as_secs(),
                 phash: None,
                 raw_id: None,
             })
@@ -12818,7 +14172,10 @@ mod control_only_tests {
         struct OkTransport;
         #[async_trait::async_trait]
         impl crate::transport::Transport for OkTransport {
-            async fn send(&self, _data: bytes::Bytes) -> Result<(), anyhow::Error> {
+            async fn send(
+                &self,
+                _data: bytes::Bytes,
+            ) -> std::result::Result<(), crate::transport::TransportError> {
                 Ok(())
             }
             async fn disconnect(&self) {}
@@ -12866,8 +14223,8 @@ mod control_only_tests {
         }
     }
 
-    fn sample_relay() -> wacore::voip_control::relay_parse::RelayData {
-        use wacore::voip_control::relay_parse::{RelayAddress, RelayData, RelayEndpoint};
+    fn sample_relay() -> RelayData {
+        use wacore::voip_control::relay_parse::{RelayAddress, RelayEndpoint};
         RelayData {
             relay_key_ascii: Some(b"relay-key".to_vec()),
             warp_mi_tag_len: Some(4),
@@ -12889,8 +14246,8 @@ mod control_only_tests {
         }
     }
 
-    fn session(id: &str) -> wacore::voip_control::CallSession {
-        wacore::voip_control::CallSession::new_outgoing(
+    fn session(id: &str) -> CallSession {
+        CallSession::new_outgoing(
             id,
             Jid::new("222222222222222", Server::Lid),
             Jid::new("111111111111111", Server::Lid),
@@ -12915,7 +14272,7 @@ mod control_only_tests {
                     CallDirection::Outgoing,
                 )
                 .stats(),
-            wacore::voip_control::MediaStats::default(),
+            MediaStats::default(),
             "the injected backend is the one the registry reserves from"
         );
 
@@ -12945,11 +14302,7 @@ mod control_only_tests {
         );
 
         // Stats flow through the seam and outlive the registry entry.
-        media.set_stats(
-            wacore::voip_control::MediaStats::builder()
-                .rtp_received(42)
-                .build(),
-        );
+        media.set_stats(MediaStats::builder().rtp_received(42).build());
         let handle_stats = registry.media_session("SEAM-VERTICAL", generation);
         assert_eq!(handle_stats.expect("session held").stats().rtp_received, 42);
 
@@ -12957,13 +14310,10 @@ mod control_only_tests {
         client.call_registry().set_close_reason(
             "SEAM-VERTICAL",
             generation,
-            wacore::voip_control::MediaCloseReason::Local,
+            MediaCloseReason::Local,
         );
         assert!(registry.remove_if_current("SEAM-VERTICAL", generation));
-        assert_eq!(
-            media.record().closed,
-            Some(wacore::voip_control::MediaCloseReason::Local)
-        );
+        assert_eq!(media.record().closed, Some(MediaCloseReason::Local));
     }
 
     /// Starting media with no backend injected is the typed refusal the control-only build promises,
@@ -12994,9 +14344,9 @@ mod control_only_tests {
                         .call_key(vec![0u8; 32])
                         .ssrc(1)
                         .audio(
-                            wacore::voip_control::MediaAudioSpec::builder()
-                                .format(wacore::voip_control::MediaAudioFormat::MLOW_16KHZ_60MS)
-                                .io(wacore::voip_control::MediaAudioIo::Pcm)
+                            MediaAudioSpec::builder()
+                                .format(AudioFormat::MLOW_16KHZ_60MS)
+                                .io(MediaAudioIo::Pcm)
                                 .build()
                         )
                         .relay_token(vec![])
@@ -13009,7 +14359,7 @@ mod control_only_tests {
                         .enable_video(false)
                         .enable_sframe(false)
                         .build(),
-                    wacore::voip_control::MediaOpenContext::for_test(),
+                    MediaOpenContext::for_test(),
                 )
                 .await,
             Err(MediaSetupError::NoBackend)
@@ -13045,15 +14395,11 @@ mod control_only_tests {
             .expect("live reserved");
 
         // A late command/close for the old generation must not reach the live session.
-        registry.set_close_reason(
-            "ABA",
-            old,
-            wacore::voip_control::MediaCloseReason::SendFailed("stale".into()),
-        );
+        registry.set_close_reason("ABA", old, MediaCloseReason::SendFailed("stale".into()));
         assert!(registry.remove_if_current("ABA", live));
         assert_eq!(
             live_media.record().closed,
-            Some(wacore::voip_control::MediaCloseReason::Local),
+            Some(MediaCloseReason::Local),
             "the live generation closed with its own reason"
         );
         assert!(
@@ -13091,7 +14437,7 @@ mod control_only_tests {
         let call_id = handle.call_id.clone();
         let generation = handle.generation;
         assert!(
-            super::attach_outgoing_relay(&client, &call_id, &sample_relay())
+            attach_outgoing_relay(&client, &call_id, &sample_relay())
                 .await
                 .expect("attach_outgoing_relay runs the production open"),
             "the relay attaches through the production path"
@@ -13115,11 +14461,9 @@ mod control_only_tests {
         // `send_video_ctl` the signaling handler calls once `voip-runtime` accepts the peer's
         // upgrade (that handler path is covered by the fixture suite, which runs with the
         // runtime on; here there is no runtime, only the seam).
-        client.call_registry().send_video_ctl(
-            &call_id,
-            generation,
-            wacore::voip_control::control::VideoControl::Enable,
-        );
+        client
+            .call_registry()
+            .send_video_ctl(&call_id, generation, VideoControl::Enable);
         assert!(
             media
                 .record()
@@ -13146,11 +14490,7 @@ mod control_only_tests {
         assert_eq!(events.try_recv(), Ok(peer_video));
 
         // Counters the backend sets are what the handle reports.
-        media.set_stats(
-            wacore::voip_control::MediaStats::builder()
-                .rtp_received(42)
-                .build(),
-        );
+        media.set_stats(MediaStats::builder().rtp_received(42).build());
         assert_eq!(handle.media_stats().rtp_received, 42);
 
         // Terminal close records its reason on the session and ends the handle's stream, so a
@@ -13159,10 +14499,7 @@ mod control_only_tests {
         tokio::time::timeout(Duration::from_secs(2), handle.wait_ended())
             .await
             .expect("hangup resolves wait_ended");
-        assert_eq!(
-            media.record().closed,
-            Some(wacore::voip_control::MediaCloseReason::Local)
-        );
+        assert_eq!(media.record().closed, Some(MediaCloseReason::Local));
         assert!(
             matches!(events.try_recv(), Err(async_channel::TryRecvError::Closed)),
             "the closed stream ends the consumer instead of parking it"
@@ -13184,7 +14521,7 @@ mod control_only_tests {
         Arc<FakeMediaBackend>,
         async_channel::Receiver<()>,
         async_channel::Sender<()>,
-        super::RegisteredCall,
+        RegisteredCall,
     ) {
         let (entered_tx, entered_rx) = async_channel::bounded::<()>(1);
         let (release_tx, release_rx) = async_channel::bounded::<()>(1);
@@ -13196,8 +14533,8 @@ mod control_only_tests {
         });
         let client = crate::test_utils::create_test_client_with_voip_backend(stalled).await;
         let peer = Jid::new("333333333333333", Server::Lid);
-        let session = wacore::voip_control::CallSession::new_incoming(call_id, peer.clone(), peer);
-        let registration = super::RegisteredCall::new(&client, session).await;
+        let session = CallSession::new_incoming(call_id, peer.clone(), peer);
+        let registration = RegisteredCall::new(&client, session).await;
         (client, inner, entered_rx, release_tx, registration)
     }
 
@@ -13210,9 +14547,9 @@ mod control_only_tests {
             .call_key(vec![0u8; 32])
             .ssrc(1)
             .audio(
-                wacore::voip_control::MediaAudioSpec::builder()
-                    .format(wacore::voip_control::MediaAudioFormat::MLOW_16KHZ_60MS)
-                    .io(wacore::voip_control::MediaAudioIo::Pcm)
+                MediaAudioSpec::builder()
+                    .format(AudioFormat::MLOW_16KHZ_60MS)
+                    .io(MediaAudioIo::Pcm)
                     .build(),
             )
             .relay_token(vec![])
@@ -13252,7 +14589,7 @@ mod control_only_tests {
         let open = tokio::spawn({
             let client = client.clone();
             async move {
-                super::open_registered_media(
+                open_registered_media(
                     &client,
                     &registration,
                     spec,
@@ -13283,7 +14620,7 @@ mod control_only_tests {
                 .expect("the session outlives the entry")
                 .record()
                 .closed,
-            Some(wacore::voip_control::MediaCloseReason::Local),
+            Some(MediaCloseReason::Local),
             "the mid-open session is closed, not leaked running"
         );
         assert_eq!(
@@ -13309,7 +14646,7 @@ mod control_only_tests {
         let open = tokio::spawn({
             let client = client.clone();
             async move {
-                super::open_registered_media(
+                open_registered_media(
                     &client,
                     &registration,
                     spec,
@@ -13326,9 +14663,8 @@ mod control_only_tests {
             .await
             .expect("the backend parks inside open");
         let peer = Jid::new("333333333333333", Server::Lid);
-        let replacement_session =
-            wacore::voip_control::CallSession::new_incoming(&call_id, peer.clone(), peer);
-        let replacement = super::RegisteredCall::new(&client, replacement_session).await;
+        let replacement_session = CallSession::new_incoming(&call_id, peer.clone(), peer);
+        let replacement = RegisteredCall::new(&client, replacement_session).await;
         let live_generation = replacement.generation;
         assert_ne!(live_generation, generation);
         release_tx.send(()).await.expect("release the open");
@@ -13343,7 +14679,7 @@ mod control_only_tests {
                 .expect("the stale session outlives the entry")
                 .record()
                 .closed,
-            Some(wacore::voip_control::MediaCloseReason::Local),
+            Some(MediaCloseReason::Local),
             "the stale mid-open session is closed"
         );
         assert_eq!(
@@ -13377,11 +14713,7 @@ mod control_only_tests {
         let generation =
             client
                 .call_registry()
-                .insert(wacore::voip_control::CallSession::new_outgoing(
-                    call_id,
-                    peer.clone(),
-                    peer,
-                ));
+                .insert(CallSession::new_outgoing(call_id, peer.clone(), peer));
         let media = client
             .call_registry()
             .media_session(call_id, generation)
@@ -13389,20 +14721,20 @@ mod control_only_tests {
         let video_shared = Arc::new(VideoShared::new());
         let (_mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(1);
         let (spk_tx, _spk_rx) = async_channel::bounded::<Vec<i16>>(1);
-        let pending = super::PendingOutgoing {
+        let pending = PendingOutgoing {
             generation,
             self_lid: "111111111111111:0@lid".into(),
             peer_lid: "333333333333333:0@lid".into(),
             call_key: vec![0u8; 32],
-            audio: super::AudioEndpoints::Pcm {
+            audio: AudioEndpoints::Pcm {
                 source: Arc::new(mic_rx),
                 sink: Arc::new(spk_tx),
             },
             video: None,
             video_shared: video_shared.clone(),
-            video_teardown: super::video_teardown_hook(&video_shared),
-            muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ended: Arc::new(super::EndedFlag::default()),
+            video_teardown: video_teardown_hook(&video_shared),
+            muted: Arc::new(AtomicBool::new(false)),
+            ended: Arc::new(EndedFlag::default()),
             media,
         };
         client
@@ -13432,7 +14764,7 @@ mod control_only_tests {
         let attaching = tokio::spawn({
             let client = client.clone();
             let call_id = call_id.clone();
-            async move { super::attach_outgoing_relay(&client, &call_id, &sample_relay()).await }
+            async move { attach_outgoing_relay(&client, &call_id, &sample_relay()).await }
         });
         entered_rx
             .recv()
@@ -13453,7 +14785,7 @@ mod control_only_tests {
                 .expect("the session outlives the entry")
                 .record()
                 .closed,
-            Some(wacore::voip_control::MediaCloseReason::Local),
+            Some(MediaCloseReason::Local),
             "the mid-open session is closed, not leaked running"
         );
         assert_eq!(
@@ -13481,16 +14813,16 @@ mod control_only_tests {
         let attaching = tokio::spawn({
             let client = client.clone();
             let call_id = call_id.clone();
-            async move { super::attach_outgoing_relay(&client, &call_id, &sample_relay()).await }
+            async move { attach_outgoing_relay(&client, &call_id, &sample_relay()).await }
         });
         entered_rx
             .recv()
             .await
             .expect("the backend parks inside open");
         let peer = Jid::new("333333333333333", Server::Lid);
-        let replacement = super::RegisteredCall::new(
+        let replacement = RegisteredCall::new(
             &client,
-            wacore::voip_control::CallSession::new_incoming(&call_id, peer.clone(), peer),
+            CallSession::new_incoming(&call_id, peer.clone(), peer),
         )
         .await;
         let live_generation = replacement.generation;
@@ -13507,7 +14839,7 @@ mod control_only_tests {
                 .expect("the stale session outlives the entry")
                 .record()
                 .closed,
-            Some(wacore::voip_control::MediaCloseReason::Local),
+            Some(MediaCloseReason::Local),
             "the stale mid-open session is closed"
         );
         assert_eq!(

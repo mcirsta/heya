@@ -3,7 +3,7 @@ use crate::{
     archive::tests::{LID, PN, fixture},
     message_content::{Content, Target},
 };
-use whatsapp_rust::waproto::buffa::MessageField;
+use whatsapp_rust::waproto::protobuf::MessageField;
 
 fn preview(bytes: Vec<u8>) -> wa::Message {
     let mut extended = wa::message::ExtendedTextMessage::default();

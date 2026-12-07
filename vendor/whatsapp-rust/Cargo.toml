@@ -2,9 +2,9 @@
 
 [package]
 name = "whatsapp-rust"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 authors = ["João Lucas <jlucaso@hotmail.com>"]
 license = "MIT"
 repository = "https://github.com/oxidezap/whatsapp-rust"
@@ -20,6 +20,16 @@ features = ["passkey", "plugins"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
+# Mobile protocol and SDK using host-supplied runtime, clock, HTTP and storage.
+mobile-core = ["wacore/mobile", "instance-clock", "dep:subtle", "whatsapp-rust-sqlite-storage?/mobile"]
+# Optional native adapter; browser/embedded hosts supply their own transport.
+mobile-transport-native = ["mobile-core", "tokio-transport", "whatsapp-rust-tokio-transport/tcp"]
+instance-clock = ["wacore/instance-clock", "whatsapp-rust-sqlite-storage?/instance-clock"]
+# Source-qualified group parsing requires explicit effective account facts.
+# Kept opt-in to preserve the default runtime footprint.
+generated-group-notifications = []
+# Browser randomness and, when selected, SQLite's wasm-bindgen host hooks.
+js = ["wacore/js", "whatsapp-rust-sqlite-storage?/js"]
 debug-snapshots = ["wacore/debug-snapshots"]
 # Typed interop with the decoded legacy SessionRecord v1 model, for migrating
 # externally produced auth state. Off by default so native clients carry no
@@ -43,14 +53,14 @@ tracing = ["dep:tracing", "wacore/tracing"]
 # default: no dependency, zero overhead. Emits only; the application installs a
 # recorder (e.g. metrics-exporter-prometheus). See examples/metrics.rs.
 metrics = ["wacore/metrics"]
-# Render raw phone numbers in tracing fields instead of the redacted `pn#<hash>`.
+# Render raw phone numbers in logs/tracing fields instead of the redacted `pn#<hash>`.
 # Local debugging only; never enable in production.
 tracing-pii = ["wacore/tracing-pii", "wacore-binary/tracing-pii"]
 # Native fixtures for the client-level benchmarks (`benches/`). Not a public
 # API: the module it enables is `#[doc(hidden)]` and exists only so a bench
 # target, which links the crate from outside, can reach the crate-private send
 # internals it measures. Never enable it in a shipping build.
-bench-harness = ["tokio-runtime", "tokio/rt-multi-thread", "dep:wacore-noise", "wacore-noise/test-util"]
+bench-harness = ["tokio-runtime", "tokio/rt-multi-thread", "tokio/test-util", "dep:wacore-noise", "wacore-noise/test-util"]
 # Native integration fixtures only. Never enable in a shipping dependency.
 test-support = ["voip-runtime", "tokio-runtime", "dep:wacore-noise", "wacore-noise/test-util"]
 danger-skip-tls-verify = ["whatsapp-rust-tokio-transport?/danger-skip-tls-verify"]
@@ -62,6 +72,20 @@ default = [
     "ureq-client",
     "tokio-native",
     "signal",
+    "ring",
+]
+# Rustls crypto provider forwarded to the Tokio transport and ureq HTTP client.
+# `ring` stays in `default` for existing builds; disable default features and
+# enable `aws-lc-rs` (or neither, when installing a process-wide
+# `rustls::crypto::CryptoProvider`) to build the HTTP and WebSocket adapters
+# without `ring`. The DTLS stack still uses `ring` with `voip`.
+ring = [
+    "whatsapp-rust-tokio-transport?/ring",
+    "whatsapp-rust-ureq-http-client?/ring",
+]
+aws-lc-rs = [
+    "whatsapp-rust-tokio-transport?/aws-lc-rs",
+    "whatsapp-rust-ureq-http-client?/aws-lc-rs",
 ]
 ureq-client = ["dep:whatsapp-rust-ureq-http-client"]
 tokio-transport = ["dep:whatsapp-rust-tokio-transport"]
@@ -101,6 +125,7 @@ voip-engine-wacore = ["voip-control", "wacore/voip"]
 voip-relay-native = [
     "voip-runtime",
     "tokio-runtime",
+    "tokio/macros",
     "tokio/net",
     "dep:rtc-dtls",
     "dep:rtc-sctp",
@@ -118,23 +143,18 @@ voip-mlow = ["voip-runtime", "wacore/voip-mlow"]
 voip-libopus = ["voip-encoded", "dep:opus"]
 
 [dependencies]
-anyhow = { version = "1.0", default-features = false }
 async-channel = { version = "2.5.0", default-features = false, features = ["std"] }
 async-lock = { version = "3", default-features = false }
 async-trait = { version = "0.1.91" }
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 bon = { version = "3.9.3", default-features = false, features = ["std"] }
-buffa = { version = "0.9.2", default-features = false, features = ["json"] }
 bytes = { version = "1.12", default-features = false }
-# `now` rather than `clock`: only `Utc::now()` is used, and `clock` exists to
-# resolve the local timezone (pulling iana-time-zone and its per-OS backends).
-chrono = { version = "0.4", default-features = false, features = ["now"] }
 event-listener = { version = "5", default-features = false }
 futures = { version = "0.3", default-features = false, features = ["alloc", "async-await", "std"] }
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 hmac = { version = "0.13.0", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
-smallvec = { version = "1.15" }
+smallvec = { version = "1.15", features = ["union"] }
 hashbrown = { version = "0.17.1", default-features = false }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
 itoa = { version = "1" }
@@ -142,35 +162,36 @@ log = { version = "0.4" }
 opus = { version = "0.4", optional = true }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 rand = { version = "0.10" }
-# The sans-IO media stack for `voip`. Pinned exactly: 0.21 is a pre-1.0 beta, so a minor bump
-# may be breaking, and a `cargo update` that silently moved it would break a call at runtime rather
-# than at compile time. Revisit the pin when 0.21.0 goes stable. `crypto-ring` (the default) rather
+# The sans-IO media stack for `voip`. Keep these exact pins on the same release: the crates share
+# public types, and a `cargo update` that silently moved the stack could break a call at runtime
+# rather than at compile time. `crypto-ring` (the default) rather
 # than aws-lc-rs because `ring` is already compiled here for rustls, via the websocket transport and
 # the HTTP client, so the media stack costs no new crypto crate.
-rtc-datachannel = { version = "=0.21.0-beta.2", optional = true }
-rtc-dtls = { version = "=0.21.0-beta.2", optional = true, default-features = false, features = [
+rtc-datachannel = { version = "=0.21.1", optional = true }
+rtc-dtls = { version = "=0.21.1", optional = true, default-features = false, features = [
     "crypto-ring",
 ] }
-rtc-sctp = { version = "=0.21.0-beta.2", optional = true }
+rtc-sctp = { version = "=0.21.1", optional = true }
 # The vocabulary crate of the three above: they take and return its `TransportProtocol` and `Error`
 # in public signatures and none of them re-exports it, so a caller that has to name a transport
 # protocol or tell a peer close apart from a corrupt datagram needs it directly. Adds no crate to
 # the tree; it is already there under the other three.
-rtc-shared = { version = "=0.21.0-beta.2", optional = true, default-features = false }
+rtc-shared = { version = "=0.21.1", optional = true, default-features = false }
 scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.19" }
-tokio = { version = "1.53.1", default-features = false, optional = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1.53.1", default-features = false, optional = true, features = ["rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, optional = true, features = ["attributes"] }
-wacore = { default-features = false, version = "0.7.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
-wacore-binary = { default-features = false, version = "0.7.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
-wacore-noise = { version = "0.7.0", optional = true, git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
-waproto = { version = "0.7.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
+wacore = { default-features = false, version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+wacore-binary = { default-features = false, version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+wacore-noise = { version = "0.8.0", optional = true, git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+waproto = { version = "0.8.0", git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+subtle = { version = "2.6", default-features = false, optional = true, features = ["core_hint_black_box"] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
-whatsapp-rust-sqlite-storage = { version = "0.7.0", optional = true, default-features = false, git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
-whatsapp-rust-tokio-transport = { version = "0.7.0", optional = true, git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
-whatsapp-rust-ureq-http-client = { version = "0.7.0", optional = true, git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
+whatsapp-rust-sqlite-storage = { version = "0.8.0", optional = true, default-features = false, git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+whatsapp-rust-tokio-transport = { version = "0.8.0", optional = true, default-features = false, git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+whatsapp-rust-ureq-http-client = { version = "0.8.0", optional = true, default-features = false, git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
 
 # wasm32-unknown-unknown has no default getrandom backend, so make the browser
 # one available (the only valid choice there) to build the crate standalone:
@@ -184,13 +205,19 @@ getrandom = { version = "0.4", default-features = false, features = ["wasm_js"] 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 send_wrapper = { version = "0.6", features = ["futures"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+parking_lot = "=0.13.0"
+# Warm both process-global tables retained by the native dependency graph.
+parking_lot_012 = { package = "parking_lot", version = "=0.12.5" }
+
 [dev-dependencies]
+anyhow = { version = "1.0", default-features = false, features = ["std"] }
 aes = { version = "0.9.2" }
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 # The startup-retention test ages a pending-inbound row directly, since the
 # backend trait exposes no UPDATE. Dev-only; the crate already links diesel
 # through `whatsapp-rust-sqlite-storage` in production.
-diesel = { version = "2.3.11", default-features = false, features = ["sqlite", "r2d2", "32-column-tables"] }
+diesel = { version = "2.4.0", default-features = false, features = ["sqlite", "r2d2", "32-column-tables"] }
 divan = { package = "codspeed-divan-compat", version = "=5.0.2" }
 dhat = "0.3"
 env_logger = { version = "0.11", default-features = false }
@@ -207,12 +234,12 @@ libc = "0.2"
 metrics-exporter-prometheus = "0.18"
 # Parses the crate sources in tests/error_surface.rs. Text scanning silently
 # missed error enums whose doc comments carried unbalanced braces.
-syn = { version = "3.0", features = ["full"] }
+syn = { version = "3.0", features = ["full", "visit"] }
 tokio = { version = "1.53.1", default-features = false, features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", default-features = false, features = ["v4"] }
-wacore = { default-features = false, version = "0.7.0", features = ["test-util"], git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
-wacore-noise = { features = ["test-util"], git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95" }
+wacore = { default-features = false, version = "0.8.0", features = ["test-util"], git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
+wacore-noise = { features = ["test-util"], git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196" }
 
 [lints.clippy]
 disallowed_methods = "deny"
@@ -225,8 +252,7 @@ print_stderr = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 unused_qualifications = "warn"
 
-# The demo client. Needs only the package default features, so a plain
-# `cargo build --example demo` works without `required-features`.
+# Explicit host policy; does not change the library's automatic presence default.
 
 [patch."https://github.com/oxidezap/whatsapp-rust"]
 wacore = { path = "../wacore" }

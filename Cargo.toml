@@ -29,14 +29,14 @@ slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875
 # undoable paste commits in presentation_clipboard (missing public APIs).
 i-slint-core = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util", "fs", "signal"] }
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "0dc38af07632f48f0cf6c66df285f1643fc22b95", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "c163ae29bb80c3e063564aa8864852ced2d66196", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "ring", "voip"] }
 rusqlite = { version = "0.40", features = ["hooks"] }
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 webbrowser = "=1.2.4"
-diesel = { version = "2.3", default-features = false, features = ["sqlite"] }
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 directories = "6"
 getrandom = "0.3"
 qrcodegen = "1.8"
@@ -51,6 +51,8 @@ sha2 = "0.10"
 hkdf = "0.12"
 futures-util = "0.3"
 libc = "0.2"
+# Only to read why the SDK rejected app state; see protocol_diagnostics.
+log = "0.4"
 crc32fast = "1.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -103,6 +105,8 @@ slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875
 opusic-sys = { version = "0.7.7", features = ["no-runtime-feature-detection"] }
 
 [dev-dependencies]
+# A paused clock for retry pauses.
+tokio = { version = "1", features = ["test-util"] }
 flate2 = "1"
 # Independent reader for checking Heya's stored ZIP output in tests.
 zip = { version = "9.4", default-features = false }

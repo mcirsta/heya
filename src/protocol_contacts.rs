@@ -101,7 +101,7 @@ pub fn prepare(
     owner: &str,
 ) -> crate::archive::Result<crate::message_actions::Prepared> {
     use crate::archive::Error;
-    use whatsapp_rust::waproto::buffa::MessageField;
+    use whatsapp_rust::waproto::protobuf::MessageField;
     if contacts.is_empty() || contacts.len() > crate::contact_sending::MAX_SELECTED {
         return Err(Error::Invalid);
     }

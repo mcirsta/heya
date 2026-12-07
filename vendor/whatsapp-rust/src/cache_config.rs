@@ -9,6 +9,57 @@ use crate::cache_store::TypedCache;
 pub use wacore::msg_secret::{MsgSecretPolicy, MsgSecretRetention, OriginalMessageResolver};
 pub use wacore::store::cache::CacheStore;
 
+/// Resource policy for app-state external blobs. The byte limit covers buffer
+/// capacity retained by all concurrent prefetches on one client, including
+/// completed blobs and their shared byte slices until their last owner drops.
+/// Both streaming and buffered HTTP adapters are supported. The limit excludes
+/// HTTP/TLS and decoded protobuf storage, including the full transient response
+/// allocated by a buffered adapter before the retained output is checked.
+/// Cancelled jobs release reservations when the executor drops their closure or
+/// reaches a cancellation checkpoint. Blocked I/O cannot be interrupted.
+///
+/// ```
+/// use std::num::NonZeroUsize;
+/// use whatsapp_rust::{AppStateDownloadConfig, CacheConfig};
+/// let mut config = CacheConfig::default();
+/// config.app_state_downloads = AppStateDownloadConfig::new(32 * 1024, NonZeroUsize::MIN);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct AppStateDownloadConfig {
+    max_bytes: usize,
+    concurrency: std::num::NonZeroUsize,
+}
+
+impl AppStateDownloadConfig {
+    /// Default policy is 64 MiB and four downloads. Smaller hosts should set
+    /// their available blob capacity explicitly through `CacheConfig`.
+    ///
+    /// Zero bytes refuses nonempty blobs. Exhaustion is an error, never a wait
+    /// for blobs that the current batch itself still owns.
+    pub const fn new(max_bytes: usize, concurrency: std::num::NonZeroUsize) -> Self {
+        Self {
+            max_bytes,
+            concurrency,
+        }
+    }
+
+    pub const fn max_bytes(self) -> usize {
+        self.max_bytes
+    }
+    pub const fn concurrency(self) -> std::num::NonZeroUsize {
+        self.concurrency
+    }
+}
+
+impl Default for AppStateDownloadConfig {
+    fn default() -> Self {
+        Self::new(
+            64 * 1024 * 1024,
+            std::num::NonZeroUsize::new(4).expect("four is nonzero"),
+        )
+    }
+}
+
 /// Configuration for a single cache instance.
 ///
 /// Controls the expiry timeout and maximum capacity of an in-process cache.
@@ -31,6 +82,30 @@ impl CacheEntryConfig {
     /// expiry; zero capacity disables local storage.
     pub fn new(timeout: Option<Duration>, capacity: u64) -> Self {
         Self { timeout, capacity }
+    }
+
+    pub(crate) fn build_with_ttl_on<K, V>(
+        &self,
+        runtime: &Arc<dyn wacore::runtime::Runtime>,
+    ) -> Cache<K, V>
+    where
+        K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
+        V: Clone + Send + Sync + 'static,
+    {
+        self.build_with_ttl().on_runtime(runtime)
+    }
+
+    pub(crate) fn build_typed_ttl_on<K, V>(
+        &self,
+        store: Option<Arc<dyn CacheStore>>,
+        namespace: &'static str,
+        runtime: &Arc<dyn wacore::runtime::Runtime>,
+    ) -> TypedCache<K, V>
+    where
+        K: std::hash::Hash + Eq + Clone + Display + Send + Sync + 'static,
+        V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        self.build_typed_ttl(store, namespace).on_runtime(runtime)
     }
 
     /// Build a Cache using time_to_live semantics.
@@ -97,6 +172,8 @@ pub struct CacheStores {
     /// Custom store for group metadata cache.
     pub group_cache: Option<Arc<dyn CacheStore>>,
     /// Custom store for device registry cache.
+    /// Authoritative registry updates populate this store. Durable read misses
+    /// return their rows directly, without calling `set` under publication locks.
     pub device_registry_cache: Option<Arc<dyn CacheStore>>,
     /// Custom store for LID-PN bidirectional mapping cache.
     pub lid_pn_cache: Option<Arc<dyn CacheStore>>,
@@ -173,6 +250,8 @@ impl CacheStores {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct CacheConfig {
+    /// Shared app-state blob memory and download concurrency policy.
+    pub app_state_downloads: AppStateDownloadConfig,
     /// Group metadata cache (time_to_live). Default: 1h TTL, 250 entries.
     pub group_cache: CacheEntryConfig,
     /// Device registry cache (time_to_live): one entry per contact whose
@@ -231,6 +310,9 @@ pub struct CacheConfig {
     /// of candidates per insertion, so subsequent inserts retire excess idle entries
     /// incrementally after a concurrent burst.
     pub session_locks_capacity: u64,
+    /// Soft target per Signal cache table. None uses the SDK default. Dirty and
+    /// checked-out entries remain resident until they can be safely evicted.
+    pub signal_cache_max_entries: Option<usize>,
     /// Per-chat lane capacity (combined lock + queue). Default: 5000.
     /// Uses the soft-cap reclamation policy of [`Self::session_locks_capacity`].
     pub chat_lanes_capacity: u64,
@@ -372,6 +454,7 @@ impl CacheConfig {
 impl std::fmt::Debug for CacheConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CacheConfig")
+            .field("app_state_downloads", &self.app_state_downloads)
             .field("group_cache", &self.group_cache)
             .field("device_registry_cache", &self.device_registry_cache)
             .field("lid_pn_cache", &self.lid_pn_cache)
@@ -384,6 +467,7 @@ impl std::fmt::Debug for CacheConfig {
             .field("sender_key_devices_cache", &self.sender_key_devices_cache)
             .field("session_recreate_history", &self.session_recreate_history)
             .field("session_locks_capacity", &self.session_locks_capacity)
+            .field("signal_cache_max_entries", &self.signal_cache_max_entries)
             .field("chat_lanes_capacity", &self.chat_lanes_capacity)
             .field(
                 "group_distribution_locks_capacity",
@@ -435,6 +519,7 @@ impl Default for CacheConfig {
         let five_min = Some(Duration::from_secs(300));
 
         Self {
+            app_state_downloads: AppStateDownloadConfig::default(),
             group_cache: CacheEntryConfig::new(one_hour, 250),
             // One entry per contact. 5000 was below an account in a few
             // dozen mid-sized groups, whose every memo recompute then paid a
@@ -456,6 +541,7 @@ impl Default for CacheConfig {
             // while a reference is held creates a second lock for the same key,
             // breaking serialization. Size generously to avoid eviction pressure.
             session_locks_capacity: 10_000,
+            signal_cache_max_entries: None,
             chat_lanes_capacity: 5_000,
             group_distribution_locks_capacity: 512,
             // 64 was a hard cliff: the memo evicted oldest-first, so an
@@ -487,8 +573,8 @@ impl Default for CacheConfig {
 /// holds the full construction config. Only the group-cache store is kept:
 /// the device-registry and LID-PN stores are owned by their live caches after
 /// construction, and keeping another `Arc` here would pin them for no reason.
-#[derive(Clone)]
 pub(crate) struct RuntimeCacheConfig {
+    pub(crate) app_state_downloads: crate::client::AppStateDownloads,
     pub(crate) group_cache: CacheEntryConfig,
     pub(crate) group_cache_store: Option<Arc<dyn CacheStore>>,
     pub(crate) recent_messages_enabled: bool,
@@ -503,6 +589,7 @@ pub(crate) struct RuntimeCacheConfig {
 impl From<&CacheConfig> for RuntimeCacheConfig {
     fn from(config: &CacheConfig) -> Self {
         Self {
+            app_state_downloads: crate::client::AppStateDownloads::new(config.app_state_downloads),
             group_cache: config.group_cache.clone(),
             group_cache_store: config.cache_stores.group_cache.clone(),
             recent_messages_enabled: config.recent_messages.capacity > 0,
@@ -547,8 +634,8 @@ mod tests {
             size_of::<CacheConfig>()
         );
         assert!(
-            size_of::<RuntimeCacheConfig>() <= 136,
-            "runtime config grew to {} B (budget 136)",
+            size_of::<RuntimeCacheConfig>() <= 136 + size_of::<crate::client::AppStateDownloads>(),
+            "runtime config grew to {} B beyond the base and shared blob policy",
             size_of::<RuntimeCacheConfig>()
         );
     }

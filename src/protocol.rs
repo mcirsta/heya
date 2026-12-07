@@ -328,6 +328,7 @@ async fn connect(
         failure: ingest_failure,
         startup: timing.clone(),
     };
+    crate::protocol_diagnostics::install();
     let contact_events = crate::protocol_sync::AppState::default();
     let presence_events = crate::protocol_presence::Events::default();
     let rebuild_contacts = archive.begin_contacts().await.map_err(archive_failure)?;
@@ -1048,7 +1049,7 @@ mod tests {
 
     #[test]
     fn new_links_name_the_platform_heya_runs_on() {
-        use whatsapp_rust::waproto::{buffa::Message, whatsapp::DeviceProps};
+        use whatsapp_rust::waproto::{protobuf::Message, whatsapp::DeviceProps};
         let mut device = whatsapp_rust::wacore::store::Device::new();
         device.set_device_props(device_props());
         let pairing = device
@@ -1226,7 +1227,7 @@ mod tests {
             source: source.clone(),
             id: "synthetic-inbound".into(),
             push_name: "Synthetic contact".into(),
-            timestamp: chrono::Utc::now(),
+            timestamp: whatsapp_rust::time::now_utc(),
             ..Default::default()
         };
         let message = InboundMessage::builder()
@@ -1253,7 +1254,7 @@ mod tests {
                 ..source.clone()
             })
             .message_ids(vec!["synthetic-inbound".into()])
-            .timestamp(chrono::Utc::now())
+            .timestamp(whatsapp_rust::time::now_utc())
             .r#type(ReceiptType::ReadSelf)
             .offline(true)
             .build();
@@ -1284,7 +1285,7 @@ mod tests {
         let receipt = Receipt::builder()
             .source(source)
             .message_ids(vec!["synthetic-outbound".into()])
-            .timestamp(chrono::Utc::now())
+            .timestamp(whatsapp_rust::time::now_utc())
             .r#type(ReceiptType::Read)
             .offline(false)
             .build();
@@ -1309,7 +1310,7 @@ mod tests {
                 ..Default::default()
             },
             id: "synthetic-self-echo".into(),
-            timestamp: chrono::Utc::now(),
+            timestamp: whatsapp_rust::time::now_utc(),
             ..Default::default()
         };
         let own_message = InboundMessage::builder()
@@ -1397,7 +1398,7 @@ mod tests {
         assert!(handler.interest().wants(EventKind::PictureUpdate));
         let removed = whatsapp_rust::wacore::types::events::PictureUpdate::builder()
             .jid(own.clone())
-            .timestamp(chrono::Utc::now())
+            .timestamp(whatsapp_rust::time::now_utc())
             .removed(true)
             .build();
         handler.handle_event(Arc::new(Event::PictureUpdate(removed)));

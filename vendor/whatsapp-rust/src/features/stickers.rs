@@ -19,7 +19,22 @@ use waproto::whatsapp as wa;
 /// Dispatch inbound sticker mutations synced from a linked device, returning
 /// the [`crate::client::AppStateDispatchOutcome`] for the semantic
 /// per-mutation log line.
+#[cfg(test)]
 pub(crate) fn dispatch_sticker_mutation_outcome(
+    event_bus: &wacore::types::events::CoreEventBus,
+    m: &mut Mutation,
+    event_full_sync: bool,
+) -> AppStateDispatchOutcome {
+    dispatch_sticker_mutation_outcome_with_clock(
+        wacore::time::now_utc,
+        event_bus,
+        m,
+        event_full_sync,
+    )
+}
+
+pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
+    now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
@@ -45,7 +60,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome(
         .as_ref()
         .and_then(|v| v.timestamp)
         .unwrap_or(0);
-    let time = wacore::time::from_millis_or_now(ts);
+    let time = wacore::time::from_millis(ts).unwrap_or_else(now);
 
     if is_favorite {
         // `isFavorite` is what says which way the mutation goes, so WA Web
@@ -129,7 +144,7 @@ mod tests {
         sticker.is_favorite = Some(favorite);
         {
             let mut proto = wa::SyncActionValue::default();
-            proto.sticker_action = buffa::MessageField::some(sticker);
+            proto.sticker_action = waproto::protobuf::MessageField::some(sticker);
             proto.timestamp = Some(1_700_000_000_000);
             proto
         }
@@ -206,7 +221,7 @@ mod tests {
         for action_value in [
             Some({
                 let mut proto = wa::SyncActionValue::default();
-                proto.sticker_action = buffa::MessageField::some(sticker());
+                proto.sticker_action = waproto::protobuf::MessageField::some(sticker());
                 proto
             }),
             Some(wa::SyncActionValue::default()),
@@ -233,7 +248,7 @@ mod tests {
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some({
                 let mut proto = wa::SyncActionValue::default();
-                proto.remove_recent_sticker_action = buffa::MessageField::some({
+                proto.remove_recent_sticker_action = waproto::protobuf::MessageField::some({
                     let mut proto = wa::sync_action_value::RemoveRecentStickerAction::default();
                     proto.last_sticker_sent_ts = Some(1_700_000_000_000);
                     proto
@@ -251,7 +266,7 @@ mod tests {
             Event::RemoveRecentStickerUpdate(u) => {
                 assert_eq!(u.filehash, FILEHASH);
                 assert_eq!(u.action.last_sticker_sent_ts, Some(1_700_000_000_000));
-                assert_eq!(u.timestamp.timestamp_millis(), 1_700_000_000_500);
+                assert_eq!(u.timestamp.as_millis(), 1_700_000_000_500);
             }
             other => panic!("expected RemoveRecentStickerUpdate, got {other:?}"),
         }

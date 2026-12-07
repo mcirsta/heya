@@ -5,16 +5,24 @@ use waproto::whatsapp::message::VideoMessage;
 
 const MAX_PREFIX: usize = 8 * 1024 * 1024;
 
-fn prefix_length(video: &VideoMessage, seconds: f64, limit: usize) -> Result<usize> {
+fn invalid(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+}
+
+fn prefix_length(
+    video: &VideoMessage,
+    seconds: f64,
+    limit: usize,
+) -> Result<usize, std::io::Error> {
     if !seconds.is_finite()
         || !(0.1..=5.).contains(&seconds)
         || !(128 * 1024..=MAX_PREFIX).contains(&limit)
     {
-        return Err(anyhow!("invalid video preview bounds"));
+        return Err(invalid("invalid video preview bounds"));
     }
     let size = video
         .file_length
-        .ok_or_else(|| anyhow!("missing video size"))?;
+        .ok_or_else(|| invalid("missing video size"))?;
     let duration = video.seconds.unwrap_or(1).max(1);
     let wanted = (size as f64 * seconds / f64::from(duration)).max(128. * 1024.);
     Ok(((wanted.min(limit as f64) as usize).div_ceil(16) * 16).min(limit / 16 * 16))
@@ -35,9 +43,15 @@ impl Client {
         seconds: f64,
         limit: usize,
         writer: W,
-    ) -> std::result::Result<W, ClientDownloadError> {
-        let length =
-            prefix_length(video, seconds, limit).map_err(ClientDownloadError::Preparation)?;
+    ) -> Result<W, ClientDownloadError> {
+        let length = prefix_length(video, seconds, limit)
+            .map_err(DownloadRequestError::prepare)
+            .map_err(ClientDownloadError::from)?;
+        let http = self
+            .media_http_client()
+            .map_err(DownloadRequestError::prepare)
+            .map_err(ClientDownloadError::from)?;
+        let http = &http;
         download_to_writer_with_retry(
             client_refresh_budget(video),
             &self.runtime,
@@ -46,7 +60,7 @@ impl Client {
             || async { self.invalidate_media_conn().await },
             |request, writer| async move {
                 fetch(
-                    &self.http_client,
+                    http,
                     &self.runtime,
                     &request,
                     ExpectedMediaHashes::from_downloadable(video),
@@ -68,19 +82,27 @@ async fn fetch<W: DownloadWriter + MaybeSend + 'static>(
     hashes: ExpectedMediaHashes,
     length: usize,
     writer: W,
-) -> Result<(W, std::result::Result<(), DownloadRequestError>)> {
+) -> Result<(W, Result<(), DownloadRequestError>), Box<DownloadCause>> {
+    if !http.supports_streaming() {
+        let error = DownloadRequestError::other(crate::http::HttpError::StreamingUnsupported);
+        return Ok((writer, Err(error)));
+    }
+    let permit = match http.streaming_admission() {
+        Some(admission) => match admission.await {
+            Ok(permit) => Some(permit),
+            Err(error) => return Ok((writer, Err(DownloadRequestError::other(error)))),
+        },
+        None => None,
+    };
+    let provider = runtime.crypto_provider();
     let http = http.clone();
     let url = request.url.clone();
     let decryption = request.decryption.clone();
     Ok(wacore::runtime::blocking(&**runtime, move || {
+        let _permit = permit;
         let mut writer = writer;
-        let result = (|| -> std::result::Result<(), DownloadRequestError> {
+        let result = (|| -> Result<(), DownloadRequestError> {
             clear_writer(&mut writer).map_err(DownloadRequestError::writer_io)?;
-            if !http.supports_streaming() {
-                return Err(DownloadRequestError::other(anyhow!(
-                    "streaming required for video previews"
-                )));
-            }
             let request = crate::http::HttpRequest::get(url)
                 .with_header("Range", format!("bytes=0-{}", length - 1));
             let mut response = http
@@ -109,7 +131,12 @@ async fn fetch<W: DownloadWriter + MaybeSend + 'static>(
                     DownloadUtils::decrypt_video_preview_prefix(&mut bytes, media_key)
                         .map_err(DownloadRequestError::other)?;
                 }
-                _ => decrypt_or_validate_buffered_body(&mut bytes, &decryption, &hashes)?,
+                _ => decrypt_or_validate_buffered_body_with_provider(
+                    provider.as_deref(),
+                    &mut bytes,
+                    &decryption,
+                    &hashes,
+                )?,
             }
             writer
                 .write_all(&bytes)
@@ -137,7 +164,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
-    use wacore::net::{HttpResponse, StreamingHttpResponse};
+    use wacore::net::{HttpError, HttpResponse, StreamingHttpResponse};
     struct Fake {
         body: Vec<u8>,
         status: u16,
@@ -157,13 +184,16 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl HttpClient for Fake {
-        async fn execute(&self, _: crate::http::HttpRequest) -> Result<HttpResponse> {
-            Err(anyhow!("buffered fetch forbidden"))
+        async fn execute(&self, _: crate::http::HttpRequest) -> Result<HttpResponse, HttpError> {
+            panic!("buffered fetch forbidden")
         }
         fn supports_streaming(&self) -> bool {
             true
         }
-        fn execute_streaming(&self, r: crate::http::HttpRequest) -> Result<StreamingHttpResponse> {
+        fn execute_streaming(
+            &self,
+            r: crate::http::HttpRequest,
+        ) -> Result<StreamingHttpResponse, HttpError> {
             *self.range.lock().unwrap() = r.headers.get("Range").unwrap().clone();
             Ok(StreamingHttpResponse::new(
                 self.status,
@@ -208,8 +238,11 @@ mod tests {
                 },
             };
             let hashes = ExpectedMediaHashes {
-                encrypted: Some(encrypted.file_enc_sha256.to_vec()),
-                plaintext: Some(sha2::Sha256::digest(&plain).to_vec()),
+                budget: None,
+                integrity: Some(Box::new(MediaIntegrityHashes {
+                    encrypted: Some(SmallVec::from_slice(&encrypted.file_enc_sha256)),
+                    plaintext: Some(SmallVec::from_slice(&sha2::Sha256::digest(&plain))),
+                })),
             };
             let (writer, result) = fetch(
                 &http,

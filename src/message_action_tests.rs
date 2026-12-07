@@ -2,7 +2,7 @@ use super::*;
 use crate::archive::tests::{KEY, LID, PN, fixture, record};
 use whatsapp_rust::{
     prelude::{MessageBuilderExt, MessageExt, wa},
-    waproto::{buffa::MessageField, codec},
+    waproto::{codec, protobuf::MessageField},
 };
 const OWNER: &str = "15550000009@s.whatsapp.net";
 

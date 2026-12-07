@@ -5,7 +5,7 @@ use crate::{
     message_content::{CallOutcome, Content, Notice},
     protocol_calls as calls,
 };
-use whatsapp_rust::{wacore::types::events::CallLogSync, waproto::buffa::MessageField};
+use whatsapp_rust::{wacore::types::events::CallLogSync, waproto::protobuf::MessageField};
 const OWN: &str = "15550000099@s.whatsapp.net";
 const OWN_LID: &str = "10000000099@lid";
 fn log(id: &str, creator: &str) -> wa::CallLogRecord {
@@ -29,7 +29,7 @@ fn sync(log: wa::CallLogRecord, creator: &str, revision: i64, outgoing: bool) ->
             .call_creator_jid(creator.parse().unwrap())
             .call_id(log.call_id.clone().unwrap())
             .from_me(outgoing)
-            .timestamp(chrono::DateTime::from_timestamp_millis(revision).unwrap())
+            .timestamp(whatsapp_rust::Timestamp::from_millis(revision).unwrap())
             .record(Box::new(log))
             .from_full_sync(false)
             .build(),
@@ -100,7 +100,7 @@ async fn synced_calls_update_one_row_preserve_messages_and_never_send_message_re
     let missed = Event::MissedCall(whatsapp_rust::wacore::types::call::MissedCall::new(
         PN.parse().unwrap(),
         "same-call".into(),
-        chrono::DateTime::from_timestamp(1_700_000_100, 0).unwrap(),
+        whatsapp_rust::Timestamp::from_secs(1_700_000_100).unwrap(),
         whatsapp_rust::wacore::types::call::MissedReason::Remote,
     ));
     let provisional = calls::signal(&missed).unwrap();

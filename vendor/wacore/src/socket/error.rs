@@ -2,17 +2,34 @@ use crate::handshake::NoiseError;
 use thiserror::Error;
 use wacore_binary::error::BinaryError;
 
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum SocketError {
     #[error("socket is closed")]
     SocketClosed,
-    #[error("I/O error")]
+    #[error("I/O error: {}", crate::diagnostics::ErrorSummary(.0))]
     Io(#[from] std::io::Error),
-    #[error("noise cipher operation failed")]
+    #[error("noise cipher operation failed: {0}")]
     Cipher(#[from] NoiseError),
-    #[error("binary protocol marshalling failed")]
+    #[error("binary protocol marshalling failed: {}", crate::diagnostics::ErrorSummary(.0))]
     Marshal(#[source] BinaryError),
+}
+
+impl std::fmt::Debug for SocketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SocketClosed => f.write_str("SocketClosed"),
+            Self::Io(e) => f
+                .debug_tuple("Io")
+                .field(&crate::diagnostics::ErrorSummary(e))
+                .finish(),
+            Self::Cipher(e) => f.debug_tuple("Cipher").field(e).finish(),
+            Self::Marshal(e) => f
+                .debug_tuple("Marshal")
+                .field(&crate::diagnostics::ErrorSummary(e))
+                .finish(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, SocketError>;
@@ -33,6 +50,8 @@ pub enum EncryptSendErrorKind {
     Join,
     #[error("sender channel closed")]
     ChannelClosed,
+    #[error("frame cancelled before encryption")]
+    Cancelled,
     /// A previous frame failed at the transport, so this connection's write
     /// keystream can no longer be extended safely. See
     /// [`EncryptSendError::poisoned`].
@@ -40,49 +59,100 @@ pub enum EncryptSendErrorKind {
     Poisoned,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{kind}")]
 #[non_exhaustive]
 pub struct EncryptSendError {
-    pub kind: EncryptSendErrorKind,
-    #[source]
-    pub source: anyhow::Error,
+    // Keep successful send futures small; details are allocated only on failure.
+    inner: Box<EncryptSendErrorDetails>,
+}
+
+struct EncryptSendErrorDetails {
+    kind: EncryptSendErrorKind,
+    source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 impl EncryptSendError {
-    pub fn crypto(source: impl Into<anyhow::Error>) -> Self {
+    /// The layer or sender state that prevented sending.
+    pub fn kind(&self) -> &EncryptSendErrorKind {
+        &self.inner.kind
+    }
+
+    /// The original cause, including any transport adapter error.
+    pub fn cause(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self.inner.source.as_ref()
+    }
+}
+
+impl std::fmt::Display for EncryptSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}",
+            self.kind(),
+            crate::diagnostics::ErrorSummary(self.cause())
+        )
+    }
+}
+
+impl std::error::Error for EncryptSendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause())
+    }
+}
+
+impl std::fmt::Debug for EncryptSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptSendError")
+            .field("kind", self.kind())
+            .field("source", &crate::diagnostics::ErrorSummary(self.cause()))
+            .finish()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SenderStateError {
+    #[error("sender task channel closed unexpectedly")]
+    ChannelClosed,
+    #[error("frame no longer eligible for publication")]
+    Cancelled,
+    #[error("noise sender disabled after a transport failure; reconnect to rekey")]
+    Poisoned,
+}
+
+impl EncryptSendError {
+    fn new(kind: EncryptSendErrorKind, source: Box<dyn std::error::Error + Send + Sync>) -> Self {
         Self {
-            kind: EncryptSendErrorKind::Crypto,
-            source: source.into(),
+            inner: Box::new(EncryptSendErrorDetails { kind, source }),
         }
     }
 
-    pub fn framing(source: impl Into<anyhow::Error>) -> Self {
-        Self {
-            kind: EncryptSendErrorKind::Framing,
-            source: source.into(),
-        }
+    pub fn crypto(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::new(EncryptSendErrorKind::Crypto, source.into())
     }
 
-    pub fn transport(source: impl Into<anyhow::Error>) -> Self {
-        Self {
-            kind: EncryptSendErrorKind::Transport,
-            source: source.into(),
-        }
+    pub fn framing(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::new(EncryptSendErrorKind::Framing, source.into())
     }
 
-    pub fn join(source: impl Into<anyhow::Error>) -> Self {
-        Self {
-            kind: EncryptSendErrorKind::Join,
-            source: source.into(),
-        }
+    pub fn transport(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::new(EncryptSendErrorKind::Transport, source.into())
+    }
+
+    pub fn join(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::new(EncryptSendErrorKind::Join, source.into())
     }
 
     pub fn channel_closed() -> Self {
-        Self {
-            kind: EncryptSendErrorKind::ChannelClosed,
-            source: anyhow::anyhow!("sender task channel closed unexpectedly"),
-        }
+        Self::new(
+            EncryptSendErrorKind::ChannelClosed,
+            Box::new(SenderStateError::ChannelClosed),
+        )
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self::new(
+            EncryptSendErrorKind::Cancelled,
+            Box::new(SenderStateError::Cancelled),
+        )
     }
 
     /// A transport write failed earlier on this connection, so the peer's view
@@ -93,12 +163,10 @@ impl EncryptSendError {
     /// plaintexts). The only safe recovery is a new connection with fresh
     /// handshake keys, so the sender refuses every later frame instead.
     pub fn poisoned() -> Self {
-        Self {
-            kind: EncryptSendErrorKind::Poisoned,
-            source: anyhow::anyhow!(
-                "noise sender disabled after a transport failure; reconnect to rekey"
-            ),
-        }
+        Self::new(
+            EncryptSendErrorKind::Poisoned,
+            Box::new(SenderStateError::Poisoned),
+        )
     }
 
     /// The transport is gone (broken pipe, closed connection, channel dropped)
@@ -106,7 +174,7 @@ impl EncryptSendError {
     /// the same way: stop retrying on this connection and reconnect.
     pub fn is_transport_unavailable(&self) -> bool {
         matches!(
-            self.kind,
+            self.kind(),
             EncryptSendErrorKind::Transport
                 | EncryptSendErrorKind::ChannelClosed
                 | EncryptSendErrorKind::Poisoned
@@ -140,12 +208,17 @@ mod tests {
     #[test]
     fn crypto_preserves_the_noise_error_type() {
         let err = EncryptSendError::crypto(NoiseError::Encrypt(CryptoProviderError::BackendFailed));
-        assert!(matches!(err.kind, EncryptSendErrorKind::Crypto));
+        assert!(matches!(err.kind(), EncryptSendErrorKind::Crypto));
         let src = std::error::Error::source(&err).expect("source preserved");
         let ne = src
             .downcast_ref::<NoiseError>()
             .expect("downcasts to NoiseError");
         assert!(matches!(ne, NoiseError::Encrypt(_)));
+    }
+
+    #[test]
+    fn send_error_is_one_pointer() {
+        assert_eq!(size_of::<EncryptSendError>(), size_of::<usize>());
     }
 
     #[test]

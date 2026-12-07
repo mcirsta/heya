@@ -395,35 +395,65 @@ impl crate::stats::HeapSize for GroupRoutingInfo {
 
 /// Opaque RAII holder for the per-device pairwise session locks a
 /// [`SendContextResolver`] acquires around the group SKDM fan-out. Wacore holds it
-/// across the fan-out and drops it to release; the concrete guard type lives in the
+/// across the fan-out. Clones share ownership, so locks release only after the
+/// last running chunk drops its guard, including after cancellation. The concrete guard type lives in the
 /// platform crate, since the per-address lock cache is not part of the portable core.
 #[must_use = "the session locks release the moment this guard is dropped"]
+#[derive(Clone)]
 pub struct SessionLockGuard(
     // Held purely for its `Drop` (releases the locks); never read.
-    #[allow(dead_code)] Option<Box<dyn crate::sync_marker::MaybeSendSync>>,
+    #[allow(dead_code)] Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
 );
 
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SendContextError {
+    #[error("{0}")]
+    Server(#[from] crate::request::ServerErrorCode),
+    #[error("{0}")]
+    Host(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl SendContextError {
+    pub fn host(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Host(Box::new(error))
+    }
+
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Host(error)
+    }
+
+    pub fn server_error(&self) -> Option<&crate::request::ServerErrorCode> {
+        crate::request::ServerErrorCode::find(self)
+    }
+}
+
 impl SessionLockGuard {
-    /// No locks held — the default resolver behavior (tests/benches don't race).
+    /// No locks held. Only use when the caller serializes pairwise session access.
     pub fn none() -> Self {
         Self(None)
     }
 
     /// Hold `guards` until this value is dropped.
     pub fn hold(guards: Box<dyn crate::sync_marker::MaybeSendSync>) -> Self {
-        Self(Some(guards))
+        Self(Some(guards.into()))
     }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait SendContextResolver: crate::sync_marker::MaybeSendSync {
-    async fn resolve_devices(&self, jids: &[Jid]) -> Result<Vec<Jid>, anyhow::Error>;
+    /// Default preserves companion identity requirements for existing hosts.
+    fn sender_identity_role(&self) -> crate::send::SenderIdentityRole {
+        crate::send::SenderIdentityRole::Companion
+    }
+
+    async fn resolve_devices(&self, jids: &[Jid]) -> Result<Vec<Jid>, SendContextError>;
 
     async fn fetch_prekeys(
         &self,
         jids: &[Jid],
-    ) -> Result<HashMap<Jid, PreKeyBundle>, anyhow::Error>;
+    ) -> Result<HashMap<Jid, PreKeyBundle>, SendContextError>;
 
     /// Returns the bundles alongside the devices the server rejected by name,
     /// so a per-device rejection is not flattened into "no bundle" before the
@@ -431,12 +461,22 @@ pub trait SendContextResolver: crate::sync_marker::MaybeSendSync {
     async fn fetch_prekeys_for_identity_check(
         &self,
         jids: &[Jid],
-    ) -> Result<crate::prekeys::PreKeyFetchOutcome, anyhow::Error>;
+    ) -> Result<crate::prekeys::PreKeyFetchOutcome, SendContextError>;
+
+    /// Recheck a fetched bundle's certificate anchor before installation.
+    /// Hosts serialize this check and installation with account-key rotation.
+    async fn validate_prekey_account_identity(
+        &self,
+        _jid: &Jid,
+        _bundle: &PreKeyBundle,
+    ) -> Result<(), SendContextError> {
+        Ok(())
+    }
 
     async fn resolve_group_routing_info(
         &self,
         jid: &Jid,
-    ) -> Result<Arc<GroupRoutingInfo>, anyhow::Error>;
+    ) -> Result<Arc<GroupRoutingInfo>, SendContextError>;
 
     /// Get the LID (Linked ID) for a phone number, if known.
     /// This is used to find existing sessions that were established under a LID address
@@ -459,6 +499,17 @@ pub trait SendContextResolver: crate::sync_marker::MaybeSendSync {
         let _ = jid;
     }
 
+    /// Identity-change notification including exact public keys when the store
+    /// supplies them. Older resolvers retain their existing callback behavior.
+    fn on_local_identity_change_with_keys(
+        &self,
+        jid: &Jid,
+        change: crate::libsignal::protocol::IdentityChange,
+    ) {
+        let _ = change;
+        self.on_local_identity_change(jid);
+    }
+
     /// Notify that `count` devices were dropped from this send's recipient set
     /// for `reason`, so the drop lands on a counter instead of only in a log.
     ///
@@ -473,17 +524,38 @@ pub trait SendContextResolver: crate::sync_marker::MaybeSendSync {
     /// in the same deadlock-free order the DM send path uses, so a group send and a
     /// concurrent DM (or another group send) sharing a device can't advance that
     /// device's pairwise ratchet at once and drop a chain step. The `sender_key_lock`
-    /// only serializes the sender-key chain, not these pairwise sessions. Default:
-    /// no-op — tests and benches don't race concurrent sends.
-    async fn lock_device_sessions(&self, device_jids: &[Jid]) -> SessionLockGuard {
-        let _ = device_jids;
-        SessionLockGuard::none()
-    }
+    /// only serializes the sender-key chain, not these pairwise sessions.
+    ///
+    /// Use the same canonical addresses and lock set as direct sends, deduplicate
+    /// targets, and acquire them in a stable order. The returned guard must own
+    /// the locks until dropped, including when the send is cancelled. Returning
+    /// [`SessionLockGuard::none`] requires caller-enforced serialization of all
+    /// overlapping pairwise session operations.
+    async fn lock_device_sessions(&self, device_jids: &[Jid]) -> SessionLockGuard;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_send_releases_its_owned_session_locks() {
+        use futures::FutureExt;
+
+        let lock = Arc::new(async_lock::Mutex::new(()));
+        let owned_lock = lock.clone();
+        let mut send = Box::pin(async move {
+            let _guard = SessionLockGuard::hold(Box::new(owned_lock.lock_arc().await));
+            std::future::pending::<()>().await;
+        });
+        assert!(send.as_mut().now_or_never().is_none());
+        assert!(lock.try_lock().is_none(), "overlapping sends must wait");
+        drop(send);
+        assert!(
+            lock.try_lock().is_some(),
+            "cancellation must release the lock"
+        );
+    }
 
     fn pn(user: &str) -> Jid {
         Jid::pn(user)

@@ -5,7 +5,7 @@ use crate::{
     phone_history::{self, Anchor, Failure, Source},
 };
 use tokio::sync::mpsc;
-use whatsapp_rust::{prelude::MessageBuilderExt, waproto::buffa::MessageField};
+use whatsapp_rust::{prelude::MessageBuilderExt, waproto::protobuf::MessageField};
 struct Fake(mpsc::UnboundedSender<Anchor>);
 #[async_trait::async_trait]
 impl Source for Fake {

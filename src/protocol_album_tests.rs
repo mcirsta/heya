@@ -1,7 +1,7 @@
 //! Synthetic album headers, individual media and independent revokes.
 use super::*;
 use crate::archive::tests::{KEY, PN, fixture};
-use whatsapp_rust::{prelude::MessageBuilderExt, waproto::buffa::MessageField};
+use whatsapp_rust::{prelude::MessageBuilderExt, waproto::protobuf::MessageField};
 
 const GROUP: &str = "15550000001-123456789@g.us";
 const CAPTION: &str = "Synthetic album caption 👩🏽‍💻\nSecond line";

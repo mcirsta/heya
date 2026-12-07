@@ -637,7 +637,7 @@ mod tests {
             .observe(&SdkEvent::CallEndedElsewhere(CallEndedElsewhere::new(
                 "15550001111@s.whatsapp.net".parse().unwrap(),
                 "audio".into(),
-                chrono::Utc::now(),
+                whatsapp_rust::time::now_utc(),
                 ElsewhereOutcome::Accepted,
             )))
             .await;

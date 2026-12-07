@@ -129,8 +129,13 @@ delivery receipts, and receipts that precede their message or its alias.
 
 Receipts lost by an earlier build can only be repaired by the full app-state
 snapshot. On 5 December that snapshot was incomplete 181 times in three hours;
-its cause is unknown, because the log did not name it. It does now. These checks
-do not establish recovery on a real account.
+the log did not name a cause. The next build did: the server's snapshot failed
+its integrity check every time. Why is unknown, and the fault may be in the
+protocol library rather than in the snapshot. The library in use then also could
+not read the phone's compressed replies, and Heya's repeated snapshot requests
+would have discarded a copy recovered from the phone. Both are changed; see
+[architecture](architecture.md). These checks do not establish recovery on a
+real account.
 
 ### Observing and publishing reads
 

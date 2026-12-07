@@ -9,6 +9,19 @@ impl Client {
     }
 
     pub async fn fetch_props(&self) -> Result<(), crate::request::IqError> {
+        let _fetch = self.ab_props.lock_fetch().await;
+        self.fetch_props_inner().await
+    }
+
+    pub(crate) async fn fetch_initial_props(&self) -> Result<(), crate::request::IqError> {
+        let _fetch = self.ab_props.lock_fetch().await;
+        if self.ab_props.is_seeded() {
+            return Ok(());
+        }
+        self.fetch_props_inner().await
+    }
+
+    async fn fetch_props_inner(&self) -> Result<(), crate::request::IqError> {
         use wacore::iq::props::PropsSpec;
         use wacore::store::commands::DeviceCommand;
 
@@ -171,7 +184,8 @@ impl Client {
                     .into(),
             ));
         }
-        let msg = build_ephemeral_setting_message(duration, wacore::time::now_secs_u64() as i64);
+        let msg =
+            build_ephemeral_setting_message(duration, self.runtime.wall_time_secs_u64() as i64);
         self.send_message(chat, msg).await
     }
 
@@ -233,12 +247,12 @@ fn build_ephemeral_setting_message(duration: u32, now_secs: i64) -> waproto::wha
     use waproto::whatsapp as wa;
     {
         let mut proto_ = wa::Message::default();
-        proto_.protocol_message = buffa::MessageField::some({
+        proto_.protocol_message = waproto::protobuf::MessageField::some({
             let mut proto_ = wa::message::ProtocolMessage::default();
             proto_.r#type = Some(wa::message::protocol_message::Type::EphemeralSetting);
             proto_.ephemeral_expiration = Some(duration);
             proto_.ephemeral_setting_timestamp = Some(now_secs);
-            proto_.disappearing_mode = buffa::MessageField::some({
+            proto_.disappearing_mode = waproto::protobuf::MessageField::some({
                 let mut proto = wa::DisappearingMode::default();
                 proto.initiator = Some(wa::disappearing_mode::Initiator::ChangedInChat);
                 proto.trigger = Some(wa::disappearing_mode::Trigger::Unknown);

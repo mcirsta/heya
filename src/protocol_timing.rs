@@ -9,6 +9,7 @@ use whatsapp_rust::{
     async_channel::Receiver,
     transport::{Transport, TransportEvent, TransportFactory},
     types::events::OfflineSyncPreview,
+    wacore::net::TransportError,
 };
 
 // The SDK refetches the app version when its stamp is older than this.
@@ -199,7 +200,7 @@ impl Drop for Dial<'_> {
 impl<F: TransportFactory> TransportFactory for TimedDials<F> {
     async fn create_transport(
         &self,
-    ) -> Result<(Arc<dyn Transport>, Receiver<TransportEvent>), anyhow::Error> {
+    ) -> Result<(Arc<dyn Transport>, Receiver<TransportEvent>), TransportError> {
         let mut dial = Dial(&self.1, Instant::now(), false);
         let result = self.0.create_transport().await;
         dial.2 = result.is_ok();
@@ -237,7 +238,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for Socket {
-        async fn send(&self, _: whatsapp_rust::bytes::Bytes) -> Result<(), anyhow::Error> {
+        async fn send(&self, _: whatsapp_rust::bytes::Bytes) -> Result<(), TransportError> {
             Ok(())
         }
         async fn disconnect(&self) {}
@@ -250,9 +251,9 @@ mod tests {
     impl TransportFactory for Dialer {
         async fn create_transport(
             &self,
-        ) -> Result<(Arc<dyn Transport>, Receiver<TransportEvent>), anyhow::Error> {
+        ) -> Result<(Arc<dyn Transport>, Receiver<TransportEvent>), TransportError> {
             match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => Err(anyhow::anyhow!("refused")),
+                0 => Err("refused".into()),
                 1 => std::future::pending().await,
                 _ => {
                     tokio::time::sleep(Duration::from_millis(30)).await;

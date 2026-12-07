@@ -4,7 +4,7 @@ use crate::{
     protocol_business::{self, tests::template},
     storage::{prepare_at, tests::MemoryVault},
 };
-use whatsapp_rust::{prelude::MessageBuilderExt, waproto::buffa::MessageField};
+use whatsapp_rust::{prelude::MessageBuilderExt, waproto::protobuf::MessageField};
 
 #[tokio::test]
 async fn live_and_history_share_business_text_and_bounded_sidebar_summary() {

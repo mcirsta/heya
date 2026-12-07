@@ -34,7 +34,7 @@ pub fn signal(event: &Event) -> Option<Record> {
         _ => return None,
     };
     let mut log = wa::CallLogRecord::default();
-    log.start_time = Some(stamp.timestamp());
+    log.start_time = Some(stamp.as_secs());
     log.call_result = Some(outcome);
     record(&log, from, id, false, &[], -1)
 }
@@ -182,7 +182,7 @@ pub async fn save(archive: &Archive, calls: Vec<CallLogSync>) -> archive::Result
                         &c.call_id,
                         c.from_me,
                         &own,
-                        c.timestamp.timestamp_millis(),
+                        c.timestamp.as_millis(),
                     )
                 })
                 .collect(),

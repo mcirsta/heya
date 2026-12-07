@@ -1,7 +1,7 @@
 //! Synthetic sticker envelopes only; no account media or network requests.
 use super::*;
 use crate::archive::tests::{PN, fixture};
-use whatsapp_rust::waproto::buffa::MessageField;
+use whatsapp_rust::waproto::protobuf::MessageField;
 
 fn sticker() -> wa::Message {
     let mut message = wa::Message::default();

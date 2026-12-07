@@ -6,7 +6,7 @@ use crate::{
 };
 use whatsapp_rust::{
     prelude::{MessageBuilderExt, MessageExt, wa},
-    waproto::{buffa::MessageField, codec},
+    waproto::{codec, protobuf::MessageField},
 };
 
 pub fn quote(message: &mut wa::Message, source: Option<&Source>, owner: &str) -> Result<()> {

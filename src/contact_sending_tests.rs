@@ -67,7 +67,7 @@ fn single_and_bundle_envelopes_round_trip_vcards_and_quotes_without_importing_ex
     }
     let mut private = wa::Message::default();
     private.view_once_message.get_or_insert_default().message =
-        whatsapp_rust::waproto::buffa::MessageField::some(wa::Message::text("private"));
+        whatsapp_rust::waproto::protobuf::MessageField::some(wa::Message::text("private"));
     let mut reply = reply;
     reply.raw = codec::message_to_vec(&private);
     assert!(crate::protocol_contacts::prepare(&contacts, Some(&reply), PN).is_err());

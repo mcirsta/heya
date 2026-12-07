@@ -7,7 +7,7 @@
 //! drives the Tokio driver task, a wasm `spawn_local` task, or any other runtime without coupling
 //! the portable core to a specific executor.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::mem::{size_of, size_of_val};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ use crate::voip_control::control::{GroupControl, VideoControl};
 use crate::voip_control::control::VideoControlSender;
 use crate::voip_control::group::{GroupCallState, GroupStateApply, group_device_is_local};
 use crate::voip_control::resident_session::{NoMediaBackend, video_control_to_command};
-use crate::voip_control::{CallPhase, CallSession};
+use crate::voip_control::{CallPhase, CallSession, VideoTeardownHook};
 use crate::voip_control::{MediaCommand, MediaSessionKey, VoipMediaBackend, VoipMediaSession};
 use wacore_binary::Jid;
 
@@ -52,6 +52,8 @@ pub(crate) use crate::voip_control::control::{
 /// of `<preaccept>`s can make this call allocate.
 const PEER_CAPABILITY_DEVICE_CAP: usize = 8;
 const MAX_RINGING_GROUP_CALLS: usize = 64;
+const MAX_RINGING_CALLS: usize = 256;
+const MAX_RINGING_CALL_ID_BYTES: usize = 64 * 1024;
 const MAX_RINGING_GROUP_CALL_BYTES: usize = 1024 * 1024;
 
 /// Identifies one peer video-upgrade request within one call generation.
@@ -138,6 +140,7 @@ impl Drop for EndedNotify {
 
 struct CallEntry {
     session: CallSession,
+    direct_media_connected: bool,
     /// The media plane, behind the neutral seam. It owns the driver command mailboxes (recv-rekey,
     /// video-control, group-control) and the epoch retained before media attaches; the registry
     /// reaches media only through [`VoipMediaSession`]. Present from registration, before the
@@ -156,12 +159,12 @@ struct CallEntry {
     group_warp_mi_tag_len: Option<usize>,
     /// Fully release the local video endpoints. Stored here so refusal and terminal paths share the
     /// same teardown without keeping codec resources alive through lingering handles.
-    video_teardown: Option<Box<dyn Fn() + Send + Sync>>,
+    video_teardown: Option<VideoTeardownHook>,
     /// Prevents concurrent video transitions from overtaking each other while an ack is in flight.
     event_publication_reserved: Arc<AtomicBool>,
     /// Mirrors WA's stream mutex for user actions, peer signaling, and timeout callbacks.
     video_transition_lock: Arc<AsyncMutex<()>>,
-    /// Serializes participant controls and waiting-room state through their typed ACK.
+    /// Serializes direct answers, participant controls and waiting-room state through their ACK.
     group_transition_lock: Arc<AsyncMutex<()>>,
     /// Wakes a pending call-link media builder on admission, replacement, or terminal teardown.
     group_update_event: Arc<event_listener::Event>,
@@ -610,7 +613,7 @@ pub struct CallRegistry {
     /// `_ringingCalls`: it is the ONLY signal that distinguishes a genuine missed call (a `<terminate>`
     /// for an offer still ringing) from a `<terminate>` for an answered or outgoing call. Active-call
     /// absence cannot tell them apart, since an answered call leaves the map on teardown too.
-    ringing: Mutex<HashSet<String>>,
+    ringing: Mutex<HashMap<String, u64>>,
 }
 
 impl Default for CallRegistry {
@@ -621,7 +624,7 @@ impl Default for CallRegistry {
             backend: std::sync::OnceLock::new(),
             pending_initial_group_controls: Mutex::new(VecDeque::new()),
             registration_event: Arc::new(event_listener::Event::new()),
-            ringing: Mutex::new(HashSet::new()),
+            ringing: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -681,7 +684,7 @@ impl CallRegistry {
     }
 
     /// The ringing-offer set. Poison policy as in [`active_calls`](Self::active_calls).
-    fn ringing_calls(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn ringing_calls(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
         self.ringing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -695,7 +698,7 @@ impl CallRegistry {
     }
 
     fn ringing_group_update_fits(
-        ringing: &HashSet<String>,
+        ringing: &HashMap<String, u64>,
         map: &HashMap<String, CallEntry>,
         call_id: &str,
         entry: &CallEntry,
@@ -704,7 +707,7 @@ impl CallRegistry {
     ) -> bool {
         use crate::stats::HeapSize;
 
-        if !ringing.contains(call_id)
+        if !ringing.contains_key(call_id)
             || !entry.is_group_call
             || entry.session.phase() != CallPhase::Ringing
         {
@@ -725,7 +728,7 @@ impl CallRegistry {
         let ringing_group_bytes = map
             .iter()
             .filter(|(candidate_call_id, candidate)| {
-                ringing.contains(*candidate_call_id)
+                ringing.contains_key(*candidate_call_id)
                     && candidate.is_group_call
                     && candidate.session.phase() == CallPhase::Ringing
             })
@@ -740,6 +743,13 @@ impl CallRegistry {
 
     /// Snapshot active registry retention without cloning call state or exposing identifiers.
     pub fn memory_stats(&self) -> crate::stats::CollectionStats {
+        self.memory_stats_with_now(crate::time::Instant::now)
+    }
+
+    pub fn memory_stats_with_now(
+        &self,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> crate::stats::CollectionStats {
         use crate::stats::HeapSize;
 
         let (active_entries, active_bytes) = {
@@ -752,7 +762,7 @@ impl CallRegistry {
         };
         let (pending_entries, pending_bytes) = {
             let mut pending = self.pending_controls();
-            let now = crate::time::Instant::now();
+            let now = now();
             pending.retain(|queued| queued.expires_at > now);
             let bytes = pending
                 .iter()
@@ -763,8 +773,8 @@ impl CallRegistry {
         let (ringing_entries, ringing_bytes) = {
             let ringing = self.ringing_calls();
             let bytes = ringing
-                .iter()
-                .map(|call_id| size_of::<String>() + call_id.heap_bytes())
+                .keys()
+                .map(|call_id| size_of::<(String, u64)>() + call_id.heap_bytes())
                 .sum::<usize>();
             (ringing.len(), bytes)
         };
@@ -787,6 +797,14 @@ impl CallRegistry {
     /// The pending lock is acquired before checking the active map. The offer path inserts first
     /// and drains second, so either ordering leaves the control with exactly one consumer.
     pub fn buffer_initial_group_control(&self, call: IncomingCall) -> bool {
+        self.buffer_initial_group_control_with_now(call, crate::time::Instant::now)
+    }
+
+    pub fn buffer_initial_group_control_with_now(
+        &self,
+        call: IncomingCall,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> bool {
         if !matches!(
             call.action,
             CallAction::GroupUpdate { .. } | CallAction::EncRekey { .. }
@@ -797,7 +815,7 @@ impl CallRegistry {
         }
 
         let mut pending = self.pending_controls();
-        let now = crate::time::Instant::now();
+        let now = now();
         pending.retain(|queued| queued.expires_at > now);
         if self.active_calls().contains_key(call.action.call_id()) {
             return false;
@@ -881,9 +899,18 @@ impl CallRegistry {
         call_id: &str,
         call_creator: &Jid,
     ) -> Vec<IncomingCall> {
+        self.take_initial_group_controls_with_now(call_id, call_creator, crate::time::Instant::now)
+    }
+
+    pub fn take_initial_group_controls_with_now(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> Vec<IncomingCall> {
         let creator = call_creator.to_non_ad();
         let mut pending = self.pending_controls();
-        let now = crate::time::Instant::now();
+        let now = now();
         pending.retain(|queued| queued.expires_at > now);
         let mut retained = VecDeque::with_capacity(pending.len());
         let mut matched = Vec::new();
@@ -929,7 +956,7 @@ impl CallRegistry {
 
     /// Atomically apply a newer authoritative group snapshot to an active call.
     pub fn apply_group_update(&self, update: GroupCallUpdate) -> GroupStateApply {
-        self.apply_group_update_inner(update, None).0
+        self.apply_group_update_inner(update, None, false).0
     }
 
     /// Apply a group snapshot only while `generation` still owns this call-id.
@@ -938,7 +965,43 @@ impl CallRegistry {
         update: GroupCallUpdate,
         generation: u64,
     ) -> GroupStateApply {
-        self.apply_group_update_inner(update, Some(generation)).0
+        self.apply_group_update_inner(update, Some(generation), false)
+            .0
+    }
+
+    /// Admit the partial snapshot an initial `offer` ack carries, only while `generation` still owns
+    /// this call-id.
+    ///
+    /// The ack states the roster the service accepted before any roster transaction exists, so it
+    /// is admitted where a roster the service has already ordered would be rejected. Bounded to a
+    /// call that holds no snapshot yet: every later snapshot goes through the strict path.
+    pub fn apply_initial_offer_ack_if_current(
+        &self,
+        update: GroupCallUpdate,
+        generation: u64,
+    ) -> GroupStateApply {
+        self.apply_group_update_inner(update, Some(generation), true)
+            .0
+    }
+
+    /// Take the rekey request an initial `offer` ack left outstanding for this call generation.
+    ///
+    /// A transaction-zero ack cannot carry a fan-out, so its request is parked when the ack is
+    /// admitted and answered by the first fresh ordered roster on the update path. Consumed
+    /// exactly once, and only while `generation` still owns the call-id: a superseded or
+    /// removed generation hands nothing out.
+    pub fn take_group_rekey_request_if_current(&self, call_id: &str, generation: u64) -> bool {
+        let mut map = self.active_calls();
+        let Some(entry) = map
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return false;
+        };
+        let Some(group) = entry.group.as_mut() else {
+            return false;
+        };
+        group.take_owed_rekey()
     }
 
     /// Apply an update and return its exact committed roster only when the roster advances.
@@ -951,13 +1014,14 @@ impl CallRegistry {
         update: GroupCallUpdate,
         generation: u64,
     ) -> (GroupStateApply, Option<GroupCallUpdate>) {
-        self.apply_group_update_inner(update, Some(generation))
+        self.apply_group_update_inner(update, Some(generation), false)
     }
 
     fn apply_group_update_inner(
         &self,
         update: GroupCallUpdate,
         generation: Option<u64>,
+        initial_offer_ack: bool,
     ) -> (GroupStateApply, Option<GroupCallUpdate>) {
         if crate::voip_control::group::validate_group_relay_update(&update).is_err() {
             return (GroupStateApply::InvalidSnapshot, None);
@@ -998,7 +1062,11 @@ impl CallRegistry {
                 )
             });
             let previous_transaction = preview.snapshot().map(|snapshot| snapshot.transaction_id);
-            let applied = preview.apply_update(update);
+            let applied = if initial_offer_ack {
+                preview.apply_initial_offer_ack(update)
+            } else {
+                preview.apply_update(update)
+            };
             // Relay-only adoption cannot authorize membership from its obsolete carrying roster.
             let local_member = preview.snapshot().is_some_and(|committed| {
                 entry
@@ -1623,15 +1691,18 @@ impl CallRegistry {
                     .cloned();
                 entry.video = VideoNegotiation::new(session.is_video);
                 entry.adopt_session(session);
-                ringing.insert(call_id);
+                ringing.insert(call_id, entry.generation);
                 entry.generation
             } else {
+                if !Self::ringing_admits(&ringing, &call_id) {
+                    return Err(GroupStateApply::InvalidSnapshot);
+                }
                 // Only a brand-new registration is charged against the aggregate, so the walk over
                 // every ringing group call belongs here rather than ahead of the update branch.
                 let (ringing_group_entries, ringing_group_bytes) = map
                     .iter()
                     .filter(|(call_id, entry)| {
-                        ringing.contains(*call_id)
+                        ringing.contains_key(*call_id)
                             && entry.is_group_call
                             && entry.session.phase() == CallPhase::Ringing
                     })
@@ -1649,7 +1720,7 @@ impl CallRegistry {
                 {
                     return Err(GroupStateApply::InvalidSnapshot);
                 }
-                ringing.insert(call_id.clone());
+                ringing.insert(call_id.clone(), generation);
                 map.insert(call_id, entry);
                 generation
             }
@@ -1691,6 +1762,29 @@ impl CallRegistry {
         drop(prev);
         self.registration_event.notify(usize::MAX);
         generation
+    }
+
+    /// Register a direct answer only while its dispatched offer still owns the ringing token.
+    pub fn insert_direct_for_offer(&self, session: CallSession, token: u64) -> Option<u64> {
+        let generation = {
+            let mut ringing = self.ringing_calls();
+            if ringing.get(&session.call_id).copied() != Some(token) {
+                return None;
+            }
+            let mut map = self.active_calls();
+            if map.contains_key(&session.call_id) {
+                return None;
+            }
+            let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+            ringing.remove(&session.call_id);
+            map.insert(
+                session.call_id.clone(),
+                Self::new_entry(&self.backend(), session, generation, false, false),
+            );
+            generation
+        };
+        self.registration_event.notify(usize::MAX);
+        Some(generation)
     }
 
     /// Accept exactly the ringing generation observed before the signaling await.
@@ -1757,6 +1851,7 @@ impl CallRegistry {
         });
         let announced = session.peer_video_orientation.clone();
         let mut entry = CallEntry {
+            direct_media_connected: false,
             // A fresh call starts upright; the app announces a rotation when it
             // has one, and it then outlives every negotiation rebuild.
             self_video_orientation: 0,
@@ -2160,7 +2255,7 @@ impl CallRegistry {
         generation: u64,
         event_tx: async_channel::Sender<CallEvent>,
         video_ctl_tx: VideoControlSender,
-        video_teardown: Box<dyn Fn() + Send + Sync>,
+        video_teardown: VideoTeardownHook,
     ) {
         if let Some(entry) = self.active_calls().get_mut(call_id)
             && entry.generation == generation
@@ -2397,7 +2492,7 @@ impl CallRegistry {
         &self,
         call_id: &str,
         generation: u64,
-        video_teardown: Box<dyn Fn() + Send + Sync>,
+        video_teardown: VideoTeardownHook,
     ) -> bool {
         let mut map = self.active_calls();
         let Some(entry) = map
@@ -3053,6 +3148,61 @@ impl CallRegistry {
         }
     }
 
+    /// Commit a verified direct outgoing answer against its original generation. Identities must
+    /// already be canonicalized using the client's trusted PN/LID mapping. The captured media
+    /// belongs to this generation, so a replacement racing delivery never receives these keys.
+    /// Competing answers wait for the backend's verdict: refusal leaves the next answer eligible.
+    pub async fn accept_direct_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        creator: &Jid,
+        device: Jid,
+        answer: crate::voip_control::control::PeerAnswer,
+    ) -> bool {
+        if answer.answering_lid != device.to_string() {
+            return false;
+        }
+        let Some(transition) = self.group_transition_lock(call_id, generation) else {
+            return false;
+        };
+        let _transition = transition.lock().await;
+        let eligible = |entry: &CallEntry| {
+            entry.generation == generation
+                && !entry.is_group_call
+                && entry.session.phase() != CallPhase::Ended
+                && entry.session.direction == crate::voip_control::CallDirection::Outgoing
+                && entry.session.call_creator.to_non_ad() == creator.to_non_ad()
+                && entry.session.peer_jid.to_non_ad() == device.to_non_ad()
+                && entry.session.answering_device.is_none()
+        };
+        let media = {
+            let map = self.active_calls();
+            let Some(entry) = map.get(call_id).filter(|entry| eligible(entry)) else {
+                return false;
+            };
+            entry.media.clone()
+        };
+        // External implementations may read the registry here. Never call them under its mutex,
+        // or expose a provisional winner that would discard contenders if this submit refuses.
+        let delivered = media.is_some_and(|media| {
+            media.submit(MediaCommand::RekeyRecv {
+                answering_lid: answer.answering_lid,
+                audio_codec: answer.audio_codec,
+            })
+        });
+        if !delivered {
+            return false;
+        }
+        let mut map = self.active_calls();
+        let Some(entry) = map.get_mut(call_id).filter(|entry| eligible(entry)) else {
+            return false;
+        };
+        entry.session.answering_device = Some(device);
+        let _ = entry.session.transition_to(CallPhase::Connecting);
+        true
+    }
+
     /// Caller side: record the callee device that answered (the inbound `<accept>`'s `call.from`), so a
     /// later `<terminate>` can target it instead of the bare peer the offer rang. Set-once -- the first
     /// answerer wins, matching the rekey and WA Web's accepted-elsewhere handling. No-op if the call is
@@ -3108,6 +3258,48 @@ impl CallRegistry {
             .is_some_and(|entry| entry.session.transition_to(next))
     }
 
+    /// Commit accepted direct media readiness. A stale engine or a call promoted to a group
+    /// cannot activate a replacement or borrow a direct call's readiness.
+    pub fn direct_media_connected_if_current(&self, call_id: &str, generation: u64) -> bool {
+        self.active_calls()
+            .get_mut(call_id)
+            .filter(|entry| {
+                entry.generation == generation && !entry.is_group_call && !entry.is_call_link
+            })
+            .is_some_and(|entry| {
+                if !entry.session.transition_to(CallPhase::Active) {
+                    return false;
+                }
+                entry.direct_media_connected = true;
+                true
+            })
+    }
+
+    /// Whether this current direct generation has reached accepted media readiness.
+    /// This is retained state, independent of delivery into the public event queue.
+    pub fn media_connected_if_current(&self, call_id: &str, generation: u64) -> bool {
+        self.active_calls().get(call_id).is_some_and(|entry| {
+            entry.generation == generation
+                && !entry.is_group_call
+                && !entry.is_call_link
+                && !entry.session.is_ended()
+                && entry.direct_media_connected
+        })
+    }
+
+    /// A weak, generation-scoped callback for the neutral backend's opening context.
+    pub fn direct_media_connected_hook(
+        self: &Arc<Self>,
+        key: MediaSessionKey,
+    ) -> super::MediaConnectedHook {
+        let registry = Arc::downgrade(self);
+        Box::new(move || {
+            registry.upgrade().is_some_and(|registry| {
+                registry.direct_media_connected_if_current(&key.call_id, key.generation)
+            })
+        })
+    }
+
     /// Read a clone of a call's session snapshot.
     pub fn snapshot(&self, call_id: &str) -> Option<CallSession> {
         self.active_calls().get(call_id).map(|e| e.session.clone())
@@ -3144,14 +3336,64 @@ impl CallRegistry {
     /// Record an incoming offer as ringing (not yet answered) so a later `<terminate>` for it can be
     /// surfaced as a missed call. Idempotent; the flag is consumed by [`take_ringing`](Self::take_ringing)
     /// on answer or terminate. Do not call for an offline-queued offer: that one is already surfaced
-    /// as missed-offline and must not double-fire.
+    /// as missed-offline and must not double-fire. This compatibility helper is bounded best-effort:
+    /// a new marker is ignored at 256 retained calls or 64 KiB of call IDs. Production dispatchers
+    /// use [`admit_incoming_offer`](Self::admit_incoming_offer) and refuse an unadmitted offer.
     pub fn mark_incoming_ringing(&self, call_id: &str) {
-        self.ringing_calls().insert(call_id.to_string());
+        self.try_mark_incoming_ringing(call_id);
+    }
+
+    /// Admit an offer marker without allowing unsolicited call IDs to retain unbounded memory.
+    /// Duplicates remain admitted at capacity; a new ID never evicts an existing ringing call.
+    pub fn try_mark_incoming_ringing(&self, call_id: &str) -> bool {
+        self.admit_ringing(call_id, false).is_some()
+    }
+
+    /// Admit one offer attempt and return a token that an asynchronous handler can fence against.
+    /// A same-ID redelivery supersedes the previous attempt without consuming another slot.
+    pub fn admit_incoming_offer(&self, call_id: &str) -> Option<u64> {
+        self.admit_ringing(call_id, true)
+    }
+
+    fn admit_ringing(&self, call_id: &str, replace: bool) -> Option<u64> {
+        let mut ringing = self.ringing_calls();
+        if !replace && let Some(token) = ringing.get(call_id) {
+            return Some(*token);
+        }
+        if !Self::ringing_admits(&ringing, call_id) {
+            return None;
+        }
+        let token = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        ringing.insert(call_id.to_owned(), token);
+        Some(token)
+    }
+
+    fn ringing_admits(ringing: &HashMap<String, u64>, call_id: &str) -> bool {
+        ringing.contains_key(call_id)
+            || (ringing.len() < MAX_RINGING_CALLS
+                && call_id.len() <= MAX_RINGING_CALL_ID_BYTES
+                && ringing.keys().map(String::len).sum::<usize>()
+                    <= MAX_RINGING_CALL_ID_BYTES.saturating_sub(call_id.len()))
+    }
+
+    /// Whether this exact offer attempt still owns the ringing marker after an asynchronous wait.
+    pub fn is_current_ringing_offer(&self, call_id: &str, token: u64) -> bool {
+        self.ringing_calls().get(call_id).copied() == Some(token)
+    }
+
+    /// Cancel an asynchronous offer attempt without removing a newer same-ID redelivery.
+    pub fn take_current_ringing_offer(&self, call_id: &str, token: u64) -> bool {
+        let mut ringing = self.ringing_calls();
+        if ringing.get(call_id).copied() != Some(token) {
+            return false;
+        }
+        ringing.remove(call_id);
+        true
     }
 
     /// Whether a pending incoming-offer marker still exists for `call_id`.
     pub fn is_ringing(&self, call_id: &str) -> bool {
-        self.ringing_calls().contains(call_id)
+        self.ringing_calls().contains_key(call_id)
     }
 
     /// Consume the ringing flag for `call_id`, returning whether it was still ringing. True means a
@@ -3159,7 +3401,7 @@ impl CallRegistry {
     /// was answered, was outgoing, or was already resolved (so a duplicate `<terminate>` is ended,
     /// never a second missed). One-shot.
     pub fn take_ringing(&self, call_id: &str) -> bool {
-        self.ringing_calls().remove(call_id)
+        self.ringing_calls().remove(call_id).is_some()
     }
 
     /// Remove a call, aborting its media task. Returns true if it existed.
@@ -3822,6 +4064,7 @@ mod tests {
             pn: None,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![crate::types::group_call::GroupCallDevice {
                 jid: Jid::new("100001", Server::Lid).with_device(1),
                 platform: None,
@@ -3892,6 +4135,9 @@ mod tests {
         assert!(reg.transition("GROUP-CALL", CallPhase::Connecting));
         assert!(reg.take_ringing("GROUP-CALL"));
 
+        for index in 0..256 {
+            assert!(reg.try_mark_incoming_ringing(&format!("SATURATED-{index}")));
+        }
         assert_eq!(reg.insert_ringing_group_if_inactive(incoming()), Ok(None));
         assert_eq!(reg.generation_of("GROUP-CALL"), Some(generation));
         assert!(
@@ -4167,6 +4413,94 @@ mod tests {
         assert!(reg.remove_if_current("GROUP-CALL", generation));
     }
 
+    /// The partial snapshot an initial `offer` ack carries is admitted for the outgoing call it
+    /// answers, and only there: the ordinary path still requires both update-plane integers, a
+    /// superseded generation cannot admit it, and the ack's own snapshot is not admitted twice.
+    #[test]
+    fn a_partial_offer_ack_is_admitted_for_the_outgoing_call_it_answers() {
+        let reg = CallRegistry::new();
+        let generation = reg.insert_group(session("GROUP-CALL"));
+        let mut partial = group_update(0);
+        partial.connected_limit = 0;
+        assert_eq!(
+            partial.transaction_id, 0,
+            "the ack names no roster transaction yet"
+        );
+
+        assert_eq!(
+            reg.apply_group_update_if_current(partial.clone(), generation),
+            GroupStateApply::InvalidSnapshot,
+            "an ordered roster still states both update-plane integers"
+        );
+        assert_eq!(
+            reg.apply_initial_offer_ack_if_current(partial.clone(), generation + 1),
+            GroupStateApply::UnknownCall,
+            "a superseded generation cannot admit the ack"
+        );
+        assert_eq!(
+            reg.apply_initial_offer_ack_if_current(partial.clone(), generation),
+            GroupStateApply::Applied
+        );
+        assert_eq!(
+            reg.group_state("GROUP-CALL")
+                .and_then(|state| state.snapshot().map(|snapshot| snapshot.transaction_id)),
+            Some(0),
+            "the ack's roster is the call's snapshot until the service orders one"
+        );
+        assert_eq!(
+            reg.apply_initial_offer_ack_if_current(partial, generation),
+            GroupStateApply::Stale,
+            "the call already holds an ordered roster, so the partial ack is reported overtaken"
+        );
+        assert_eq!(
+            reg.apply_group_update_if_current(group_update(1), generation),
+            GroupStateApply::Applied,
+            "the first ordered roster still advances the call"
+        );
+    }
+
+    /// The ack's rekey request outlives the setup that could not answer it: parked only when
+    /// the ack is actually admitted, held against this generation alone, and handed out once so
+    /// the update path can answer it with the first ordered roster's real transaction.
+    #[test]
+    fn an_admitted_ack_parks_its_rekey_request_until_the_update_path_takes_it() {
+        let reg = CallRegistry::new();
+        let generation = reg.insert_group(session("GROUP-CALL"));
+        let mut partial = group_update(0);
+        partial.connected_limit = 0;
+        partial.rekey_requested = true;
+
+        assert_eq!(
+            reg.apply_initial_offer_ack_if_current(partial.clone(), generation),
+            GroupStateApply::Applied
+        );
+        assert!(
+            !reg.take_group_rekey_request_if_current("GROUP-CALL", generation + 1),
+            "a superseded generation holds nothing to take"
+        );
+        assert!(
+            reg.take_group_rekey_request_if_current("GROUP-CALL", generation),
+            "the admitted ack's request is available to the update path"
+        );
+        assert!(
+            !reg.take_group_rekey_request_if_current("GROUP-CALL", generation),
+            "and is consumed exactly once"
+        );
+        assert!(!reg.take_group_rekey_request_if_current("OTHER-CALL", generation));
+        assert!(reg.remove_if_current("GROUP-CALL", generation));
+
+        // An ack that asked for nothing parks nothing.
+        let reg = CallRegistry::new();
+        let generation = reg.insert_group(session("GROUP-CALL"));
+        let mut quiet = group_update(0);
+        quiet.connected_limit = 0;
+        assert_eq!(
+            reg.apply_initial_offer_ack_if_current(quiet, generation),
+            GroupStateApply::Applied
+        );
+        assert!(!reg.take_group_rekey_request_if_current("GROUP-CALL", generation));
+    }
+
     #[test]
     fn invalid_initial_group_snapshot_is_not_registered() {
         let reg = CallRegistry::new();
@@ -4252,7 +4586,7 @@ mod tests {
             reg.ringing
                 .lock()
                 .expect("registry lock")
-                .contains("GROUP-CALL"),
+                .contains_key("GROUP-CALL"),
             "a stale accept must not consume the replacement's ringing marker"
         );
     }
@@ -4278,7 +4612,7 @@ mod tests {
             reg.ringing
                 .lock()
                 .expect("registry lock")
-                .contains("GROUP-CALL"),
+                .contains_key("GROUP-CALL"),
             "a stale reject must not consume the replacement's ringing marker"
         );
     }
@@ -4298,7 +4632,7 @@ mod tests {
             reg.ringing
                 .lock()
                 .expect("registry lock")
-                .contains("GROUP-CALL"),
+                .contains_key("GROUP-CALL"),
             "registering the enriched offer must not mark it answered"
         );
 
@@ -4639,6 +4973,7 @@ mod tests {
             pn: None,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: Jid::new("222222222222222", Server::Lid).with_device(1),
                 platform: Some("web".to_string()),
@@ -4670,6 +5005,7 @@ mod tests {
             pn: None,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: Jid::new("222222222222222", Server::Lid).with_device(1),
                 platform: Some("web".to_string()),
@@ -4760,6 +5096,7 @@ mod tests {
             pn: None,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: Jid::new("222222222222222", Server::Lid).with_device(1),
                 platform: Some("web".to_string()),
@@ -4830,6 +5167,7 @@ mod tests {
             pn: None,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: Jid::new("222222222222222", Server::Lid).with_device(1),
                 platform: Some("web".to_string()),
@@ -4880,6 +5218,7 @@ mod tests {
             pn: None,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: Jid::new("222222222222222", Server::Lid).with_device(1),
                 platform: Some("web".to_string()),
@@ -5563,6 +5902,316 @@ mod tests {
     }
 
     #[test]
+    fn media_readiness_hook_is_weak_and_generation_scoped() {
+        let registry = Arc::new(CallRegistry::new());
+        let stale = registry.insert(session("READY"));
+        let hook = registry.direct_media_connected_hook(MediaSessionKey {
+            call_id: "READY".into(),
+            generation: stale,
+        });
+        let current = registry.insert(session("READY"));
+        hook();
+        assert!(!registry.media_connected_if_current("READY", current));
+        assert_eq!(Arc::strong_count(&registry), 1);
+        let hook = registry.direct_media_connected_hook(MediaSessionKey {
+            call_id: "READY".into(),
+            generation: current,
+        });
+        registry.remove_if_current("READY", current);
+        hook();
+        assert!(!registry.media_connected_if_current("READY", current));
+    }
+
+    #[test]
+    fn promotion_rejects_a_delayed_direct_readiness_hook() {
+        let registry = Arc::new(CallRegistry::new());
+        let generation = registry.insert(session("PROMOTED"));
+        let hook = registry.direct_media_connected_hook(MediaSessionKey {
+            call_id: "PROMOTED".into(),
+            generation,
+        });
+        registry
+            .active_calls()
+            .get_mut("PROMOTED")
+            .unwrap()
+            .is_group_call = true;
+        assert!(!hook());
+        assert!(!registry.media_connected_if_current("PROMOTED", generation));
+    }
+
+    #[test]
+    fn group_call_cannot_borrow_direct_media_readiness() {
+        let registry = CallRegistry::new();
+        let generation = registry.insert_group(session("READY-GROUP"));
+        assert!(!registry.direct_media_connected_if_current("READY-GROUP", generation));
+        assert!(!registry.media_connected_if_current("READY-GROUP", generation));
+    }
+
+    #[test]
+    fn refused_direct_rekey_does_not_latch_an_answering_device() {
+        let reg = CallRegistry::new();
+        let peer = Jid::new("222222222222222", Server::Lid);
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let generation = reg.insert(CallSession::new_outgoing(
+            "REFUSED",
+            peer.clone(),
+            creator.clone(),
+        ));
+        reg.media_session("REFUSED", generation)
+            .unwrap()
+            .close(crate::voip_control::MediaCloseReason::Local);
+        assert!(
+            !reg.accept_direct_if_current(
+                "REFUSED",
+                generation,
+                &creator,
+                peer.clone(),
+                crate::voip_control::control::PeerAnswer::builder()
+                    .answering_lid(peer.to_string())
+                    .build(),
+            )
+            .now_or_never()
+            .expect("uncontended answer")
+        );
+        assert_eq!(reg.answering_device_if_current("REFUSED", generation), None);
+    }
+
+    #[test]
+    fn direct_accept_rejects_forged_identities_and_stale_generations() {
+        let reg = CallRegistry::new();
+        let peer = Jid::new("222222222222222", Server::Lid);
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let session = || {
+            let mut session =
+                CallSession::new_outgoing("DIRECT-ANSWER", peer.clone(), creator.clone());
+            assert!(session.transition_to(CallPhase::Calling));
+            session
+        };
+        let stale = reg.insert(session());
+        let current = reg.insert(session());
+        let rx = reg
+            .resident_session("DIRECT-ANSWER", current)
+            .unwrap()
+            .take_rekey_receiver()
+            .unwrap();
+        let answer = || {
+            crate::voip_control::control::PeerAnswer::builder()
+                .answering_lid(peer.with_device(2).to_string())
+                .build()
+        };
+        assert!(
+            !reg.accept_direct_if_current(
+                "DIRECT-ANSWER",
+                stale,
+                &creator,
+                peer.with_device(2),
+                answer()
+            )
+            .now_or_never()
+            .expect("uncontended answer")
+        );
+        assert!(
+            !reg.accept_direct_if_current(
+                "DIRECT-ANSWER",
+                current,
+                &peer,
+                peer.with_device(2),
+                answer()
+            )
+            .now_or_never()
+            .expect("uncontended answer")
+        );
+        let forged_device = creator.with_device(2);
+        let forged_answer = crate::voip_control::control::PeerAnswer::builder()
+            .answering_lid(forged_device.to_string())
+            .build();
+        assert!(
+            !reg.accept_direct_if_current(
+                "DIRECT-ANSWER",
+                current,
+                &creator,
+                forged_device,
+                forged_answer
+            )
+            .now_or_never()
+            .expect("uncontended answer")
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "rejected answers never reach the current media"
+        );
+        assert_eq!(reg.phase("DIRECT-ANSWER"), Some(CallPhase::Calling));
+        assert!(
+            reg.accept_direct_if_current(
+                "DIRECT-ANSWER",
+                current,
+                &creator,
+                peer.with_device(2),
+                answer()
+            )
+            .now_or_never()
+            .expect("uncontended answer")
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().answering_lid,
+            peer.with_device(2).to_string()
+        );
+        assert_eq!(reg.phase("DIRECT-ANSWER"), Some(CallPhase::Connecting));
+        let sibling = peer.with_device(3);
+        let sibling_answer = crate::voip_control::control::PeerAnswer::builder()
+            .answering_lid(sibling.to_string())
+            .build();
+        assert!(
+            !reg.accept_direct_if_current(
+                "DIRECT-ANSWER",
+                current,
+                &creator,
+                sibling,
+                sibling_answer
+            )
+            .now_or_never()
+            .expect("uncontended answer")
+        );
+        assert!(rx.try_recv().is_err(), "first answering device wins");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_direct_answers_wait_for_backend_acceptance_and_keep_their_generation() {
+        use crate::voip_control::fake_backend::FakeMediaSession;
+        use crate::voip_control::{MediaCloseReason, MediaEvent, MediaStats};
+        use futures::executor::block_on;
+        use std::sync::mpsc;
+
+        struct GatedAnswerMedia {
+            inner: Arc<FakeMediaSession>,
+            first: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>>,
+        }
+        impl VoipMediaSession for GatedAnswerMedia {
+            fn submit(&self, command: MediaCommand) -> bool {
+                let first = self.first.lock().unwrap().take();
+                if first.is_some_and(|first| !first()) {
+                    return false;
+                }
+                self.inner.submit(command)
+            }
+            fn group_update_fits(&self, update: &GroupCallUpdate, is_call_link: bool) -> bool {
+                self.inner.group_update_fits(update, is_call_link)
+            }
+            fn stats(&self) -> MediaStats {
+                self.inner.stats()
+            }
+            fn subscribe(&self) -> async_channel::Receiver<MediaEvent> {
+                self.inner.subscribe()
+            }
+            fn close(&self, reason: MediaCloseReason) {
+                self.inner.close(reason);
+            }
+        }
+
+        for first_accepted in [false, true] {
+            for replaced_while_pending in [false, true] {
+                let reg = CallRegistry::new();
+                let peer = Jid::new("222222222222222", Server::Lid);
+                let creator = Jid::new("111111111111111", Server::Lid);
+                let generation = reg.insert(session("PENDING-ANSWER"));
+                let (media, _) = FakeMediaSession::new_with_key(MediaSessionKey {
+                    call_id: "PENDING-ANSWER".into(),
+                    generation,
+                });
+                let (entered, entered_rx) = mpsc::channel();
+                let (release, release_rx) = mpsc::channel();
+                reg.active_calls().get_mut("PENDING-ANSWER").unwrap().media =
+                    Some(Arc::new(GatedAnswerMedia {
+                        inner: media.clone(),
+                        first: Mutex::new(Some(Box::new(move || {
+                            entered.send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                            first_accepted
+                        }))),
+                    }));
+                let answer = |device: &Jid| {
+                    crate::voip_control::control::PeerAnswer::builder()
+                        .answering_lid(device.to_string())
+                        .build()
+                };
+                let first_device = peer.with_device(2);
+                let second_device = peer.with_device(3);
+                std::thread::scope(|scope| {
+                    let first = scope.spawn(|| {
+                        block_on(reg.accept_direct_if_current(
+                            "PENDING-ANSWER",
+                            generation,
+                            &creator,
+                            first_device.clone(),
+                            answer(&first_device),
+                        ))
+                    });
+                    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(
+                        reg.answering_device_if_current("PENDING-ANSWER", generation),
+                        None,
+                        "the registry stays readable and exposes no provisional winner"
+                    );
+                    let mut second = std::pin::pin!(reg.accept_direct_if_current(
+                        "PENDING-ANSWER",
+                        generation,
+                        &creator,
+                        second_device.clone(),
+                        answer(&second_device),
+                    ));
+                    assert!(
+                        second.as_mut().now_or_never().is_none(),
+                        "a contender must wait instead of being discarded"
+                    );
+                    let replacement = replaced_while_pending.then(|| {
+                        let current = reg.insert(session("PENDING-ANSWER"));
+                        assert!(
+                            reg.accept_direct_if_current(
+                                "PENDING-ANSWER",
+                                current,
+                                &creator,
+                                peer.with_device(4),
+                                answer(&peer.with_device(4)),
+                            )
+                            .now_or_never()
+                            .expect("a replacement has its own transition lock")
+                        );
+                        current
+                    });
+                    release.send(()).unwrap();
+                    assert_eq!(
+                        first.join().unwrap(),
+                        first_accepted && replacement.is_none()
+                    );
+                    assert_eq!(block_on(second), !first_accepted && replacement.is_none());
+                    let (current, expected) = if let Some(current) = replacement {
+                        (current, peer.with_device(4))
+                    } else {
+                        (
+                            generation,
+                            if first_accepted {
+                                first_device.clone()
+                            } else {
+                                second_device.clone()
+                            },
+                        )
+                    };
+                    assert_eq!(
+                        reg.answering_device_if_current("PENDING-ANSWER", current),
+                        Some(expected)
+                    );
+                    assert_eq!(
+                        media.record().commands.len(),
+                        usize::from(first_accepted || replacement.is_none()),
+                        "only an accepted answer reaches its captured media"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
     fn signaling_event_commit_survives_queue_backpressure() {
         let reg = CallRegistry::new();
         let generation = reg.insert(session("CID"));
@@ -6063,7 +6712,7 @@ mod tests {
             let calls = calls.clone();
             Box::new(move || {
                 calls.fetch_add(1, Ordering::SeqCst);
-            }) as Box<dyn Fn() + Send + Sync>
+            }) as VideoTeardownHook
         };
         reg.set_video_channels("CID", generation, event_tx, ctl_tx, hook(&calls));
 
@@ -6190,6 +6839,7 @@ mod tests {
             pn,
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: jid.clone().with_device(1),
                 platform: None,
@@ -6275,6 +6925,7 @@ mod tests {
             pn: Some(pn),
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: lid.clone().with_device(1),
                 platform: None,
@@ -6322,6 +6973,7 @@ mod tests {
             pn: Some(pn.clone()),
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: lid.clone().with_device(1),
                 platform: None,
@@ -6381,6 +7033,7 @@ mod tests {
                     pn: None,
                     state: Some("connected".to_string()),
                     participant_type: None,
+                    error: None,
                     devices: vec![GroupCallDevice {
                         jid: jid.clone().with_device(1),
                         platform: None,
@@ -6448,6 +7101,7 @@ mod tests {
                     pn: None,
                     state: Some("connected".to_string()),
                     participant_type: None,
+                    error: None,
                     devices: Vec::new(),
                 })
                 .collect();
@@ -6536,6 +7190,7 @@ mod tests {
             pn: Some(pn),
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: Vec::new(),
         }];
         assert_eq!(reg.apply_group_update(admitted), GroupStateApply::Applied);
@@ -6570,6 +7225,7 @@ mod tests {
             pn: Some(pn.clone()),
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: lid.clone().with_device(3),
                 platform: None,
@@ -6615,6 +7271,7 @@ mod tests {
             pn: Some(pn),
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: [3u16, 9]
                 .into_iter()
                 .map(|device| GroupCallDevice {
@@ -6654,6 +7311,7 @@ mod tests {
                 pn: Some(pn.clone()),
                 state: Some("connected".to_string()),
                 participant_type: None,
+                error: None,
                 devices: Vec::new(),
             }];
             update
@@ -6702,6 +7360,7 @@ mod tests {
             pn: Some(pn.clone()),
             state: Some("connected".to_string()),
             participant_type: None,
+            error: None,
             devices: vec![GroupCallDevice {
                 jid: lid.clone().with_device(4),
                 platform: None,
@@ -7057,6 +7716,70 @@ mod tests {
         );
         // A call we never rang (outgoing, or a terminate with no preceding offer) is never missed.
         assert!(!reg.take_ringing("NEVER"));
+    }
+
+    #[test]
+    fn ringing_admission_bounds_count_preserves_duplicates_and_releases_slots() {
+        let reg = CallRegistry::new();
+        for index in 0..MAX_RINGING_CALLS {
+            assert!(reg.try_mark_incoming_ringing(&format!("RING-{index}")));
+        }
+        assert!(reg.try_mark_incoming_ringing("RING-0"));
+        assert!(!reg.try_mark_incoming_ringing("OVERFLOW"));
+        assert!(!reg.is_ringing("OVERFLOW"));
+        assert!(reg.take_ringing("RING-0"));
+        assert!(reg.try_mark_incoming_ringing("REPLACEMENT"));
+        assert_eq!(reg.memory_stats().entries, MAX_RINGING_CALLS as u64);
+        reg.abort_all();
+        assert_eq!(reg.memory_stats().entries, 0);
+        assert!(reg.try_mark_incoming_ringing("AFTER-DISCONNECT"));
+    }
+
+    #[test]
+    fn ringing_offer_tokens_fence_supersession_and_cleanup() {
+        let reg = CallRegistry::new();
+        let first = reg.admit_incoming_offer("SAME-ID").expect("first");
+        reg.mark_incoming_ringing("SAME-ID");
+        assert!(reg.is_current_ringing_offer("SAME-ID", first));
+        let second = reg.admit_incoming_offer("SAME-ID").expect("second");
+        assert_ne!(first, second);
+        assert!(!reg.is_current_ringing_offer("SAME-ID", first));
+        assert!(!reg.take_current_ringing_offer("SAME-ID", first));
+        assert!(reg.is_current_ringing_offer("SAME-ID", second));
+        assert!(reg.take_current_ringing_offer("SAME-ID", second));
+        assert!(!reg.is_ringing("SAME-ID"));
+    }
+
+    #[test]
+    fn direct_offer_acceptance_atomically_consumes_only_the_retained_token() {
+        let reg = CallRegistry::new();
+        let stale = reg.admit_incoming_offer("CID").expect("old offer");
+        let current = reg.admit_incoming_offer("CID").expect("new offer");
+        assert!(reg.insert_direct_for_offer(session("CID"), stale).is_none());
+        assert!(reg.is_current_ringing_offer("CID", current));
+        assert_eq!(reg.active_count(), 0);
+        let active = reg
+            .insert_direct_for_offer(session("CID"), current)
+            .expect("new answer");
+        assert!(!reg.is_ringing("CID"));
+        assert_eq!(reg.generation_of("CID"), Some(active));
+        assert!(
+            reg.insert_direct_for_offer(session("CID"), current)
+                .is_none()
+        );
+        assert_eq!(reg.generation_of("CID"), Some(active));
+    }
+
+    #[test]
+    fn ringing_admission_bounds_total_call_id_bytes() {
+        let reg = CallRegistry::new();
+        let large = "X".repeat(MAX_RINGING_CALL_ID_BYTES);
+        assert!(reg.try_mark_incoming_ringing(&large));
+        assert!(reg.try_mark_incoming_ringing(&large));
+        assert!(!reg.try_mark_incoming_ringing("Y"));
+        assert!(reg.take_ringing(&large));
+        assert!(!reg.try_mark_incoming_ringing(&format!("{large}Y")));
+        assert!(reg.try_mark_incoming_ringing("Y"));
     }
 
     #[test]

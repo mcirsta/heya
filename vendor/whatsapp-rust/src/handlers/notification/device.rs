@@ -7,6 +7,7 @@ use wacore::stanza::devices::DeviceNotification;
 use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 use wacore::types::events::{DeviceListUpdate, DeviceNotificationInfo};
 use wacore_binary::NodeRef;
+use wacore_binary::diagnostics::ObservedId;
 use wacore_binary::{Jid, JidExt};
 
 pub(crate) async fn handle_encrypt_notification(client: &Arc<Client>, nr: &NodeRef<'_>) {
@@ -117,10 +118,7 @@ pub(crate) async fn handle_prekey_low(client: &Arc<Client>) {
             // Wait for offline delivery first (matches WA Web's waitForOfflineDeliveryEnd)
             client_clone.wait_for_offline_delivery_end().await;
 
-            if !client_clone
-                .is_logged_in
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if !client_clone.is_logged_in() {
                 debug!("Pre-key upload skipped: disconnected during offline delivery wait");
                 return;
             }
@@ -219,6 +217,38 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     use wacore::libsignal::store::sender_key_name::SenderKeyName;
     use wacore::types::jid::JidExt;
 
+    let stanza_lid = node.attrs().optional_jid("lid");
+    let resolved = client.resolve_encryption_jid(&from_jid).await;
+    let alias = client.device_list_identity_alias(&from_jid).await;
+    let reciprocal = if let Some(alias) = &alias {
+        client.device_list_identity_alias(alias).await.as_ref() == Some(&from_jid.with_device(0))
+    } else {
+        false
+    };
+    let counterpart_known = reciprocal
+        || (from_jid.server.is_pn_family()
+            && stanza_lid
+                .as_ref()
+                .is_some_and(|jid| jid.server.is_lid_family()));
+    // Retire authentication begun before this notification, even when the
+    // primary was absent. Keep the marker through local cleanup and its ACK,
+    // but release it before any fresh authentication triggered below.
+    let users = std::iter::once(from_jid.user.as_ref())
+        .chain(std::iter::once(resolved.user.as_ref()))
+        .chain(stanza_lid.as_ref().map(|jid| jid.user.as_ref()))
+        .chain(alias.as_ref().map(|jid| jid.user.as_ref()));
+    // Without the counterpart we cannot safely scope a pending authentication
+    // in its other namespace. Reject pre-reset epochs globally, without
+    // inventing an alias or accepting any response key as current trust.
+    let retirement = if counterpart_known {
+        client
+            .signal_cache
+            .identity_continuity
+            .changing_primary(users)
+    } else {
+        client.signal_cache.identity_continuity.changing_primary([])
+    };
+
     // Always run the device-list cleanup, matching WA Web's
     // clearDeviceRecordForIdentityChange (which runs BEFORE the had-prior-identity
     // gate): drop companion device sessions + force a fresh usync of the peer's
@@ -246,14 +276,16 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     //   - the LID carried by the stanza itself (the local cache may be cold/evicted
     //     so resolve falls back to PN, yet the state lives under the stanza LID).
     // Reading only the resolved address would false-negative and skip a real reset.
-    let resolved = client.resolve_encryption_jid(&from_jid).await;
-    let stanza_lid = node.attrs().optional_jid("lid");
     let backend = client.persistence_manager.backend();
 
     let mut reset_addrs = vec![resolved.to_protocol_address()];
-    for candidate in [Some(from_jid.clone()), stanza_lid.clone()]
-        .into_iter()
-        .flatten()
+    for candidate in [
+        Some(from_jid.clone()),
+        stanza_lid.clone(),
+        alias.clone().filter(|_| reciprocal),
+    ]
+    .into_iter()
+    .flatten()
     {
         let cand_addr = candidate.to_protocol_address();
         if !reset_addrs.contains(&cand_addr) {
@@ -261,10 +293,17 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
         }
     }
 
+    let status_addrs: Vec<_> = reset_addrs
+        .iter()
+        .filter_map(wacore::types::jid::status_session_address)
+        .collect();
+    reset_addrs.extend(status_addrs);
+
     // Treat a backend read error as had-prior (fail-safe): run the reset rather
     // than silently skip it, matching the old always-reset behavior. Collapsing
     // an Err into "no prior identity" would be a fail-open regression on a
     // session-deletion path (see the same explicit-match rule in lid_pn.rs).
+    let mut previous_identity_key = None;
     let mut had_prior_identity = false;
     for cand in &reset_addrs {
         match client
@@ -272,7 +311,8 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
             .get_identity(cand, backend.as_ref())
             .await
         {
-            Ok(Some(_)) => {
+            Ok(Some(key)) => {
+                previous_identity_key = key.as_ref().try_into().ok();
                 had_prior_identity = true;
                 break;
             }
@@ -280,7 +320,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
             Err(e) => {
                 warn!(
                     "Identity change: failed reading stored identity for {}: {e}; proceeding with reset",
-                    wacore::types::jid::observe_protocol_address(cand)
+                    cand.observe()
                 );
                 had_prior_identity = true;
                 break;
@@ -291,7 +331,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     if !had_prior_identity {
         info!(
             "Identity change for {} (had_prior_identity=false): device record cleared, skipping session reset",
-            from_jid.user
+            from_jid.observe()
         );
         return;
     }
@@ -301,7 +341,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     wacore::telemetry::identity_change();
     info!(
         "Identity change for {} (had_prior_identity=true): resetting session",
-        from_jid.user
+        from_jid.observe()
     );
 
     // Delete the session + identity at every candidate address (resolved + the
@@ -336,6 +376,8 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
             .await;
     }
 
+    drop(retirement);
+
     // Re-issue an active trusted-contact token, matching WA Web
     // handleE2eIdentityChange -> sendTcTokenWhenDeviceIdentityChange. Spawned so
     // the notification handler doesn't block on an IQ; it no-ops unless a
@@ -363,6 +405,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
                     .user(from_jid.clone())
                     .maybe_lid_user(stanza_lid)
                     .implicit(false)
+                    .maybe_previous_identity_key(previous_identity_key)
                     .build(),
             )
         });
@@ -381,7 +424,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     if arrived_during_resume {
         debug!(
             "Identity change for {} arrived during offline resume; deferring session re-establishment to next send",
-            from_jid.user
+            from_jid.observe()
         );
     } else {
         let client_clone = client.clone();
@@ -413,7 +456,14 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
 /// local `handleNewIdentity` omits those steps that only the server-push
 /// `handleE2eIdentityChange` performs.
 #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.notif.local_identity_change", level = "debug", skip_all, fields(sender = %sender.observe())))]
-pub(crate) async fn handle_local_identity_change(client: &Arc<Client>, sender: Jid) {
+pub(crate) async fn handle_local_identity_change(
+    client: &Arc<Client>,
+    sender: Jid,
+    keys: Option<(
+        wacore::libsignal::protocol::IdentityKey,
+        wacore::libsignal::protocol::IdentityKey,
+    )>,
+) {
     // Only a peer's primary-device identity change matters; companion devices
     // carry their own identities (WA Web ignores them on this path).
     if sender.device != 0 {
@@ -437,7 +487,7 @@ pub(crate) async fn handle_local_identity_change(client: &Arc<Client>, sender: J
 
     info!(
         "Local identity change detected for {}: clearing device record",
-        sender.user
+        sender.observe()
     );
 
     // Deletes non-primary sessions + all sender key device tracking.
@@ -464,6 +514,12 @@ pub(crate) async fn handle_local_identity_change(client: &Arc<Client>, sender: J
                     .user(sender)
                     .maybe_lid_user(None)
                     .implicit(true)
+                    .maybe_previous_identity_key(
+                        keys.map(|(previous, _)| *previous.public_key().public_key_bytes()),
+                    )
+                    .maybe_current_identity_key(
+                        keys.map(|(_, current)| *current.public_key().public_key_bytes()),
+                    )
                     .build(),
             )
         });
@@ -475,11 +531,17 @@ pub(crate) async fn handle_local_identity_change(client: &Arc<Client>, sender: J
 /// is nothing to refresh; WA Web equally gives up when its own lookup misses.
 async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
     let Some(hash) = wire_hash.and_then(wacore::crypto::parse_contact_notification_hash) else {
-        debug!("Device update with unusable contact hash {wire_hash:?}");
+        debug!(
+            "Device update with unusable contact hash (bytes={:?})",
+            wire_hash.map(str::len)
+        );
         return;
     };
     let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(hash).await else {
-        debug!("Device update for an unknown contact hash {wire_hash:?}");
+        debug!(
+            "Device update for an unknown contact hash {:?}",
+            wire_hash.map(ObservedId::new)
+        );
         return;
     };
     // Mirrors WA Web: an in-progress offline resume batches the refresh
@@ -508,12 +570,12 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
     feature = "tracing",
     tracing::instrument(name = "wa.notif.devices", level = "debug", skip_all)
 )]
-pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &NodeRef<'_>) {
+pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &NodeRef<'_>) -> bool {
     let notification = match DeviceNotification::try_parse(node) {
         Ok(n) => n,
         Err(e) => {
             warn!("Failed to parse device notification: {e}");
-            return;
+            return true;
         }
     };
 
@@ -532,24 +594,33 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
     let op = &notification.operation;
     debug!(
         "Device notification: user={}, type={:?}, devices={:?}",
-        notification.user(),
+        notification.from.observe(),
         op.operation_type,
-        op.device_ids()
+        std::fmt::from_fn(|f| f
+            .debug_list()
+            .entries(op.devices.iter().map(|device| device.device_id()))
+            .finish())
     );
 
     match op.operation_type {
         wacore::stanza::devices::DeviceNotificationType::Add => {
             for device in &op.devices {
-                client
+                if !client
                     .patch_device_add(notification.user(), device, op.key_index.as_ref())
-                    .await;
+                    .await
+                {
+                    return false;
+                }
             }
         }
         wacore::stanza::devices::DeviceNotificationType::Remove => {
             for device in &op.devices {
-                client
+                if !client
                     .patch_device_remove(notification.user(), device.device_id())
-                    .await;
+                    .await
+                {
+                    return false;
+                }
             }
         }
         wacore::stanza::devices::DeviceNotificationType::Update => {
@@ -597,6 +668,7 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
                     .build(),
             )
         });
+    true
 }
 
 /// Parsed device info from account_sync notification
@@ -669,8 +741,8 @@ pub(crate) async fn handle_account_sync_devices(
             target: "Client/AccountSync",
             "Received account_sync devices for non-self user: {} (our PN: {:?}, LID: {:?})",
             from_jid.observe(),
-            own_pn.map(|j| j.user.as_str()),
-            own_lid.map(|j| j.user.as_str())
+            own_pn.map(|j| j.observe()),
+            own_lid.map(|j| j.observe())
         );
         return;
     }
@@ -693,7 +765,7 @@ pub(crate) async fn handle_account_sync_devices(
         .attrs()
         .optional_u64("t")
         .map(|v| v as i64)
-        .unwrap_or_else(wacore::time::now_secs);
+        .unwrap_or_else(|| client.runtime.wall_time_secs());
 
     // Preserve existing raw_id so account_sync doesn't erase it
     let existing_raw_id = client
@@ -729,7 +801,7 @@ pub(crate) async fn handle_account_sync_devices(
         target: "Client/AccountSync",
         "Updated own device list from account_sync: {} devices (user: {})",
         devices.len(),
-        from_jid.user
+        from_jid.observe()
     );
 
     // Log individual devices at debug level
@@ -740,5 +812,47 @@ pub(crate) async fn handle_account_sync_devices(
             device.jid.observe(),
             device.key_index
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::log_capture;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[tokio::test]
+    async fn hash_update_logs_only_shape_and_correlation() {
+        if log_capture::delegated_to_child(
+            "handlers::notification::device::tests::hash_update_logs_only_shape_and_correlation",
+        ) {
+            return;
+        }
+        let client =
+            crate::test_utils::create_test_client_with_name("device_hash_log_privacy").await;
+        let capture = log_capture::session();
+        for hash in ["synthetic-key-in-hash", "AQID"] {
+            let node = NodeBuilder::new("notification")
+                .attr("type", "devices")
+                .attr("from", "19990000046@s.whatsapp.net")
+                .children([NodeBuilder::new("update").attr("hash", hash).build()])
+                .build();
+            handle_devices_notification(&client, &node.as_node_ref()).await;
+        }
+        let records = capture.records_for("whatsapp_rust::handlers::notification::device");
+        for context in ["unusable contact hash", "unknown contact hash"] {
+            assert!(
+                records.iter().any(|(_, text)| text.contains(context)),
+                "missing {context}"
+            );
+        }
+        for (_, text) in records {
+            for marker in ["synthetic-key-in-hash", "AQID"] {
+                assert!(!text.contains(marker));
+            }
+            if !cfg!(feature = "tracing-pii") {
+                assert!(!text.contains("19990000046"));
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ use whatsapp_rust::{
         download::MediaType,
         upload::{EncryptedMediaInfo, UploadSource},
     },
-    waproto::{buffa::MessageField, codec},
+    waproto::{codec, protobuf::MessageField},
 };
 static PREPARE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 static UPLOAD: LazyLock<Arc<tokio::sync::Semaphore>> =

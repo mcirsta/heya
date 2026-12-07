@@ -1,7 +1,7 @@
 //! Synthetic controls through the same adapter, archive and replay paths.
 use super::*;
 use crate::archive::tests::{KEY, LID, PN, fixture};
-use whatsapp_rust::{prelude::MessageBuilderExt, waproto::buffa::MessageField};
+use whatsapp_rust::{prelude::MessageBuilderExt, waproto::protobuf::MessageField};
 const OWN: &str = "15550000009@s.whatsapp.net";
 const GROUP: &str = "15550000000-123@g.us";
 fn row(id: &str, message: &wa::Message) -> Record {

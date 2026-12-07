@@ -16,21 +16,6 @@ pub(crate) fn is_own_identity(own_pn: Option<&Jid>, own_lid: Option<&Jid>, jid: 
 }
 
 // The echoed token and issuance bucket each have independent merge rules.
-// Keep the original caller's timestamps, but never replace a row captured before
-// another notification/issuance. Each merge is atomic; the pair is not a transaction.
-async fn persist_issued_tc_token(
-    backend: &dyn wacore::store::traits::ProtocolStore,
-    received: &wacore::iq::tctoken::ReceivedTcToken,
-    sender_timestamp: i64,
-) -> wacore::store::error::Result<()> {
-    backend
-        .store_received_tc_token(&received.jid.user, &received.token, received.timestamp)
-        .await?;
-    backend
-        .touch_tc_token_sender_timestamp(&received.jid.user, sender_timestamp)
-        .await
-}
-
 impl Client {
     /// Whether `jid` is our own account (PN or LID). The privacy-token paths
     /// never attach to or issue for ourselves; a single source of truth keeps
@@ -160,9 +145,10 @@ impl Client {
         // any, is not the one we attach (that comes from the privacy_token
         // notification). Only the sender-side timestamp is recorded on success.
         if let Err(e) = self
-            .execute(IssuePrivacyTokensSpec::new(std::slice::from_ref(
-                &issuance_jid,
-            )))
+            .execute(IssuePrivacyTokensSpec::with_timestamp(
+                std::slice::from_ref(&issuance_jid),
+                self.runtime.wall_time_secs(),
+            ))
             .await
         {
             log::debug!(target: "Client/TcToken", "Failed to issue tc_token for {}: {e}", issuance_jid.observe());
@@ -177,7 +163,7 @@ impl Client {
     /// whether a token was attached to the outgoing stanza.
     #[cfg(feature = "voip-control")]
     pub(crate) async fn should_issue_tc_token(&self, to: &Jid) -> bool {
-        use wacore::iq::tctoken::should_send_new_tc_token_with;
+        use wacore::iq::tctoken::should_send_new_tc_token_with_at;
 
         // A self-call must never issue or record a token for our own account.
         if self.is_own_jid(to) {
@@ -197,7 +183,11 @@ impl Client {
             }
         };
 
-        should_send_new_tc_token_with(sender_ts, &self.tc_token_config().await)
+        should_send_new_tc_token_with_at(
+            sender_ts,
+            &self.tc_token_config().await,
+            self.runtime.wall_time_secs(),
+        )
     }
 
     /// Persist tokens returned by the explicit `tc_token().issue_tokens()` API.
@@ -205,15 +195,22 @@ impl Client {
         &self,
         tokens: &[wacore::iq::tctoken::ReceivedTcToken],
     ) {
-        let backend = self.persistence_manager.backend();
-        let now = wacore::time::now_secs();
+        let now = self.runtime.wall_time_secs();
         for received in tokens {
             if received.token.is_empty() {
                 log::warn!(target: "Client/TcToken", "Server returned empty tc_token for {}, skipping", received.jid.observe());
                 continue;
             }
 
-            if let Err(e) = persist_issued_tc_token(backend.as_ref(), received, now).await {
+            if let Err(e) = self
+                .persist_tc_token_owned(
+                    received.jid.clone(),
+                    Some((received.token.clone(), received.timestamp)),
+                    Some(now),
+                    false,
+                )
+                .await
+            {
                 log::warn!(target: "Client/TcToken", "Failed to store issued tc_token: {e}");
             }
         }
@@ -226,12 +223,19 @@ impl Client {
         tokens: &[wacore::iq::tctoken::ReceivedTcToken],
         sender_ts: i64,
     ) {
-        let backend = self.persistence_manager.backend();
         for received in tokens {
             if received.token.is_empty() {
                 continue;
             }
-            if let Err(e) = persist_issued_tc_token(backend.as_ref(), received, sender_ts).await {
+            if let Err(e) = self
+                .persist_tc_token_owned(
+                    received.jid.clone(),
+                    Some((received.token.clone(), received.timestamp)),
+                    Some(sender_ts),
+                    false,
+                )
+                .await
+            {
                 log::warn!(target: "Client/TcToken", "Failed to store re-issued tc_token: {e}");
             }
         }
@@ -245,14 +249,11 @@ impl Client {
     /// the update from it would leave the sender bucket unset and re-issue on
     /// every 1:1 message — hence the byte-less placeholder when no entry exists.
     async fn record_tc_token_sender_timestamp(&self, to: &Jid) {
-        let key = self.resolve_tc_token_key(to).await;
-        let now = wacore::time::now_secs();
+        let now = self.runtime.wall_time_secs();
         // Atomic merge so a concurrent privacy_token notification writing the real
         // token isn't clobbered by this placeholder's read-modify-write.
         if let Err(e) = self
-            .persistence_manager
-            .backend()
-            .touch_tc_token_sender_timestamp(&key, now)
+            .persist_tc_token_owned(to.clone(), None, Some(now), false)
             .await
         {
             log::warn!(target: "Client/TcToken", "Failed to record tc_token sender_timestamp for {}: {e}", to.observe());
@@ -264,7 +265,7 @@ impl Client {
     /// Uses session_locks to deduplicate concurrent spawns for the same sender.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.reissue_tc_token", level = "debug", skip_all, fields(sender = %sender.observe())))]
     pub(crate) async fn reissue_tc_token_after_identity_change(&self, sender: &Jid) {
-        use wacore::iq::tctoken::{IssuePrivacyTokensSpec, is_sender_tc_token_expired};
+        use wacore::iq::tctoken::{IssuePrivacyTokensSpec, is_sender_tc_token_expired_at};
 
         // Dedup via session_locks — bare JID won't collide with protocol addresses ("user:device")
         let bare = sender.to_non_ad_string();
@@ -287,7 +288,7 @@ impl Client {
 
         // Sender-side expiration (may use different bucket config than receiver)
         let tc_config = self.tc_token_config().await;
-        if is_sender_tc_token_expired(sender_ts, &tc_config) {
+        if is_sender_tc_token_expired_at(sender_ts, &tc_config, self.runtime.wall_time_secs()) {
             return;
         }
 
@@ -324,15 +325,28 @@ impl Client {
     ///
     /// Used by profile picture, presence subscribe, and other features that need tctoken gating.
     pub(crate) async fn lookup_tc_token_for_jid(&self, jid: &Jid) -> Option<Vec<u8>> {
-        use wacore::iq::tctoken::is_tc_token_expired_with;
-
         let token_key = self.resolve_tc_token_key(jid).await;
+        self.lookup_tc_token_for_key(jid, &token_key).await
+    }
+
+    /// Read a chosen token storage key without resolving it through aliases.
+    pub(crate) async fn lookup_tc_token_for_key(
+        &self,
+        jid: &Jid,
+        token_key: &str,
+    ) -> Option<Vec<u8>> {
+        use wacore::iq::tctoken::is_tc_token_expired_with_at;
+
         let tc_config = self.tc_token_config().await;
         let backend = self.persistence_manager.backend();
-        match backend.get_tc_token(&token_key).await {
+        match backend.get_tc_token(token_key).await {
             Ok(Some(entry))
                 if !entry.token.is_empty()
-                    && !is_tc_token_expired_with(entry.token_timestamp, &tc_config) =>
+                    && !is_tc_token_expired_with_at(
+                        entry.token_timestamp,
+                        &tc_config,
+                        self.runtime.wall_time_secs(),
+                    ) =>
             {
                 Some(entry.token)
             }
@@ -351,7 +365,7 @@ impl Client {
     /// JID. The reconnect presence re-subscribe walks the entire tracked
     /// contact set, so per-JID is a query per contact against one store.
     pub(crate) async fn lookup_tc_tokens_for_jids(&self, jids: &[Jid]) -> Vec<Option<Vec<u8>>> {
-        use wacore::iq::tctoken::is_tc_token_expired_with;
+        use wacore::iq::tctoken::is_tc_token_expired_with_at;
 
         if jids.is_empty() {
             return Vec::new();
@@ -380,7 +394,11 @@ impl Client {
             .map(|entry| {
                 entry.filter(|entry| {
                     !entry.token.is_empty()
-                        && !is_tc_token_expired_with(entry.token_timestamp, &tc_config)
+                        && !is_tc_token_expired_with_at(
+                            entry.token_timestamp,
+                            &tc_config,
+                            self.runtime.wall_time_secs(),
+                        )
                 })
             })
             .map(|entry| entry.map(|entry| entry.token))

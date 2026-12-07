@@ -34,6 +34,14 @@ const TTI_RENEWAL_DIVISOR: u32 = 16;
 /// Coordination entries may all be pinned. Bound each insertion's scan work
 /// rather than repeatedly walking the growing map without finding a victim.
 const GUARDED_EVICTION_PROBES: usize = 64;
+fn expiry_cutoff(now: Instant, duration: Option<Duration>) -> Option<Instant> {
+    let duration = duration?;
+    if duration.is_zero() {
+        // Zero also expires stamps ahead of the clock because elapsed time saturates.
+        return Some(Instant::ZERO + Duration::MAX);
+    }
+    (now.saturating_duration_since(Instant::ZERO) >= duration).then(|| now - duration)
+}
 
 /// One table slot: the key, its hash, and the entry fields inline.
 ///
@@ -67,29 +75,16 @@ struct Slot<K, V> {
     hash: u64,
 }
 
-/// One table slot for a cache that can neither evict nor expire: only the key,
-/// its hash, and the value. Chosen at construction (see `assemble`), never per
-/// entry, so the managed path pays nothing for it and this path stores no
-/// timestamps, sequence numbers, or CLOCK bits.
-///
-/// Field order follows the flattened [`Slot`]: payload first, then the key so a
-/// narrow key reuses the tail padding ahead of `hash`.
-struct PlainSlot<K, V> {
-    value: V,
-    key: K,
-    hash: u64,
-}
-
+/// An unbounded cache needs neither eviction metadata nor stored hashes.
+/// HashMap rehashes existing keys when rebuilding its table.
 struct PlainInner<K, V, S> {
-    hasher: S,
-    table: HashTable<PlainSlot<K, V>>,
+    table: HashMap<K, V, S>,
 }
 
 impl<K, V, S> PlainInner<K, V, S> {
     fn new(hasher: S) -> Self {
         Self {
-            hasher,
-            table: HashTable::new(),
+            table: HashMap::with_hasher(hasher),
         }
     }
 
@@ -99,11 +94,11 @@ impl<K, V, S> PlainInner<K, V, S> {
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.table.iter().map(|slot| (&slot.key, &slot.value))
+        self.table.iter()
     }
 
     fn structural_bytes(&self) -> usize {
-        wacore::stats::hash_table_bytes(self.table.capacity(), size_of::<PlainSlot<K, V>>())
+        wacore::stats::hash_table_bytes(self.table.capacity(), size_of::<(K, V)>())
     }
 
     fn clear(&mut self) {
@@ -116,26 +111,15 @@ where
     K: Hash + Eq,
     S: BuildHasher,
 {
-    #[inline]
-    fn hash_of<Q: Hash + ?Sized>(&self, key: &Q) -> u64 {
-        self.hasher.hash_one(key)
-    }
-
-    /// Table probes below stay out of line: under fat LTO they would otherwise
-    /// inline into every [`PortableCache`] future that dispatches on [`Storage`]
-    /// (`get`, `insert`, `upsert_with_by_ref`, `insert_and_return`, `remove`),
-    /// stamping the hashbrown probe per caller instead of per table. Same
-    /// reason [`expiry_walk`] stays out of line.
+    // Leave each table probe out of line so fat LTO does not stamp it into
+    // every PortableCache future that dispatches on Storage.
     #[inline(never)]
     fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
-        self.table
-            .find(hash, |slot| slot.key.borrow() == key)
-            .map(|slot| &slot.value)
+        self.table.get(key)
     }
 
     #[inline(never)]
@@ -144,10 +128,7 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
-        self.table
-            .find_mut(hash, |slot| slot.key.borrow() == key)
-            .map(|slot| &mut slot.value)
+        self.table.get_mut(key)
     }
 
     #[inline(never)]
@@ -156,30 +137,12 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
-        let (slot, _) = self
-            .table
-            .find_entry(hash, |slot| slot.key.borrow() == key)
-            .ok()?
-            .remove();
-        Some(slot.value)
+        self.table.remove(key)
     }
 
     #[inline(never)]
-    fn insert_new(&mut self, key: K, value: V) {
-        let hash = self.hash_of(&key);
-        insert_slot(&mut self.table, hash, PlainSlot { value, key, hash });
-    }
-
-    /// Replace-or-insert shared by `insert` and `insert_and_return` so the
-    /// get-then-insert sequence compiles once per table, not per caller.
-    #[inline(never)]
-    fn insert_or_replace(&mut self, key: K, value: V) {
-        if let Some(slot) = self.get_mut(&key) {
-            *slot = value;
-        } else {
-            self.insert_new(key, value);
-        }
+    fn insert(&mut self, key: K, value: V) {
+        self.table.insert(key, value);
     }
 }
 
@@ -226,37 +189,10 @@ where
     }
 }
 
-/// The hash a table slot was inserted with, read back when its table grows so
-/// growth never re-hashes a key. Both slot kinds carry it; the shared
-/// [`insert_slot`] tail reads it through this trait so the two `insert_unique`
-/// call sites compile from one definition instead of one per insert path.
-trait StoredHash {
-    fn stored_hash(&self) -> u64;
-}
-
-impl<K, V> StoredHash for Slot<K, V> {
-    #[inline]
-    fn stored_hash(&self) -> u64 {
-        self.hash
-    }
-}
-
-impl<K, V> StoredHash for PlainSlot<K, V> {
-    #[inline]
-    fn stored_hash(&self) -> u64 {
-        self.hash
-    }
-}
-
-/// Growth tail shared by [`PlainInner::insert_new`] and
-/// [`CacheInner::insert_new`]: grow the table when needed and insert the slot.
-/// Out of line so each `<K, V>` table carries its hashbrown growth chain once,
-/// not once per insert entry point (`insert`, `upsert_with_by_ref`,
-/// `insert_and_return`); a new cache instantiates one copy for its slot type
-/// however many paths insert into it.
+// Keep the hashbrown growth path out of each managed insert call site.
 #[inline(never)]
-fn insert_slot<T: StoredHash>(table: &mut HashTable<T>, hash: u64, slot: T) {
-    table.insert_unique(hash, slot, |existing| existing.stored_hash());
+fn insert_slot<K, V>(table: &mut HashTable<Slot<K, V>>, hash: u64, slot: Slot<K, V>) {
+    table.insert_unique(hash, slot, |existing| existing.hash);
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -288,11 +224,15 @@ pub struct PortableCache<K, V, S = RandomState> {
     /// single-flight path they never take. [`Clone`] forces it, so clones of one
     /// cache still share one registry — which is what makes the flight single.
     init_locks: OnceLock<Arc<InitLocks>>,
+    #[cfg(not(feature = "instance-clock"))]
     max_capacity: Option<u64>,
     ttl: Option<Duration>,
     tti: Option<Duration>,
     /// See [`PortableCacheBuilder::evict_guard`].
+    #[cfg(not(feature = "instance-clock"))]
     evict_guard: Option<fn(&V) -> bool>,
+    #[cfg(feature = "instance-clock")]
+    policy: CachePolicy<V>,
     #[cfg(test)]
     tti_renewals: Arc<portable_atomic::AtomicU64>,
 }
@@ -464,6 +404,24 @@ pub(crate) struct SyncTtlCache<K, V> {
     inner: std::sync::Mutex<CacheInner<K, V, RandomState>>,
     capacity: u64,
     ttl: Option<Duration>,
+    #[cfg(feature = "instance-clock")]
+    clock: Option<Arc<dyn wacore::time::Clock>>,
+}
+
+pub(crate) struct SyncTtlMetadataGuard<'a, K, V> {
+    inner: std::sync::MutexGuard<'a, CacheInner<K, V, RandomState>>,
+}
+
+impl<K: Hash + Eq + Clone, V> SyncTtlMetadataGuard<'_, K, V> {
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.inner.get_mut(key).map(|entry| &mut entry.value)
+    }
+
+    pub(crate) fn for_each_mut(&mut self, mut update: impl FnMut(&K, &mut V)) {
+        for entry in self.inner.table.iter_mut() {
+            update(&entry.key, &mut entry.value);
+        }
+    }
 }
 
 pub(crate) struct SyncTtlGuard<'a, K, V> {
@@ -475,21 +433,37 @@ pub(crate) struct SyncTtlGuard<'a, K, V> {
 
 impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
     pub(crate) fn get(&mut self, key: &K) -> Option<&mut V> {
-        if self.inner.get(key).is_some_and(|entry| {
-            self.ttl
-                .is_some_and(|ttl| self.now.saturating_duration_since(entry.inserted_at) >= ttl)
-        }) {
+        let hash = self.inner.hash_of(key);
+        let entry = self.inner.table.find(hash, |slot| &slot.key == key)?;
+        if self
+            .ttl
+            .is_some_and(|ttl| self.now.saturating_duration_since(entry.inserted_at) >= ttl)
+        {
             self.inner.remove_key(key);
             self.inner.shrink_if_empty();
+            return None;
         }
-        self.inner.get_mut(key).map(|entry| {
-            entry
-                .referenced
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            &mut entry.value
-        })
+        self.inner
+            .table
+            .find_mut(hash, |slot| &slot.key == key)
+            .map(|entry| {
+                entry
+                    .referenced
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                &mut entry.value
+            })
     }
 
+    /// The caller must have observed a miss under this same exclusive guard.
+    pub(crate) fn insert_absent(&mut self, key: K, value: V) {
+        debug_assert!(self.inner.get(&key).is_none());
+        if self.capacity != 0 {
+            self.inner
+                .insert_new(key, value, self.now, Some(self.capacity), None);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, key: K, value: V) {
         if let Some(entry) = self.inner.get_mut(&key) {
             entry.value = value;
@@ -536,7 +510,33 @@ impl<K: Hash + Eq + Clone, V: Clone> SyncTtlCache<K, V> {
             inner: std::sync::Mutex::new(CacheInner::new(true, RandomState::new())),
             capacity,
             ttl,
+            #[cfg(feature = "instance-clock")]
+            clock: None,
         }
+    }
+
+    pub(crate) fn on_runtime(self, runtime: &Arc<dyn wacore::runtime::Runtime>) -> Self {
+        #[cfg(feature = "instance-clock")]
+        {
+            let mut this = self;
+            if this.ttl.is_some() {
+                this.clock = runtime.clock().cloned();
+            }
+            this
+        }
+        #[cfg(not(feature = "instance-clock"))]
+        {
+            let _ = runtime;
+            self
+        }
+    }
+
+    fn entry_time(&self) -> Instant {
+        #[cfg(feature = "instance-clock")]
+        if let Some(clock) = &self.clock {
+            return clock.monotonic_time();
+        }
+        Instant::now()
     }
 
     pub(crate) fn configured_capacity(&self) -> Option<u64> {
@@ -549,8 +549,17 @@ impl<K: Hash + Eq + Clone, V: Clone> SyncTtlCache<K, V> {
             inner,
             capacity: self.capacity,
             ttl: self.ttl,
-            now: Instant::now(),
+            now: self.entry_time(),
         })
+    }
+
+    /// Internal state transitions must not refresh TTL or CLOCK reference bits.
+    pub(crate) fn with_metadata<R>(
+        &self,
+        update: impl FnOnce(&mut SyncTtlMetadataGuard<'_, K, V>) -> R,
+    ) -> R {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        update(&mut SyncTtlMetadataGuard { inner })
     }
 
     /// Entry count plus estimated retained bytes: the table the cache itself
@@ -595,17 +604,15 @@ impl<K: Hash + Eq + Clone, V: Clone> SyncTtlCache<K, V> {
 
     pub(crate) fn run_pending_tasks(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
-        let expired: Vec<_> = inner
-            .iter()
-            .filter(|(_, entry)| {
-                self.ttl
-                    .is_some_and(|ttl| now.saturating_duration_since(entry.inserted_at) >= ttl)
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in expired {
-            inner.remove_key(&key);
+        if let Some(cutoff) = expiry_cutoff(self.entry_time(), self.ttl) {
+            let CacheInner { table, order, .. } = &mut *inner;
+            table.retain(|slot| {
+                if slot.inserted_at > cutoff {
+                    return true;
+                }
+                order.remove(&slot.seq);
+                false
+            });
         }
         inner.shrink_if_empty();
     }
@@ -821,11 +828,8 @@ where
     /// absent), evicting the oldest entries first if at capacity. Assigns and
     /// records the FIFO sequence.
     ///
-    /// Stays out of line like [`PlainInner::insert_new`]: under fat LTO this
-    /// would otherwise inline into every managed insert path (`insert`,
-    /// `upsert_with_by_ref`, `insert_and_return`, plus the synchronous
-    /// [`SyncTtlGuard::insert`](SyncTtlGuard::insert)), stamping the eviction
-    /// prologue and the hashbrown growth call per caller instead of per table.
+    /// Keep this out of line under fat LTO so the eviction code and hashbrown
+    /// growth call compile once per table.
     #[inline(never)]
     fn insert_new(
         &mut self,
@@ -1180,18 +1184,104 @@ where
     PortableCache {
         inner: Arc::new(RwLock::new(inner)),
         init_locks: OnceLock::new(),
+        #[cfg(not(feature = "instance-clock"))]
         max_capacity,
         ttl,
         tti,
+        #[cfg(not(feature = "instance-clock"))]
         evict_guard,
+        #[cfg(feature = "instance-clock")]
+        policy: CachePolicy::Global {
+            max_capacity,
+            evict_guard,
+        },
         #[cfg(test)]
         tti_renewals: Arc::new(portable_atomic::AtomicU64::new(0)),
+    }
+}
+
+#[cfg(feature = "instance-clock")]
+enum CachePolicy<V> {
+    Global {
+        max_capacity: Option<u64>,
+        evict_guard: Option<fn(&V) -> bool>,
+    },
+    Instance(Arc<InstanceCachePolicy<V>>),
+}
+
+#[cfg(feature = "instance-clock")]
+struct InstanceCachePolicy<V> {
+    max_capacity: Option<u64>,
+    evict_guard: Option<fn(&V) -> bool>,
+    clock: Arc<dyn wacore::time::Clock>,
+}
+
+#[cfg(feature = "instance-clock")]
+impl<V> Clone for CachePolicy<V> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Global {
+                max_capacity,
+                evict_guard,
+            } => Self::Global {
+                max_capacity: *max_capacity,
+                evict_guard: *evict_guard,
+            },
+            Self::Instance(policy) => Self::Instance(Arc::clone(policy)),
+        }
     }
 }
 
 // -- PortableCache impl --
 
 impl<K, V, S> PortableCache<K, V, S> {
+    #[inline]
+    fn capacity_limit(&self) -> Option<u64> {
+        #[cfg(feature = "instance-clock")]
+        return match &self.policy {
+            CachePolicy::Global { max_capacity, .. } => *max_capacity,
+            CachePolicy::Instance(policy) => policy.max_capacity,
+        };
+        #[cfg(not(feature = "instance-clock"))]
+        self.max_capacity
+    }
+
+    #[inline]
+    fn eviction_guard(&self) -> Option<fn(&V) -> bool> {
+        #[cfg(feature = "instance-clock")]
+        return match &self.policy {
+            CachePolicy::Global { evict_guard, .. } => *evict_guard,
+            CachePolicy::Instance(policy) => policy.evict_guard,
+        };
+        #[cfg(not(feature = "instance-clock"))]
+        self.evict_guard
+    }
+
+    #[cfg(feature = "instance-clock")]
+    pub(crate) fn with_clock(mut self, clock: Option<Arc<dyn wacore::time::Clock>>) -> Self {
+        if (self.ttl.is_some() || self.tti.is_some())
+            && let Some(clock) = clock
+        {
+            self.policy = CachePolicy::Instance(Arc::new(InstanceCachePolicy {
+                max_capacity: self.capacity_limit(),
+                evict_guard: self.eviction_guard(),
+                clock,
+            }));
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) fn on_runtime(self, runtime: &Arc<dyn wacore::runtime::Runtime>) -> Self {
+        #[cfg(feature = "instance-clock")]
+        return self.with_clock(runtime.clock().cloned());
+        #[cfg(not(feature = "instance-clock"))]
+        {
+            let _ = runtime;
+            self
+        }
+    }
+
     /// The single-flight registry, built on first use. Unbounded impl block so
     /// [`Clone`] can force it too, keeping every clone on one registry.
     fn init_locks(&self) -> &Arc<InitLocks> {
@@ -1201,6 +1291,11 @@ impl<K, V, S> PortableCache<K, V, S> {
     #[cfg(test)]
     pub(crate) async fn hold_read_for_test(&self) -> impl Drop + '_ {
         self.inner.read().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_write_for_test(&self) -> impl Drop + '_ {
+        self.inner.write().await
     }
 
     #[cfg(test)]
@@ -1246,6 +1341,10 @@ where
     #[inline]
     fn entry_time(&self) -> Instant {
         if self.ttl.is_some() || self.tti.is_some() {
+            #[cfg(feature = "instance-clock")]
+            if let CachePolicy::Instance(policy) = &self.policy {
+                return policy.clock.monotonic_time();
+            }
             Instant::now()
         } else {
             Instant::ZERO
@@ -1280,80 +1379,93 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (value, renew_at) = {
-            let guard = self.inner.read().await;
-            match &*guard {
-                Storage::Plain(inner) => {
-                    return inner.get(key).cloned();
+        enum Update {
+            Expire { seq: u64, inserted_at: Instant },
+            Renew,
+        }
+
+        let (value, update) = {
+            let guard = match self.inner.try_read() {
+                Some(guard) => guard,
+                None => self.inner.read().await,
+            };
+            let inner = match &*guard {
+                Storage::Plain(inner) => return inner.get(key).cloned(),
+                Storage::Managed(inner) => inner,
+            };
+            let entry = inner.get(key)?;
+            let now = self.entry_time();
+            if self.is_expired(entry, now) {
+                (
+                    None,
+                    Some((
+                        now,
+                        Update::Expire {
+                            seq: entry.seq,
+                            inserted_at: entry.inserted_at,
+                        },
+                    )),
+                )
+            } else {
+                if inner.track_order {
+                    entry
+                        .referenced
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                Storage::Managed(inner) => {
-                    let entry = inner.get(key)?;
-                    // Read the clock after the lookup: a miss has no timestamp to
-                    // compare, and lookups that miss are a large share of the calls
-                    // (every negative registry probe, every warm-up).
-                    let now = self.entry_time();
-                    if self.is_expired(entry, now) {
-                        // Identity of the entry judged expired: `seq` moves if the slot
-                        // was re-inserted, `inserted_at` if the value was rewritten in
-                        // place. Removing without it could drop a replacement written
-                        // while the guard was down and judge it by a stale `now`.
-                        let observed = (entry.seq, entry.inserted_at);
-                        drop(guard);
-                        let mut wguard = self.inner.write().await;
-                        let Storage::Managed(managed) = &mut *wguard else {
-                            return None;
-                        };
-                        if let Some(e) = managed.get(key)
-                            && (e.seq, e.inserted_at) == observed
-                            && self.is_expired(e, now)
-                        {
-                            managed.remove_key(key);
-                        }
-                        return None;
-                    }
-                    if inner.track_order {
-                        entry
-                            .referenced
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    (
-                        entry.value.clone(),
-                        self.needs_tti_renewal(entry, now).then_some(now),
-                    )
-                }
+                (
+                    Some(entry.value.clone()),
+                    self.needs_tti_renewal(entry, now)
+                        .then_some((now, Update::Renew)),
+                )
             }
         };
 
-        if let Some(now) = renew_at {
+        if let Some((now, update)) = update {
             let mut guard = self.inner.write().await;
             let Storage::Managed(managed) = &mut *guard else {
-                return Some(value);
+                return value;
             };
-            // Re-decide under the lock: the key may have been invalidated (the
-            // miss leaves it that way) or already refreshed by a racing renewal
-            // or insert, whose newer stamp this lookup must leave alone.
-            if let Some(entry) = managed.get_mut(key)
-                && self.needs_tti_renewal(entry, now)
-            {
-                entry.last_accessed_at = now;
-                #[cfg(test)]
-                self.tti_renewals
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match update {
+                Update::Expire { seq, inserted_at } => {
+                    // A replacement may have arrived while the read lock was down.
+                    if let Some(entry) = managed.get(key)
+                        && (entry.seq, entry.inserted_at) == (seq, inserted_at)
+                        && self.is_expired(entry, now)
+                    {
+                        managed.remove_key(key);
+                    }
+                }
+                Update::Renew => {
+                    if let Some(entry) = managed.get_mut(key)
+                        && self.needs_tti_renewal(entry, now)
+                    {
+                        entry.last_accessed_at = now;
+                        #[cfg(test)]
+                        self.tti_renewals
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
         }
 
-        Some(value)
+        value
     }
 
     pub async fn insert(&self, key: K, value: V) {
-        if self.max_capacity == Some(0) {
+        if self.capacity_limit() == Some(0) {
             return;
         }
         let now = self.entry_time();
-        let mut guard = self.inner.write().await;
+        // `write()` registers a heap-allocated listener even when there are
+        // no readers. Avoid that allocation for uncontended publication and
+        // retain the asynchronous wait when the same lock cannot be acquired.
+        let mut guard = match self.inner.try_write() {
+            Some(guard) => guard,
+            None => self.inner.write().await,
+        };
         match &mut *guard {
             Storage::Plain(inner) => {
-                inner.insert_or_replace(key, value);
+                inner.insert(key, value);
             }
             Storage::Managed(inner) => {
                 if let Some(entry) = inner.get_mut(&key) {
@@ -1362,7 +1474,13 @@ where
                     entry.last_accessed_at = now;
                     return;
                 }
-                inner.insert_new(key, value, now, self.max_capacity, self.evict_guard);
+                inner.insert_new(
+                    key,
+                    value,
+                    now,
+                    self.capacity_limit(),
+                    self.eviction_guard(),
+                );
             }
         }
     }
@@ -1386,41 +1504,46 @@ where
         let mut guard = self.inner.write().await;
         match &mut *guard {
             Storage::Plain(inner) => {
-                let (next, result) = update(inner.get(key));
+                // The closure cannot yield while this write guard is held,
+                // so the entry stays valid through publication.
+                let current = inner.get_mut(key);
+                let (next, result) = update(current.as_deref());
                 let Some(next) = next else {
                     return result;
                 };
-                if let Some(slot) = inner.get_mut(key) {
+                if let Some(slot) = current {
                     *slot = next;
-                } else if self.max_capacity != Some(0) {
-                    inner.insert_new(key.to_owned(), next);
+                } else if self.capacity_limit() != Some(0) {
+                    inner.insert(key.to_owned(), next);
                 }
                 result
             }
             Storage::Managed(inner) => {
-                if inner
-                    .get(key)
+                let mut current = inner.get_mut(key);
+                if current
+                    .as_ref()
                     .is_some_and(|entry| self.is_expired(entry, now))
                 {
+                    current = None;
                     inner.remove_key(key);
                 }
 
-                let (next, result) = update(inner.get(key).map(|entry| &entry.value));
+                let (next, result) = update(current.as_ref().map(|entry| &entry.value));
                 let Some(next) = next else {
                     return result;
                 };
 
-                if let Some(entry) = inner.get_mut(key) {
+                if let Some(entry) = current {
                     entry.value = next;
                     entry.inserted_at = now;
                     entry.last_accessed_at = now;
-                } else if self.max_capacity != Some(0) {
+                } else if self.capacity_limit() != Some(0) {
                     inner.insert_new(
                         key.to_owned(),
                         next,
                         now,
-                        self.max_capacity,
-                        self.evict_guard,
+                        self.capacity_limit(),
+                        self.eviction_guard(),
                     );
                 }
 
@@ -1431,7 +1554,7 @@ where
 
     /// Insert and return a clone of the value in one write lock.
     async fn insert_and_return(&self, key: K, value: V) -> V {
-        if self.max_capacity == Some(0) {
+        if self.capacity_limit() == Some(0) {
             return value;
         }
         let now = self.entry_time();
@@ -1439,7 +1562,7 @@ where
         match &mut *guard {
             Storage::Plain(inner) => {
                 let ret = value.clone();
-                inner.insert_or_replace(key, value);
+                inner.insert(key, value);
                 ret
             }
             Storage::Managed(inner) => {
@@ -1452,7 +1575,13 @@ where
                 }
 
                 let ret = value.clone();
-                inner.insert_new(key, value, now, self.max_capacity, self.evict_guard);
+                inner.insert_new(
+                    key,
+                    value,
+                    now,
+                    self.capacity_limit(),
+                    self.eviction_guard(),
+                );
                 ret
             }
         }
@@ -1506,7 +1635,12 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let mut guard = self.inner.write().await;
+        // Match insert: avoid an allocated listener when uncontended, but
+        // await the same exclusive lock before removing a contended entry.
+        let mut guard = match self.inner.try_write() {
+            Some(guard) => guard,
+            None => self.inner.write().await,
+        };
         match &mut *guard {
             Storage::Plain(inner) => {
                 inner.remove_key(key);
@@ -1546,7 +1680,7 @@ where
     /// and a caller can skip work that only makes sense when it does.
     #[cfg(feature = "bench-harness")]
     pub fn configured_capacity(&self) -> Option<u64> {
-        self.max_capacity
+        self.capacity_limit()
     }
 
     /// Best-effort entry count: a `try_read` that answers `0` while a writer
@@ -1819,7 +1953,14 @@ where
             let Storage::Managed(managed) = &mut *guard else {
                 return;
             };
-            managed.retain_unexpired(|entry| self.is_expired(entry, now));
+            let ttl_cutoff = expiry_cutoff(now, self.ttl);
+            let tti_cutoff = expiry_cutoff(now, self.tti);
+            if ttl_cutoff.is_some() || tti_cutoff.is_some() {
+                managed.retain_unexpired(|entry| {
+                    ttl_cutoff.is_some_and(|cutoff| entry.inserted_at <= cutoff)
+                        || tti_cutoff.is_some_and(|cutoff| entry.last_accessed_at <= cutoff)
+                });
+            }
         }
 
         // Clean up init locks not actively held. `get()`, not `init_locks()`: a
@@ -1836,10 +1977,14 @@ impl<K, V, S> Clone for PortableCache<K, V, S> {
         Self {
             inner: Arc::clone(&self.inner),
             init_locks: OnceLock::from(Arc::clone(self.init_locks())),
-            max_capacity: self.max_capacity,
+            #[cfg(not(feature = "instance-clock"))]
+            max_capacity: self.capacity_limit(),
             ttl: self.ttl,
             tti: self.tti,
-            evict_guard: self.evict_guard,
+            #[cfg(not(feature = "instance-clock"))]
+            evict_guard: self.eviction_guard(),
+            #[cfg(feature = "instance-clock")]
+            policy: self.policy.clone(),
             #[cfg(test)]
             tti_renewals: Arc::clone(&self.tti_renewals),
         }
@@ -1850,6 +1995,135 @@ impl<K, V, S> Clone for PortableCache<K, V, S> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn invalidation_waits_for_readers_and_cancellation_keeps_the_entry() {
+        for capacity in [u64::MAX, 2] {
+            let cache = PortableCache::builder().max_capacity(capacity).build();
+            cache.insert(1, 10).await;
+            let reader = cache.inner.read().await;
+            {
+                let mut cancelled = std::pin::pin!(cache.invalidate(&1));
+                assert!(futures::poll!(&mut cancelled).is_pending());
+            }
+            drop(reader);
+            assert_eq!(cache.get(&1).await, Some(10));
+
+            let reader = cache.inner.read().await;
+            let mut waiting = std::pin::pin!(cache.invalidate(&1));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            drop(reader);
+            waiting.await;
+            assert_eq!(cache.get(&1).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidation_cannot_bypass_a_writer_waiting_for_readers() {
+        for capacity in [u64::MAX, 2] {
+            for queued_before_release in [false, true] {
+                let cache = PortableCache::builder().max_capacity(capacity).build();
+                cache.insert(1, 0).await;
+                let reader = cache.inner.read().await;
+                let mut writer = std::pin::pin!(cache.insert(1, 10));
+                assert!(futures::poll!(&mut writer).is_pending());
+                let mut invalidation = std::pin::pin!(cache.invalidate(&1));
+                if queued_before_release {
+                    assert!(futures::poll!(&mut invalidation).is_pending());
+                }
+                drop(reader);
+                // Also exercise a fresh invalidator whose first poll lands
+                // after release, before the older writer is driven again.
+                assert!(futures::poll!(&mut invalidation).is_pending());
+                writer.await;
+                invalidation.await;
+                assert_eq!(cache.get(&1).await, None);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidation_on_another_worker_waits_for_the_queued_writer() {
+        for capacity in [u64::MAX, 2] {
+            let cache = Arc::new(PortableCache::builder().max_capacity(capacity).build());
+            cache.insert(1, 10).await;
+            let reader = cache.inner.read().await;
+            let mut writer = std::pin::pin!(cache.insert(1, 20));
+            assert!(futures::poll!(&mut writer).is_pending());
+            let release = Arc::new(tokio::sync::Barrier::new(2));
+            let (entered, arrived) = tokio::sync::oneshot::channel();
+            let invalidator = {
+                let cache = Arc::clone(&cache);
+                let release = Arc::clone(&release);
+                tokio::spawn(async move {
+                    release.wait().await;
+                    let mut waiting = std::pin::pin!(cache.invalidate(&1));
+                    assert!(futures::poll!(&mut waiting).is_pending());
+                    entered.send(()).unwrap();
+                    waiting.await;
+                })
+            };
+            // The other worker's first invalidation attempt races this reader
+            // release, while the earlier writer still owns queue admission.
+            release.wait().await;
+            drop(reader);
+            tokio::time::timeout(Duration::from_secs(5), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+            writer.await;
+            tokio::time::timeout(Duration::from_secs(5), invalidator)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cache.get(&1).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn insert_waits_for_readers_and_cancelled_wait_does_not_publish() {
+        for capacity in [u64::MAX, 2] {
+            let cache = PortableCache::builder().max_capacity(capacity).build();
+            cache.insert(1, 10).await;
+            let reader = cache.inner.read().await;
+            {
+                let mut cancelled = std::pin::pin!(cache.insert(1, 20));
+                assert!(futures::poll!(&mut cancelled).is_pending());
+            }
+            let mut waiting = std::pin::pin!(cache.insert(2, 30));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            drop(reader);
+            waiting.await;
+            assert_eq!(cache.get(&1).await, Some(10));
+            assert_eq!(cache.get(&2).await, Some(30));
+        }
+    }
+
+    #[tokio::test]
+    async fn insert_fast_attempts_cannot_bypass_a_writer_waiting_for_readers() {
+        for capacity in [u64::MAX, 2] {
+            let cache = PortableCache::builder().max_capacity(capacity).build();
+            cache.insert(1, 0).await;
+            let reader = cache.inner.read().await;
+            let mut first = std::pin::pin!(cache.insert(1, 10));
+            assert!(futures::poll!(&mut first).is_pending());
+            drop(reader);
+
+            // The earlier writer owns the writer mutex while waiting for the
+            // reader to leave. Fresh fast attempts must not steal that grant,
+            // even after the reader has left and before the waiter is polled.
+            for _ in 0..64 {
+                let mut barger = std::pin::pin!(cache.insert(1, 99));
+                assert!(futures::poll!(&mut barger).is_pending());
+            }
+            let mut successor = std::pin::pin!(cache.insert(1, 20));
+            assert!(futures::poll!(&mut successor).is_pending());
+            first.await;
+            assert_eq!(cache.get(&1).await, Some(10));
+            successor.await;
+            assert_eq!(cache.get(&1).await, Some(20));
+        }
+    }
 
     #[test]
     fn sync_ttl_admission_is_atomic_and_bounded() {
@@ -2074,34 +2348,98 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_with_by_ref_serializes_read_modify_write() {
-        let cache = Arc::new(build_cache::<String, u32>());
-        let mut tasks = Vec::new();
-        for _ in 0..32 {
-            let cache = Arc::clone(&cache);
-            tasks.push(tokio::spawn(async move {
-                cache
-                    .upsert_with_by_ref("counter", |current| {
-                        let next = current.copied().unwrap_or_default() + 1;
-                        (Some(next), next)
-                    })
-                    .await
-            }));
+        let caches: [PortableCache<String, u32>; 2] =
+            [PortableCache::builder().build(), build_cache()];
+        for cache in caches {
+            let cache = Arc::new(cache);
+            let mut tasks = Vec::new();
+            for _ in 0..32 {
+                let cache = Arc::clone(&cache);
+                tasks.push(tokio::spawn(async move {
+                    cache
+                        .upsert_with_by_ref("counter", |current| {
+                            let next = current.copied().unwrap_or_default() + 1;
+                            (Some(next), next)
+                        })
+                        .await
+                }));
+            }
+
+            let mut results = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                results.push(task.await.unwrap());
+            }
+            results.sort_unstable();
+
+            assert_eq!(results, (1..=32).collect::<Vec<_>>());
+            assert_eq!(cache.get("counter").await, Some(32));
+
+            let unchanged = cache
+                .upsert_with_by_ref("counter", |current| (None, current.copied()))
+                .await;
+            assert_eq!(unchanged, Some(32));
+            assert_eq!(cache.get("counter").await, Some(32));
         }
+    }
 
-        let mut results = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            results.push(task.await.unwrap());
-        }
-        results.sort_unstable();
-
-        assert_eq!(results, (1..=32).collect::<Vec<_>>());
-        assert_eq!(cache.get("counter").await, Some(32));
-
-        let unchanged = cache
-            .upsert_with_by_ref("counter", |current| (None, current.copied()))
+    #[tokio::test]
+    async fn upsert_without_replacement_preserves_live_metadata() {
+        let cache = PortableCache::builder()
+            .max_capacity(2)
+            .time_to_live(Duration::from_secs(3600))
+            .time_to_idle(Duration::from_secs(3600))
+            .build();
+        cache.insert("key".to_owned(), 7).await;
+        let stamps = cache.debug_stamps("key").await;
+        let seq = cache.debug_seq("key").await;
+        let result = cache
+            .upsert_with_by_ref("key", |current| {
+                assert_eq!(current, Some(&7));
+                (None, 123)
+            })
             .await;
-        assert_eq!(unchanged, Some(32));
-        assert_eq!(cache.get("counter").await, Some(32));
+        assert_eq!(result, 123);
+        assert_eq!(cache.debug_stamps("key").await, stamps);
+        assert_eq!(cache.debug_seq("key").await, seq);
+        let guard = cache.inner.read().await;
+        let Storage::Managed(inner) = &*guard else {
+            panic!("time-bounded cache must be managed");
+        };
+        let entry = inner.get("key").unwrap();
+        assert_eq!(entry.value, 7);
+        assert!(!entry.referenced.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn upsert_without_replacement_removes_expired_entries() {
+        for idle in [false, true] {
+            let builder = PortableCache::builder().max_capacity(2);
+            let cache = if idle {
+                builder.time_to_idle(Duration::ZERO).build()
+            } else {
+                builder.time_to_live(Duration::ZERO).build()
+            };
+            cache.insert("expired".to_owned(), 7).await;
+            assert_eq!(cache.entry_count(), 1);
+            let result = cache
+                .upsert_with_by_ref("expired", |current| {
+                    assert_eq!(current, None);
+                    (None, 123)
+                })
+                .await;
+            assert_eq!(result, 123);
+            assert_eq!(cache.entry_count(), 0);
+            assert_eq!(cache.debug_order_len().await, 0);
+        }
+        let disabled: PortableCache<String, u32> = PortableCache::builder().max_capacity(0).build();
+        let result = disabled
+            .upsert_with_by_ref("absent", |current| {
+                assert_eq!(current, None);
+                (Some(7), 123)
+            })
+            .await;
+        assert_eq!(result, 123);
+        assert_eq!(disabled.entry_count(), 0);
     }
 
     #[tokio::test]
@@ -2408,6 +2746,41 @@ mod tests {
             idle_free.is_expired(&entry, inserted + ttl),
             "TTL is inclusive"
         );
+    }
+
+    #[test]
+    fn sweep_cutoff_matches_elapsed_expiry() {
+        let ns = Duration::from_nanos;
+        let stamps = [
+            Instant::ZERO,
+            Instant::ZERO + ns(1),
+            Instant::ZERO + ns(100),
+            Instant::ZERO + Duration::MAX,
+        ];
+        let durations = [
+            None,
+            Some(Duration::ZERO),
+            Some(ns(1)),
+            Some(ns(99)),
+            Some(ns(100)),
+            Some(ns(u64::MAX)),
+            Some(Duration::MAX),
+        ];
+
+        for now in stamps {
+            for duration in durations {
+                let cutoff = expiry_cutoff(now, duration);
+                for stamp in stamps {
+                    assert_eq!(
+                        cutoff.is_some_and(|cutoff| stamp <= cutoff),
+                        duration.is_some_and(|duration| {
+                            now.saturating_duration_since(stamp) >= duration
+                        }),
+                        "{now:?} {stamp:?} {duration:?}",
+                    );
+                }
+            }
+        }
     }
 
     /// The renewal tolerance is a hard boundary, pinned against a supplied
@@ -2931,16 +3304,16 @@ mod tests {
         assert!(plain.get("k1").await.is_none());
         plain.clear().await;
         assert_eq!(plain.entry_count(), 0);
-        // Budget: key + hash + value with no metadata tail. Smaller still
+        // Budget: key and value with no stored hash or metadata tail. Smaller still
         // satisfies that; larger means metadata crept in. Rebaseline per
         // [layout asserts](../agent_docs/testing.md).
         assert!(
-            size_of::<PlainSlot<String, u32>>() <= 40,
-            "plain slot grew to {} B (budget 40)",
-            size_of::<PlainSlot<String, u32>>()
+            size_of::<(String, u32)>() <= 32,
+            "plain slot grew to {} B (budget 32)",
+            size_of::<(String, u32)>()
         );
         assert!(
-            size_of::<Slot<String, u32>>() > size_of::<PlainSlot<String, u32>>(),
+            size_of::<Slot<String, u32>>() > size_of::<(String, u32)>(),
             "managed slot must cost more than the plain slot"
         );
     }
@@ -3490,6 +3863,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upsert_uses_equality_for_colliding_keys() {
+        for cache in [
+            PortableCache::builder().build(),
+            PortableCache::builder().max_capacity(16).build(),
+        ] {
+            let (a, b) = (CollidingKey("a"), CollidingKey("b"));
+            cache.insert(a.clone(), 7u32).await;
+            cache
+                .upsert_with_by_ref(&b, |current| {
+                    assert_eq!(current, None);
+                    (Some(9), ())
+                })
+                .await;
+            cache
+                .upsert_with_by_ref(&a, |current| {
+                    assert_eq!(current, Some(&7));
+                    (Some(11), ())
+                })
+                .await;
+            assert_eq!(cache.get(&a).await, Some(11));
+            assert_eq!(cache.get(&b).await, Some(9));
+            assert_eq!(cache.entry_count(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn colliding_keys_keep_distinct_values() {
         let cache: PortableCache<CollidingKey, u32> =
             PortableCache::builder().max_capacity(16).build();
@@ -3576,5 +3975,160 @@ mod tests {
             slot <= size_of::<Slot<wacore::types::message::SenderMessageId, ()>>(),
             "a dispatch-gate slot grew to {slot} bytes; the gate keeps one per delivered message"
         );
+    }
+}
+
+#[cfg(all(test, feature = "instance-clock", target_pointer_width = "64"))]
+#[test]
+fn instance_clock_policy_keeps_default_config_footprint() {
+    assert_eq!(
+        size_of::<CachePolicy<u8>>(),
+        size_of::<Option<u64>>() + size_of::<Option<fn(&u8) -> bool>>()
+    );
+}
+
+#[cfg(all(test, feature = "instance-clock"))]
+mod instance_clock_tests {
+    use super::*;
+    use wacore::time::{Clock, VirtualClock};
+
+    #[test]
+    fn sync_ttl_sweep_keeps_live_order_records() {
+        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let mut cache = SyncTtlCache::new(256, Some(Duration::from_secs(5)));
+        cache.clock = Some(clock.clone());
+        for key in 0..224 {
+            cache.insert(key, key);
+        }
+        clock.advance(Duration::from_secs(4)).unwrap();
+        for key in 224..256 {
+            cache.insert(key, key);
+        }
+
+        clock.advance(Duration::from_secs(1)).unwrap();
+        cache.run_pending_tasks();
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.table.len(), 32);
+        assert_eq!(inner.order.len(), 32);
+        for key in 224..256 {
+            let slot = inner.get(&key).unwrap();
+            assert_eq!(inner.order.get(&slot.seq), Some(&slot.hash));
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_cache_clocks_expire_only_their_own_entries() {
+        let a = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let b = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let ca = PortableCache::builder()
+            .time_to_live(Duration::from_secs(5))
+            .build()
+            .with_clock(Some(a.clone()));
+        let cb = PortableCache::builder()
+            .time_to_live(Duration::from_secs(5))
+            .build()
+            .with_clock(Some(b.clone()));
+        ca.insert(1, 10).await;
+        cb.insert(1, 20).await;
+        a.advance(Duration::from_secs(5)).unwrap();
+        assert_eq!(ca.get(&1).await, None);
+        assert_eq!(cb.get(&1).await, Some(20));
+        assert_eq!(b.monotonic_time(), Instant::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_fill_stamps_completion_time_after_virtual_time_advanced() {
+        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let cache = Arc::new(
+            PortableCache::builder()
+                .time_to_live(Duration::from_secs(5))
+                .build()
+                .with_clock(Some(clock.clone())),
+        );
+        let (entered, notified) = futures::channel::oneshot::channel();
+        let (finish, release) = futures::channel::oneshot::channel();
+        let task = tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                cache
+                    .get_with(1, async {
+                        entered.send(()).unwrap();
+                        release.await.unwrap();
+                        10
+                    })
+                    .await
+            }
+        });
+        notified.await.unwrap();
+        clock.advance(Duration::from_secs(20)).unwrap();
+        finish.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), 10);
+        assert_eq!(cache.get(&1).await, Some(10));
+        clock.advance(Duration::from_secs(5)).unwrap();
+        assert_eq!(cache.get(&1).await, None);
+    }
+}
+
+#[cfg(test)]
+mod sync_hash_budget {
+    use super::*;
+
+    #[derive(Clone)]
+    struct Key {
+        value: u64,
+        hashes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.value == other.value
+        }
+    }
+    impl Eq for Key {}
+    impl Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.hashes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.value.hash(state);
+        }
+    }
+
+    #[test]
+    fn synchronous_lookup_hashes_a_key_once_on_hit_and_miss() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = Key {
+            value: 1,
+            hashes: Arc::clone(&hashes),
+        };
+        let cache = SyncTtlCache::new(2, None);
+        cache.with(|guard| guard.insert(key.clone(), 7));
+        hashes.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(cache.get(&key), Some(7));
+        assert_eq!(hashes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        hashes.store(0, std::sync::atomic::Ordering::Relaxed);
+        let missing = Key {
+            value: 2,
+            hashes: Arc::clone(&hashes),
+        };
+        assert_eq!(cache.get(&missing), None);
+        assert_eq!(hashes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod sync_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_updates_preserve_expiry_and_eviction_reference_state() {
+        let cache = SyncTtlCache::new(2, Some(Duration::from_secs(10)));
+        cache.with(|guard| guard.insert_absent(1, 7));
+        let inserted = cache.inner.lock().unwrap().get(&1).unwrap().inserted_at;
+        cache.with_metadata(|guard| *guard.get_mut(&1).unwrap() = 9);
+        let inner = cache.inner.lock().unwrap();
+        let entry = inner.get(&1).unwrap();
+        assert_eq!(entry.value, 9);
+        assert_eq!(entry.inserted_at, inserted);
+        assert!(!entry.referenced.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

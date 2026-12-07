@@ -19,6 +19,8 @@ pub mod demux;
 pub mod driver;
 pub mod e2e_srtp;
 pub mod engine;
+pub mod fec;
+pub mod fec_receive;
 pub mod group_audio;
 pub mod group_media;
 // The group-call membership/control state moved to the neutral contract so the registry names it
@@ -105,12 +107,12 @@ pub use opus_packet::{OpusBandwidth, OpusMode, OpusPacketShape, opus_packet_shap
 pub use registry::{CallRegistry, PeerVideoTransition, VideoUpgradeToken};
 pub use session::{
     CallDirection, CallPhase, CallSession, MediaPipeline, MediaPipelineParams, VideoPipeline,
-    VideoPipelineParams,
+    VideoPipelineParams, VideoReassemblyStats,
 };
 pub use tap::{InMemoryTap, PacketDir, PacketTap, TappedFactory, TappedTransport};
 pub use transport::{
-    RelayDisconnectReason, RelayEndpointParams, RelayTransport, RelayTransportEvent,
-    RelayTransportFactory, RelayTransportProvider,
+    RelayDisconnectReason, RelayEndpointParams, RelayResult, RelayTransport, RelayTransportError,
+    RelayTransportErrorKind, RelayTransportEvent, RelayTransportFactory, RelayTransportProvider,
 };
 
 // Internal crypto/framing primitives (`crypt_payload`, `derive_e2e_keys`, `SframeSession`,
@@ -202,6 +204,7 @@ mod fuzz_tests {
                 let _ = rtp::rtp_header_byte_length(&b);
                 let _ = rtp::parse_rtp_header(&b);
                 let _ = rtp::parse_whatsapp_media_frame_info(&b);
+                let _ = rtp::parse_whatsapp_media_time_offset(&b);
                 // RTCP
                 let _ = rtcp::is_rtcp_packet(&b);
                 let _ = rtcp::rtcp_payload_type(&b);

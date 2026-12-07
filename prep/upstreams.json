@@ -9,15 +9,15 @@
   "sources": {
     "whatsapp-rust": {
       "repository": "https://github.com/oxidezap/whatsapp-rust",
-      "revision": "0dc38af07632f48f0cf6c66df285f1643fc22b95",
-      "package_version": "0.7.0",
+      "revision": "c163ae29bb80c3e063564aa8864852ced2d66196",
+      "package_version": "0.8.0",
       "role": "protocol dependency, consumed unchanged through a Heya adapter where possible",
       "license": "MIT",
       "calling": "Public voip feature and PCM CallHandle facade; SDK supplies negotiation, encryption, MLOW/Opus and relay transport unchanged. Heya supplies finite platform audio I/O and call presentation.",
       "patches": [
         {
           "path": "patches/document-thumbnail.patch",
-          "sha256": "48725c40ebeb152f8cd639f55918fadd28313b1365d6ea08fa91a6ae484ef729",
+          "sha256": "67c97151141dec2deaa7b74c6d5a4f30bc89abda067b4289935d3afadcbdb727",
           "crate": "wacore",
           "vendored_path": "vendor/wacore",
           "status": "local, not submitted",
@@ -25,15 +25,15 @@
         },
         {
           "path": "patches/album-child.patch",
-          "sha256": "e1d83cc97eb575066b26e6d61a061e8404d5f94abdc70fccbd5e95814a27957d",
+          "sha256": "500a07a11f7172ebdc214bf4ffc519031d39dbfc77f4ab28b1b04f8497f97937",
           "crate": "wacore",
           "vendored_path": "vendor/wacore",
           "status": "local, not submitted",
-          "reason": "Associated-child album wrappers are not unwrapped by the public message/media helpers, including view-once detection"
+          "reason": "MessageExt::is_view_once does not look inside associated-child album wrappers"
         },
         {
           "path": "patches/video-preview-core.patch",
-          "sha256": "a195cf77e9de878e1f4f5234bd9a7654508f271e219338a03686be674bf29269",
+          "sha256": "d809776050de51f8723f37c32ffb0f6bd7bea240829ebf303ea276d8df8e15c6",
           "crate": "wacore",
           "vendored_path": "vendor/wacore",
           "status": "local, not submitted",
@@ -41,7 +41,7 @@
         },
         {
           "path": "patches/video-preview-client.patch",
-          "sha256": "b217c099333bfd042092be0287304a6d1eb9e0ddacf51b0d465f0dbbd2181b4d",
+          "sha256": "edead21616ed2b67655c31fdd6e7615704fad8586c0f925abca297cdf83dea7f",
           "crate": "whatsapp-rust",
           "vendored_path": "vendor/whatsapp-rust",
           "status": "local, not submitted",
@@ -49,7 +49,7 @@
         },
         {
           "path": "patches/call-log-writer.patch",
-          "sha256": "cfa6aef2d3b58bafe31f29f1537ccc01ff3d1ee196e43140bb63a37c1153e7cb",
+          "sha256": "f989328edd3623bc2d6a3d875b0f7438d16f7b1f2bfd8273a548483ac7f904b8",
           "crate": "whatsapp-rust",
           "vendored_path": "vendor/whatsapp-rust",
           "status": "local, not submitted",
@@ -60,16 +60,24 @@
           "crate": "wacore",
           "reason": "MessageExt::is_view_once misses the inline PTV video flag",
           "status": "local; not submitted",
-          "sha256": "22756ff33f3d392b6ad2a4624a80fcb040e35f6f6f14a144c270e4c85161ba21",
+          "sha256": "b8dacbe749ef207addc038b72b81533b2ce59bf1b0c3e47910cc8750401cfb70",
           "vendored_path": "vendor/wacore"
         },
         {
           "path": "patches/poll-creation-options.patch",
-          "sha256": "5af4b2af2b52a8436196e265057ba2ffc5dfb309f8c6df3df74f9a1152df2a6e",
+          "sha256": "fd85e9a91c0a0e6494a4191268675e1100f496d58db9ecbf9a1e28c05000c659",
           "crate": "whatsapp-rust",
           "vendored_path": "vendor/whatsapp-rust",
           "status": "local, not submitted",
           "reason": "Public creation send accepting caller-owned SendOptions while returning the actual PN/LID sender required for poll vote encryption"
+        },
+        {
+          "path": "patches/labels-test-snapshot.patch",
+          "sha256": "4640b1ef94eda741b30bd5d7ca8b116b93b59c3123b4da148d4ea38fca39c418",
+          "crate": "whatsapp-rust",
+          "vendored_path": "vendor/whatsapp-rust",
+          "status": "local, not submitted",
+          "reason": "Upstream labels test module does not compile at this revision; test code only"
         }
       ],
       "video_preview_reference": {

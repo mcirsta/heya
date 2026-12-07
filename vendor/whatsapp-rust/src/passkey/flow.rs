@@ -103,11 +103,7 @@ impl ShortcakeSession {
         let mut new_adv_secret = [0u8; 32];
         rand::make_rng::<rand::rngs::StdRng>().fill(&mut new_adv_secret);
 
-        let companion_pub: [u8; 32] = keypair
-            .public_key
-            .public_key_bytes()
-            .try_into()
-            .map_err(|_| PasskeyError::Flow("ephemeral public key is not 32 bytes".into()))?;
+        let companion_pub = *keypair.public_key.public_key_bytes();
         let identity = ShortcakeUtils::build_companion_ephemeral_identity(
             &companion_pub,
             device_type,
@@ -389,18 +385,8 @@ impl ShortcakeIo for Client {
 
     fn device_material(&self) -> Result<DeviceMaterial, PasskeyError> {
         let snapshot = self.persistence_manager.get_device_snapshot();
-        let noise_public: [u8; 32] = snapshot
-            .noise_key
-            .public_key
-            .public_key_bytes()
-            .try_into()
-            .map_err(|_| PasskeyError::Flow("noise public key is not 32 bytes".into()))?;
-        let identity_public: [u8; 32] = snapshot
-            .identity_key
-            .public_key
-            .public_key_bytes()
-            .try_into()
-            .map_err(|_| PasskeyError::Flow("identity public key is not 32 bytes".into()))?;
+        let noise_public = *snapshot.noise_key.public_key.public_key_bytes();
+        let identity_public = *snapshot.identity_key.public_key.public_key_bytes();
         Ok(DeviceMaterial {
             noise_public,
             identity_public,
@@ -659,11 +645,11 @@ mod tests {
     use super::*;
     use crate::test_utils::{TestEventCollector, create_test_client, node_to_owned_ref};
     use crate::types::events::EventHandler;
-    use buffa::Message as _;
     use std::sync::Mutex;
     use std::time::Duration;
     use wacore::libsignal::protocol::PublicKey;
     use wacore::stanza::wire_tags::NotificationType;
+    use waproto::protobuf::Message as _;
     use waproto::whatsapp as wa;
 
     fn server_notification(notif_type: &'static str, child: Option<Node>) -> Arc<OwnedNodeRef> {
@@ -802,7 +788,7 @@ mod tests {
 
         // primary's ephemeral identity
         let primary_kp = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
-        let primary_pub: [u8; 32] = primary_kp.public_key.public_key_bytes().try_into().unwrap();
+        let primary_pub: [u8; 32] = *primary_kp.public_key.public_key_bytes();
         let primary_nonce = [0x77u8; 32];
         let primary_bytes = {
             let mut proto = wa::PrimaryEphemeralIdentity::default();
@@ -1036,7 +1022,7 @@ mod tests {
             proto
         };
         let child = NodeBuilder::new(TAG_PRIMARY_EPHEMERAL_IDENTITY)
-            .bytes(buffa::Message::encode_to_vec(&primary))
+            .bytes(waproto::protobuf::Message::encode_to_vec(&primary))
             .build();
         client
             .process_node(server_notification(

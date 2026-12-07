@@ -10,13 +10,15 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / '.references/whatsapp-rust'
 DEST = ROOT / 'vendor/wacore'
-REV = '0dc38af07632f48f0cf6c66df285f1643fc22b95'
+REV = 'c163ae29bb80c3e063564aa8864852ced2d66196'
 URL = 'https://github.com/oxidezap/whatsapp-rust'
 assert subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text=True).strip() == REV
 assert not subprocess.check_output(['git', '-C', str(SOURCE), 'diff', 'HEAD', '--', 'wacore', 'Cargo.toml'])
 ws = tomllib.loads((SOURCE / 'Cargo.toml').read_text())['workspace']
 DEST.mkdir(parents=True, exist_ok=True)
 for name in ['src', 'tests', 'benches', 'examples']:
+    # Replace the tree, so files upstream removed do not linger.
+    shutil.rmtree(DEST / name, ignore_errors=True)
     shutil.copytree(SOURCE / 'wacore' / name, DEST / name, dirs_exist_ok=True)
 for name in ['build.rs']:
     shutil.copyfile(SOURCE / 'wacore' / name, DEST / name)

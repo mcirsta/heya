@@ -14,7 +14,7 @@ fn event(events: &Events, jid: &str, online: bool, seen: Option<i64>) {
             } else {
                 PresenceStatus::Unavailable
             })
-            .maybe_last_seen(seen.and_then(|s| chrono::DateTime::from_timestamp(s, 0)))
+            .maybe_last_seen(seen.and_then(whatsapp_rust::Timestamp::from_secs))
             .build(),
     )));
 }

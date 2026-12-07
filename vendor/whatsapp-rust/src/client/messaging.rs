@@ -22,9 +22,7 @@ impl Client {
         let noise_socket = self.get_noise_socket()?;
         // Wire bytes and the last-sent timestamp are recorded by the noise
         // sender task at the actual transport write.
-        noise_socket
-            .encrypt_and_send(bytes::Bytes::from(plaintext))
-            .await?;
+        noise_socket.encrypt_and_send(plaintext.into()).await?;
         Ok(())
     }
 
@@ -54,10 +52,20 @@ impl Client {
     /// [`MAX_INLINE_BURST`](Self::MAX_INLINE_BURST), so it does not allocate
     /// either; beyond that the spill is one allocation, which is what the
     /// previous `join_all` cost every time.
-    pub(crate) async fn send_raw_bytes_burst(
+    pub(crate) async fn send_raw_bytes_burst<P: Into<bytes::Bytes>>(
         &self,
-        frames: &mut Vec<Vec<u8>>,
+        frames: &mut Vec<P>,
         results: &mut Vec<crate::socket::error::EncryptSendResult>,
+    ) -> Result<(), ClientError> {
+        self.send_raw_bytes_burst_scoped(frames, results, None)
+            .await
+    }
+
+    pub(crate) async fn send_raw_bytes_burst_scoped<P: Into<bytes::Bytes>>(
+        &self,
+        frames: &mut Vec<P>,
+        results: &mut Vec<crate::socket::error::EncryptSendResult>,
+        shutdown: Option<&wacore::runtime::ShutdownSignal>,
     ) -> Result<(), ClientError> {
         results.clear();
         let noise_socket = match self.get_noise_socket() {
@@ -67,13 +75,16 @@ impl Client {
                 return Err(error);
             }
         };
+        // Capture the socket before checking the original scope. A reconnect
+        // after this check can only leave us sending to the old socket; it can
+        // never redirect an old ACK onto the replacement connection.
+        if shutdown.is_some_and(wacore::runtime::ShutdownSignal::is_fired) {
+            frames.clear();
+            return Err(ClientError::NotConnected);
+        }
         if frames.len() == 1 {
             let plaintext = frames.pop().expect("length checked");
-            results.push(
-                noise_socket
-                    .encrypt_and_send(bytes::Bytes::from(plaintext))
-                    .await,
-            );
+            results.push(noise_socket.encrypt_and_send(plaintext.into()).await);
             return Ok(());
         }
         // Every frame is enqueued before any is awaited, which is what lets the
@@ -94,10 +105,7 @@ impl Client {
                 frames_after_enqueue_failed += 1;
                 continue;
             }
-            match noise_socket
-                .enqueue_send(bytes::Bytes::from(plaintext))
-                .await
-            {
+            match noise_socket.enqueue_send(plaintext.into()).await {
                 Ok(receiver) => receivers.push(receiver),
                 Err(_) => frames_after_enqueue_failed = 1,
             }
@@ -132,12 +140,51 @@ impl Client {
         Ok(())
     }
 
+    /// Hold the captured socket across enqueue awaits, so a reconnect cannot
+    /// publish an old recovery request on the replacement socket.
+    pub(crate) async fn send_node_observed_in_scope(
+        &self,
+        node: Node,
+        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        generation: u64,
+        socket: Arc<NoiseSocket>,
+    ) -> Result<(), ClientError> {
+        if self.connection_generation.load(Ordering::Acquire) != generation
+            || self.authenticated_generation.load(Ordering::SeqCst) != generation
+            || !self.can_reach_server()
+        {
+            return Err(ClientError::StaleConnectionGeneration);
+        }
+        self.send_node_on_socket_observed(node, observer, socket)
+            .await
+    }
+
+    pub(crate) async fn send_node_on_socket_observed(
+        &self,
+        node: Node,
+        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        socket: Arc<NoiseSocket>,
+    ) -> Result<(), ClientError> {
+        let plaintext = self.marshal_node_for_send(node)?;
+        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        let receiver = socket
+            .enqueue_send_observed(plaintext.into(), observer)
+            .await?;
+        NoiseSocket::await_send(receiver).await?;
+        Ok(())
+    }
+
+    pub(crate) fn sent_node_observed(&self) -> bool {
+        self.sent_node_waiter_count.load(Ordering::Acquire) > 0
+            || log::log_enabled!(target: "Client/Send", log::Level::Debug)
+    }
+
     /// Everything [`send_node`](Client::send_node) does short of the send:
     /// logging, waiter resolution and marshalling. Split out so a burst can
     /// marshal its whole batch before touching the socket, which is what keeps
     /// the sends orderable.
     pub(crate) fn marshal_node_for_send(&self, node: Node) -> Result<Vec<u8>, ClientError> {
-        debug!(target: "Client/Send", "{}", DisplayableNode(&node));
+        debug!(target: "Client/Send", "{}", StanzaSummary::from(&node));
         if self.sent_node_waiter_count.load(Ordering::Acquire) > 0 {
             self.resolve_sent_node_waiters(&Arc::new(node.clone()));
         }
@@ -163,7 +210,11 @@ impl Client {
             return;
         }
 
-        let Some((node, _sequence)) = self.unified_session.prepare_send().await else {
+        let Some((node, _sequence)) = self
+            .unified_session
+            .prepare_send_at(self.runtime.wall_time_millis())
+            .await
+        else {
             return;
         };
 
@@ -200,29 +251,24 @@ impl Client {
                     "invalid original creator".into(),
                 ));
             }
-            return self
-                .edit_message_encrypted_inner(
-                    to.clone(),
-                    id,
-                    secret.as_bytes(),
-                    Arc::unwrap_or_clone(request.content),
-                    Some(creator),
-                    stanza_id,
-                )
-                .await;
+            // Secret-specific routing must not enlarge the ordinary edit frame.
+            return Box::pin(self.edit_message_encrypted_inner(
+                to.clone(),
+                id,
+                secret.as_bytes(),
+                *request.content,
+                Some(creator),
+                stanza_id,
+            ))
+            .await;
         }
         if to.is_group() && self.is_community_announce_group(to).await? {
             return Err(crate::SendError::InvalidRequest(
                 "community announcement group edits require EditRequest::with_secret and the original message secret".into(),
             ));
         }
-        self.edit_message_inner(
-            to.clone(),
-            id,
-            Arc::unwrap_or_clone(request.content),
-            stanza_id,
-        )
-        .await
+        self.edit_message_inner(to.clone(), id, move || request.content, stanza_id)
+            .await
     }
 
     /// Explicit raw chat/id escape for hosts composing their own edit addressing.
@@ -245,7 +291,7 @@ impl Client {
         self.edit_message_inner(
             to.into(),
             id.into_string(),
-            new_content,
+            move || Box::new(new_content),
             options.stanza_id.map(crate::StanzaId::into_string),
         )
         .await
@@ -253,12 +299,14 @@ impl Client {
 
     /// Shared edit-send flow for the canonical request and explicit raw path.
     /// `request_id` borrows the outer stanza id; `None` generates a fresh id.
+    /// Defer unwrapping shared content until routing finishes, while raw callers
+    /// can transfer their owned content without another allocation.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.edit", level = "debug", skip_all, fields(to = %to.observe()), err(Debug)))]
     async fn edit_message_inner(
         &self,
         to: Jid,
         original_id: String,
-        new_content: wa::Message,
+        new_content: impl FnOnce() -> Box<wa::Message>,
         request_id: Option<String>,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         // WhatsApp Web uses getMeUserLidOrJidForChat(chat, EditMessage) which
@@ -266,8 +314,7 @@ impl Client {
         let participant = if to.is_group() {
             Some(
                 self.get_own_jid_for_group(&to)
-                    .await
-                    .map_err(crate::send::SendError::from_anyhow)?
+                    .await?
                     .to_non_ad()
                     .to_string(),
             )
@@ -282,8 +329,8 @@ impl Client {
             &to,
             original_id,
             participant,
-            new_content,
-            wacore::time::now_millis(),
+            new_content(),
+            self.runtime.wall_time_millis(),
         );
 
         // Default (`request_id = None`) uses a fresh stanza ID instead of
@@ -363,10 +410,7 @@ impl Client {
         }
 
         let self_jid = if to.is_group() {
-            self.get_own_jid_for_group(&to)
-                .await
-                .map_err(SendError::from_anyhow)?
-                .to_non_ad()
+            self.get_own_jid_for_group(&to).await?.to_non_ad()
         } else {
             // The current DM editor uses the sending namespace (LID for bots),
             // independently of the original creation's captured creator.
@@ -381,7 +425,7 @@ impl Client {
             None
         };
 
-        let envelope = build_secret_message_edit(
+        let envelope = build_secret_message_edit_at(
             &to,
             &original_id,
             participant,
@@ -389,6 +433,7 @@ impl Client {
             &self_jid.to_string(),
             message_secret,
             new_content,
+            self.runtime.wall_time_millis(),
         )?;
 
         self.send_built_message(
@@ -407,8 +452,8 @@ impl Client {
         to: &Jid,
         server_id: u64,
         reaction: &str,
-    ) -> Result<String, anyhow::Error> {
-        let request_id = self.generate_message_id_at(wacore::time::now_secs_u64());
+    ) -> Result<String, ClientError> {
+        let request_id = self.generate_message_id_at(self.runtime.wall_time_secs_u64());
 
         let stanza = NodeBuilder::new("message")
             .attr("to", to)
@@ -423,25 +468,6 @@ impl Client {
     }
 
     /// Register a oneshot waiter for a server ack by message ID.
-    /// Returns the receiver — caller sends the node separately and awaits this in background.
-    /// Sync: registration is just a `std::sync::Mutex` insert (no await).
-    /// Register a waiter that receives the ack node itself.
-    ///
-    /// VoIP reads the relay from its ACK. Group-history uses the guarded,
-    /// non-replacing variant below so concurrent retries cannot steal waiters.
-    /// A phash check does not need the node, which is why ordinary sends use
-    /// [`Self::register_phash_waiter`].
-    #[cfg(feature = "voip-control")]
-    pub(crate) fn register_ack_waiter(
-        &self,
-        message_id: &str,
-    ) -> futures::channel::oneshot::Receiver<Arc<wacore_binary::OwnedNodeRef>> {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.response_waiters_guard()
-            .insert(message_id.to_string(), ResponseWaiter::Iq(tx));
-        rx
-    }
-
     /// Register an ACK waiter only if this message ID is not already pending.
     /// Returns the entry generation so timeout cleanup cannot remove a newer
     /// waiter that reuses the same ID after this one was consumed.
@@ -671,7 +697,8 @@ impl Client {
 /// Encrypt the edit protocol message under the original creation's secret.
 /// The replacement content selects both the envelope kind and HKDF use case;
 /// the addressing reference alone does not describe the original body kind.
-fn build_secret_message_edit(
+#[allow(clippy::too_many_arguments)]
+fn build_secret_message_edit_at(
     to: &Jid,
     original_id: &str,
     participant: Option<String>,
@@ -679,7 +706,8 @@ fn build_secret_message_edit(
     self_jid_str: &str,
     message_secret: &[u8],
     new_content: wa::Message,
-) -> Result<wa::Message, anyhow::Error> {
+    timestamp_ms: i64,
+) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
     use wa::message::secret_encrypted_message::SecretEncType;
     use wacore::secret_enc_addon::{AddonContext, ModificationType, encrypt_addon};
 
@@ -700,8 +728,8 @@ fn build_secret_message_edit(
         to,
         original_id.to_string(),
         participant.clone(),
-        new_content,
-        wacore::time::now_millis(),
+        Box::new(new_content),
+        timestamp_ms,
     );
 
     // The creator is the original cryptographic namespace, not a routing alias.
@@ -719,9 +747,9 @@ fn build_secret_message_edit(
 
     Ok({
         let mut proto = wa::Message::default();
-        proto.secret_encrypted_message = buffa::MessageField::some({
+        proto.secret_encrypted_message = waproto::protobuf::MessageField::some({
             let mut proto = wa::message::SecretEncryptedMessage::default();
-            proto.target_message_key = buffa::MessageField::some({
+            proto.target_message_key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some(to.to_string());
                 proto.from_me = Some(true);
@@ -735,7 +763,7 @@ fn build_secret_message_edit(
             proto.remote_key_id = None;
             proto
         });
-        proto.message_context_info = buffa::MessageField::some({
+        proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
             proto.message_secret = Some(message_secret.to_vec());
             proto
@@ -745,8 +773,69 @@ fn build_secret_message_edit(
 }
 
 #[cfg(test)]
+fn build_secret_message_edit(
+    to: &Jid,
+    original_id: &str,
+    participant: Option<String>,
+    creator_jid_str: &str,
+    self_jid_str: &str,
+    message_secret: &[u8],
+    new_content: wa::Message,
+) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
+    build_secret_message_edit_at(
+        to,
+        original_id,
+        participant,
+        creator_jid_str,
+        self_jid_str,
+        message_secret,
+        new_content,
+        wacore::time::now_millis(),
+    )
+}
+
+#[cfg(test)]
 mod secret_message_edit_tests {
     use super::*;
+
+    #[test]
+    fn secret_message_edit_preserves_invalid_secret_error() {
+        let to: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
+        let error = build_secret_message_edit(
+            &to,
+            "ORIGINAL",
+            None,
+            "15550000002@s.whatsapp.net",
+            "15550000002@s.whatsapp.net",
+            &[0; 3],
+            wa::Message::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            wacore::secret_enc_addon::AddonError::InvalidSecretSize {
+                expected: 32,
+                got: 3
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_edit_inner_frame_is_bounded_and_preserves_login_validation() {
+        let client = crate::test_utils::create_test_client().await;
+        let chat = Jid::pn("15550000001");
+        let id = crate::MessageId::new("FRAME-REGRESSION").unwrap();
+        let target = crate::MessageRef::new(&chat, id, None, true).unwrap();
+        let future = client.edit_request_inner(crate::EditRequest::new(target, {
+            let mut content = wa::Message::default();
+            content.conversation = Some("replacement".into());
+            content
+        }));
+        let bytes = size_of_val(&future);
+        let budget = if usize::BITS == 64 { 2048 } else { 1024 };
+        assert!(bytes <= budget, "inner edit frame: {bytes} > {budget}");
+        assert!(matches!(future.await, Err(crate::SendError::NotLoggedIn)));
+    }
 
     #[test]
     fn secret_edit_content_kind_and_hkdf_stay_paired() {

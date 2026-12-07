@@ -29,6 +29,7 @@ pub(crate) mod test_alloc {
         live: AtomicI64,
         allocs: AtomicU64,
         max: AtomicUsize,
+        peak: AtomicI64,
     }
 
     thread_local! {
@@ -94,9 +95,11 @@ pub(crate) mod test_alloc {
                 .flatten();
             if let Some(state) = owner {
                 with_registry(|owners| {
-                    state
+                    let live = state
                         .live
-                        .fetch_add(layout.size() as i64, Ordering::Relaxed);
+                        .fetch_add(layout.size() as i64, Ordering::Relaxed)
+                        + layout.size() as i64;
+                    state.peak.fetch_max(live, Ordering::Relaxed);
                     state.allocs.fetch_add(1, Ordering::Relaxed);
                     state.max.fetch_max(layout.size(), Ordering::Relaxed);
                     owners.insert(block.addr(), state);
@@ -156,6 +159,51 @@ pub(crate) mod test_alloc {
             }
         }
         min
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct HeapSample {
+        pub retained: i64,
+        pub peak: i64,
+        pub allocations: u64,
+    }
+
+    pub(crate) fn current_heap_sample() -> HeapSample {
+        ACTIVE.with(|active| {
+            let active = active.borrow();
+            let state = active.as_ref().expect("allocation scope is active");
+            HeapSample {
+                retained: state.live.load(Ordering::Relaxed),
+                peak: state.peak.load(Ordering::Relaxed),
+                allocations: state.allocs.load(Ordering::Relaxed),
+            }
+        })
+    }
+
+    /// Requested heap attributed to this synchronous thread scope, including
+    /// freed transient buffers in the peak. Excludes allocator overhead and
+    /// spawned async workers; their charges require separate lifetime tests.
+    pub(crate) fn heap_sample<T>(op: impl FnOnce() -> T) -> (HeapSample, T) {
+        let scope = Scope::enter();
+        let held = std::hint::black_box(op());
+        let sample = current_heap_sample();
+        drop(scope);
+        (sample, held)
+    }
+
+    #[test]
+    fn heap_sample_includes_freed_transient_buffers() {
+        let (sample, held) = heap_sample(|| {
+            let transient = vec![0_u8; 4096];
+            let held = vec![0_u8; 1024];
+            std::hint::black_box(&transient);
+            drop(transient);
+            held
+        });
+        assert_eq!(sample.retained, 1024);
+        assert_eq!(sample.peak, 5120);
+        assert_eq!(sample.allocations, 2);
+        drop(held);
     }
 
     fn live_sample<T>(op: impl FnOnce() -> T) -> ((i64, u64), T) {
@@ -366,6 +414,8 @@ pub(crate) mod test_alloc {
     }
 }
 
+pub use features::ChatLabelsRebuild;
+pub use features::{ChatLabelChange, GuardedLabels, LabelWriteOutcome};
 /// The app-state collections, named as they appear on the wire. Part of the
 /// public surface because [`Client::resync_app_state`] takes them.
 ///
@@ -374,10 +424,13 @@ pub(crate) mod test_alloc {
 /// name. `resync_app_state` rejects a request naming it.
 pub use wacore::appstate::patch_decode::WAPatchName;
 pub use wacore::appstate::schemas;
-pub use wacore::client_profile::ClientProfile;
+pub use wacore::client_profile::{ClientProfile, WebSubPlatform};
 pub use wacore::store::traits::StoredMessageSecret;
 /// Optional metrics emission (the `metrics` feature). No-op when the feature is off.
 pub use wacore::telemetry;
+pub use wacore::types::labels::{
+    ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
+};
 pub use wacore::types::message_ref::{
     MessageId, MessageRef, MessageRefError, NewsletterMessageRef, ServerMessageId, StanzaId,
 };
@@ -400,15 +453,14 @@ pub use waproto;
 // Third-party re-exports: these crates' types appear in the public API, so
 // consumers must name them; a direct dependency would have to version-match
 // this crate exactly.
-pub use anyhow;
 pub use async_channel;
 pub use async_trait::async_trait;
 pub use bytes;
 pub use futures;
 pub use serde;
 pub use serde_json;
-pub use wacore::chrono;
-pub use waproto::buffa;
+pub use wacore::time::{self, Timestamp};
+pub use waproto::protobuf;
 
 pub mod cache;
 pub use cache::Freshness;
@@ -417,21 +469,23 @@ pub(crate) mod resend_rate_limiter;
 
 pub mod cache_config;
 pub use cache_config::{
-    CacheConfig, CacheEntryConfig, CacheStores, MsgSecretPolicy, MsgSecretRetention,
-    OriginalMessageResolver,
+    AppStateDownloadConfig, CacheConfig, CacheEntryConfig, CacheStores, MsgSecretPolicy,
+    MsgSecretRetention, OriginalMessageResolver,
 };
 pub mod cache_store;
 pub(crate) mod pending_device_sync;
 pub(crate) mod sender_key_device_cache;
-pub use cache_store::CacheStore;
+pub use cache_store::{CacheError, CacheResult, CacheStore};
 pub mod http;
 pub mod types;
 
 pub mod client;
 pub(crate) mod flush_scope;
+mod inbound_queue;
 /// Shared base error for transport/connection concerns; the per-domain error
 /// types embed it.
 pub use client::ClientError;
+pub use client::StartupSyncError;
 pub use client::interceptor::{Interception, InterceptorHandle, StanzaInterceptor};
 pub use client::{
     AllocSnapshot, CollectionStats, HttpResourceReport, MemoryReport, ResourceReport,
@@ -445,19 +499,33 @@ pub use client::{
 };
 #[cfg(feature = "client-lifecycle")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]
-pub use client::{ClientLifecycle, ConnectionScope, ConnectionScopeState};
+pub use client::{ClientLifecycle, ConnectionScope, ConnectionScopeState, LifecycleError};
 pub use client::{
     ConflictKind, ConnectError, ConnectStage, DeregistrationOutcome, DeregistrationSkipReason,
     DrainOutcome, LogoutReport, ProtocolTerminalReason, Reachability, RunCompletionReason,
     SecretFlushReport, ShutdownReport, SignalMaintenanceError,
 };
+pub use client::{MappingLearningError, MappingStoreError};
 pub use client::{NodeFilter, NodeWaiter};
+pub use history_sync::HistorySyncError;
+pub use pdo::PdoError;
 pub use types::connect_admission::ConnectAdmission;
-pub use types::durability_hook::{HistorySyncCaptureHook, InboundDurabilityHook};
+pub use types::decrypt_failure_admission::{
+    DecryptFailureAdmission, DecryptFailureContext, DecryptFailureDecision,
+};
+pub use types::durability_hook::{
+    HistorySyncCaptureHook, HookError, HookResult, InboundDurabilityHook,
+};
+pub use types::group_notification_durability::GroupNotificationDurabilityHook;
+#[cfg(feature = "generated-group-notifications")]
+pub use types::group_notification_facts::{
+    GroupNotificationFacts, GroupNotificationFactsAlreadySet, GroupNotificationFactsProvider,
+};
 pub use types::history_sync_admission::{
     HistorySyncAdmission, HistorySyncDecision, HistorySyncMetadata,
 };
-pub use types::retry_admission::RetryAdmission;
+pub use types::history_sync_durability::{HistorySyncDurabilityHook, HistorySyncKey};
+pub use types::retry_admission::{RetryAdmission, RetryContext, RetryDecision};
 pub mod download;
 pub mod error;
 pub use error::{ErrorChainExt, ServerRejection, Sources};
@@ -482,21 +550,23 @@ pub mod plugins;
 #[cfg(feature = "plugins")]
 #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
 pub use plugins::{
-    ClientPlugin, PluginCapabilities, PluginCapability, PluginConnectionScope,
+    ClientPlugin, PluginCapabilities, PluginCapability, PluginClientInfo, PluginConnectionScope,
     PluginConnectionTasks, PluginContext, PluginCoreEventSubscription, PluginCoreEvents,
-    PluginEventEndpointConfig, PluginEventEndpointStats, PluginEventEnvelope, PluginEventOverflow,
-    PluginEventPayloadEncoding, PluginEventPublishError, PluginEventPublishReport,
-    PluginEventPublisherStats, PluginEventReceiveError, PluginEventRouteError, PluginEventRouter,
-    PluginEventRouterStats, PluginEventSelector, PluginEventSubscribeError,
-    PluginEventSubscription, PluginEventTopic, PluginEventTryReceiveError, PluginEvents,
-    PluginFuture, PluginHealth, PluginHostConfig, PluginHostStats, PluginInterceptorRegistration,
-    PluginIq, PluginIqError, PluginManifest, PluginMessaging, PluginMessagingError,
-    PluginPlanError, PluginResourceError, PluginStanzaInterception, PluginState, PluginStats,
-    PluginTasks, UntypedClientPlugin,
+    PluginError, PluginEventEndpointConfig, PluginEventEndpointStats, PluginEventEnvelope,
+    PluginEventOverflow, PluginEventPayloadEncoding, PluginEventPublishError,
+    PluginEventPublishReport, PluginEventPublisherStats, PluginEventReceiveError,
+    PluginEventRouteError, PluginEventRouter, PluginEventRouterStats, PluginEventSelector,
+    PluginEventSubscribeError, PluginEventSubscription, PluginEventTopic,
+    PluginEventTryReceiveError, PluginEvents, PluginFuture, PluginHealth, PluginHostConfig,
+    PluginHostStats, PluginInterceptorRegistration, PluginIq, PluginIqError, PluginIqInterceptor,
+    PluginIqReply, PluginIqReplyError, PluginManifest, PluginMessaging, PluginMessagingError,
+    PluginPlanError, PluginResourceError, PluginResult, PluginStanzaInterception, PluginState,
+    PluginStats, PluginTasks, UntypedClientPlugin,
 };
 pub mod request;
 pub(crate) mod signal_flush;
-pub use request::{IqError, RejectionStanza};
+pub use receipt::ReceiptError;
+pub use request::{IqEncodeError, IqError, RejectionStanza};
 #[cfg(feature = "tokio-runtime")]
 pub mod runtime_impl;
 // The module is the feature's; the type inside it is the target's (`tokio::spawn` needs threads).
@@ -505,6 +575,11 @@ pub mod runtime_impl;
 #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
 pub use runtime_impl::TokioRuntime;
 pub use wacore::runtime::Runtime;
+#[cfg(feature = "instance-clock")]
+pub use wacore::{
+    runtime::ClockedRuntime,
+    time::{Clock, ClockError, ClockReading, VirtualClock},
+};
 pub mod send;
 pub use send::{
     EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendOptions, SendRequest,
@@ -515,13 +590,21 @@ pub mod media;
 pub mod session;
 pub mod socket;
 pub mod store;
+#[cfg(feature = "mobile-core")]
+pub use features::{
+    MobileAppStatePolicy, MobileCompanionProvisionError, MobileCompanionSession,
+    MobileEphemeralKeyProvider, MobileLoginAttempt, MobileLoginOptionsProvider,
+    MobileMediaHttpProfile, PrimaryDeviceIdentityPolicy, PrimarySelfIdentityProfile,
+    RegisteredMobileSession, RegistrationLoginPhoneIdMapping, mobile, mobile_primary,
+    mobile_registration, mobile_session, validate_registration_login_profile,
+};
 pub mod transport;
 pub mod upload;
 #[cfg(feature = "voip-control")]
 pub mod voip;
 #[cfg(feature = "voip-control")]
 pub mod voip_control;
-pub use upload::UploadOptions;
+pub use upload::{ClientUploadError, UploadOptions};
 
 pub mod pdo;
 pub mod prekeys;
@@ -545,8 +628,8 @@ pub use features::{
     BotThemeMode, Bots, Business, BusinessCategory, BusinessError, BusinessHourMode, BusinessHours,
     BusinessHoursConfig, BusinessHoursUpdate, BusinessProfile, BusinessProfileUpdate,
     BusinessProfileUpdateError, CappingMvStatus, CappingOteStatus, CappingStatus, Catalog,
-    CatalogOptions, ChatActions, ChatActivity, ChatStateError, Chatstate, Collection,
-    CollectionOptions, Collections, Comments, Community, CommunityConfigurationStep,
+    CatalogOptions, ChatActions, ChatActivity, ChatStateError, Chatstate, ClearChatOptions,
+    Collection, CollectionOptions, Collections, Comments, Community, CommunityConfigurationStep,
     CommunityError, CommunitySubgroup, ContactError, Contacts, CoverPhotoUpload,
     CreateCommunityOptions, CreateCommunityResult, CreateGroupResult, CreateSubgroupOptions,
     DayOfWeek, EncType, EncryptedEdit, EventCreationParams, EventResponseType, Events,
@@ -557,8 +640,8 @@ pub use features::{
     GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
     GroupProfilePictureOutcome, GroupSubject, Groups, GrowthLockInfo, HistorySharePreparation,
     ImporterAddress, InviteInfoError, IsOnWhatsAppResult, JoinGroupResult, Labels,
-    LinkSubgroupOptions, LinkSubgroupsResult, MediaRetryResult, MediaReupload, MediaReuploadError,
-    MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
+    LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult, MediaReupload,
+    MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
     MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest, MessageEditError,
     MessageRetransmission, Mex, MexError, MexErrorExtensions, MexFatalError, MexGraphQLError,
     MexRequest, MexResponse, NackReason, NewChatMessageCapping, Newsletter, NewsletterAdminInfo,
@@ -572,15 +655,21 @@ pub use features::{
     PresenceStatus, PreviousDescription, Price, Product, ProductAvailability, ProductImage,
     ProductVideo, Profile, ProfileError, ProfilePicture, ProfilePictureLookup, QuickReplies,
     ReachoutTimelock, ReportedGroupMessage, ReportedGroupMessages, RetryReason, RetryRequestError,
-    RetryRequestOptions, RetryRequestOutcome, SalePrice, SecretEncKind, SecretEncrypted,
-    SetProfilePictureResponse, Signal, SignalError, SignalSessionInfo, SignalSessionMigration,
-    StanzaRejection, StanzaResponseError, Status, StatusPrivacySetting, StatusSendOptions,
-    SubgroupFailure, SubgroupKind, SubgroupVisibility, SyncActionMessageRange, TcToken,
-    TcTokenError, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UnlinkSubgroupsResult, UserInfo,
+    RetryRequestOptions, RetryRequestOutcome, SalePrice, SecretDecryptError, SecretEncKind,
+    SecretEncrypted, SecurityCodeVersion, SetProfilePictureResponse, Signal, SignalError,
+    SignalSessionInfo, SignalSessionMigration, StanzaRejection, StanzaResponseError,
+    StarredMessages, Status, StatusPrivacySetting, StatusSendOptions, SubgroupFailure,
+    SubgroupKind, SubgroupVisibility, SyncActionMessageRange, TcToken, TcTokenError,
+    TextStatusExpiry, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UnlinkSubgroupsResult, UserInfo,
     UsernameLookup, UsernameLookupError, UsernameLookupUser, UsyncSubprotocolError,
     VariantProperty, VerifiedName, message_range,
 };
 pub use features::{CreatedEvent, CreatedPoll, EventRef, MexDoc, MexOperation, PollRef};
+pub use features::{
+    PreparedScheduledMessage, Scheduled, ScheduledAcknowledgement, ScheduledCryptoError,
+    ScheduledError, ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey,
+    ScheduledSendResult, UnscheduledSendResult,
+};
 
 pub use features::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 
@@ -611,7 +700,9 @@ pub mod prelude {
     };
     #[cfg(feature = "client-lifecycle")]
     #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]
-    pub use crate::client::{ClientLifecycle, ConnectionScope, ConnectionScopeState};
+    pub use crate::client::{
+        ClientLifecycle, ConnectionScope, ConnectionScopeState, LifecycleError,
+    };
     pub use crate::client::{
         ConflictKind, ConnectError, ConnectStage, DeregistrationOutcome, DeregistrationSkipReason,
         DrainOutcome, LogoutReport, ProtocolTerminalReason, RunCompletionReason, SecretFlushReport,
@@ -624,10 +715,10 @@ pub mod prelude {
         PluginCoreEventSubscription, PluginEventEndpointConfig, PluginEventOverflow,
         PluginEventPayloadEncoding, PluginEventRouter, PluginEventSelector,
         PluginEventSubscription, PluginEventTopic, PluginEvents, PluginFuture, PluginHostConfig,
-        PluginInterceptorRegistration, PluginManifest, PluginStanzaInterception,
-        UntypedClientPlugin,
+        PluginInterceptorRegistration, PluginIqInterceptor, PluginIqReply, PluginManifest,
+        PluginStanzaInterception, UntypedClientPlugin,
     };
-    pub use crate::request::{IqError, RejectionStanza};
+    pub use crate::request::{IqEncodeError, IqError, RejectionStanza};
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     pub use crate::runtime_impl::TokioRuntime;
     pub use crate::send::{
@@ -651,10 +742,7 @@ pub mod prelude {
         MessageId, MessageRef, MessageRefError, NewsletterMessageRef, ServerMessageId, StanzaId,
     };
     pub use wacore::proto_helpers::{MessageBuilderExt, MessageExt};
-    /// Optional sub-message wrapper in `wa::Message` literals.
-    pub use waproto::buffa::MessageField;
-    /// The protobuf namespace (`wa::Message`, `wa::message::*`).
-    pub use waproto::whatsapp as wa;
+    pub use waproto::prelude::*;
 }
 
 pub use spam_report::{SpamFlow, SpamReportRequest, SpamReportResult};
@@ -675,3 +763,5 @@ pub mod test_support;
 
 #[cfg(test)]
 mod reexports_test;
+
+mod logging;

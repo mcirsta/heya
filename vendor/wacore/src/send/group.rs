@@ -7,8 +7,8 @@ use super::*;
 /// by both normal and targeted sends.
 pub fn retain_skdm_distribution_targets(devices: &mut Vec<Jid>, own_sending_jid: &Jid) {
     devices.retain(|device| {
-        !(device.user == own_sending_jid.user && device.device == own_sending_jid.device)
-            && !device.is_hosted()
+        !((device.user == own_sending_jid.user && device.device == own_sending_jid.device)
+            || device.is_hosted())
     });
 }
 
@@ -51,12 +51,12 @@ pub struct PreparedGroupStanza {
 #[error("required sender-key distribution failed")]
 pub struct RequiredSenderKeyDistributionError {
     #[source]
-    source: anyhow::Error,
+    source: RequiredDistributionCause,
     stale_device_users: Vec<String>,
 }
 
 impl RequiredSenderKeyDistributionError {
-    fn new(source: anyhow::Error, stale_device_users: Vec<String>) -> Self {
+    fn new(source: RequiredDistributionCause, stale_device_users: Vec<String>) -> Self {
         Self {
             source,
             stale_device_users,
@@ -65,6 +65,53 @@ impl RequiredSenderKeyDistributionError {
 
     pub fn stale_device_users(&self) -> &[String] {
         &self.stale_device_users
+    }
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum RequiredDistributionCause {
+    #[error("{0}")]
+    Device(#[source] crate::error::BoxedErrorSource<DeviceEncryptionError>),
+    #[error("sender-key distribution encrypted {encrypted} of {required} required targets")]
+    Incomplete { encrypted: usize, required: usize },
+}
+
+debug_as_display!(RequiredDistributionCause);
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum GroupStanzaError {
+    #[error("{0}")]
+    DeviceIdentity(#[from] DeviceIdentityError),
+    #[error("{0}")]
+    Resolver(#[source] crate::error::BoxedErrorSource<crate::client::context::SendContextError>),
+    #[error("required sender-key distribution has no targets")]
+    MissingDistributionTargets,
+    #[error("a pre-resolved group encryption address is missing")]
+    MissingResolvedAddress,
+    #[error("required sender-key session setup failed")]
+    SessionSetup(#[source] crate::error::BoxedErrorSource<SessionSetupError>),
+    #[error("{0}")]
+    RequiredDistribution(
+        #[source] crate::error::BoxedErrorSource<RequiredSenderKeyDistributionError>,
+    ),
+    #[error("{0}")]
+    SenderKeyCreation(
+        #[source] crate::error::BoxedErrorSource<crate::libsignal::protocol::SignalProtocolError>,
+    ),
+    #[error("group encrypt failed: {}", crate::diagnostics::ErrorSummary(.0.as_ref()))]
+    GroupEncrypt(
+        #[source] crate::error::BoxedErrorSource<crate::libsignal::protocol::SignalProtocolError>,
+    ),
+}
+
+impl GroupStanzaError {
+    pub fn signal_error(&self) -> Option<&crate::libsignal::protocol::SignalProtocolError> {
+        match self {
+            Self::SenderKeyCreation(error) | Self::GroupEncrypt(error) => Some(error),
+            _ => None,
+        }
     }
 }
 
@@ -95,16 +142,37 @@ pub struct GroupStanzaRequest<'a> {
     pub pre_encoded: Option<&'a [u8]>,
 }
 
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(name = "wa.send.group_prepare", level = "debug", skip_all, err(Debug))
-)]
 pub async fn prepare_group_stanza(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: GroupStanzaRequest<'_>,
-) -> Result<PreparedGroupStanza> {
+) -> Result<PreparedGroupStanza, GroupStanzaError> {
+    prepare_group_stanza_resolved(runtime, stores, resolver, request, None).await
+}
+
+/// Prepare a group send with optional frozen device-to-Signal addresses.
+/// When supplied, the map must cover every distribution target; missing
+/// entries fail rather than looking up a mapping outside the caller's locks.
+///
+/// A mapped LID address is preferred, but an existing session at the
+/// device's own PN address is still used when the LID has none, as in
+/// [`ensure_sessions_for_devices_resolved`]. A caller that serializes session
+/// access itself must therefore hold the locks of both the device address and
+/// its mapped address for the whole call.
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "wa.send.group_prepare", level = "debug", skip_all, err(Debug))
+)]
+pub async fn prepare_group_stanza_resolved(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: GroupStanzaRequest<'_>,
+    signal_addresses: Option<&std::collections::HashMap<Jid, Jid>>,
+) -> Result<PreparedGroupStanza, GroupStanzaError> {
+    let sender_role = resolver.sender_identity_role();
+    sender_role.validate()?;
     let GroupStanzaRequest {
         group: group_info,
         own_jid,
@@ -155,11 +223,6 @@ pub async fn prepare_group_stanza(
         ),
         None => generate_reporting_token(message, request_id, to_jid, to_jid, existing_secret),
     };
-
-    // The reporting token's MessageContextInfo (message_secret + version) is spliced
-    // onto the encoded plaintext instead of deep-cloning the whole message via
-    // prepare_message_with_context just to attach two fields.
-    let reporting_context = reporting_result.as_ref().map(reporting_context_info);
 
     let own_base_jid = own_sending_jid.to_non_ad();
 
@@ -233,7 +296,13 @@ pub async fn prepare_group_stanza(
             jids_to_resolve.len()
         );
 
-        let mut resolved_list = resolver.resolve_devices(&jids_to_resolve).await?;
+        let mut resolved_list =
+            resolver
+                .resolve_devices(&jids_to_resolve)
+                .await
+                .map_err(|error| {
+                    GroupStanzaError::Resolver(crate::error::BoxedErrorSource::new(error))
+                })?;
 
         // For LID groups, convert phone-based device JIDs back to LID format
         // This is necessary because WhatsApp Web expects LID addressing in SKDM <to> nodes
@@ -287,7 +356,7 @@ pub async fn prepare_group_stanza(
     if distribution_policy == SenderKeyDistributionPolicy::Required
         && distribution_list.as_ref().is_none_or(Vec::is_empty)
     {
-        bail!("required sender-key distribution has no targets");
+        return Err(GroupStanzaError::MissingDistributionTargets);
     }
 
     // Phash (groups): cover the FULL participant device set + the sending device
@@ -346,22 +415,47 @@ pub async fn prepare_group_stanza(
     // group message from being sent.
     let session_plan = match distribution_list.as_deref() {
         Some(list) => {
+            let addresses = signal_addresses
+                .map(|addresses| {
+                    list.iter()
+                        .map(|device| {
+                            addresses
+                                .get(device)
+                                .cloned()
+                                .ok_or(GroupStanzaError::MissingResolvedAddress)
+                        })
+                        .collect::<Result<Vec<_>, GroupStanzaError>>()
+                })
+                .transpose()?;
             let setup_lock = stores
                 .sender_key_store
                 .session_setup_lock(&sender_key_name)
                 .await;
             let _setup_guard = setup_lock.lock().await;
-            match ensure_sessions_for_devices(runtime, stores, resolver, list).await {
+            match ensure_sessions_for_devices_guarded(
+                runtime,
+                stores,
+                resolver,
+                list,
+                addresses.as_deref(),
+                session_guard.clone(),
+            )
+            .await
+            {
                 Ok(plan) => Some(plan),
                 Err(error) if distribution_policy == SenderKeyDistributionPolicy::Required => {
-                    return Err(error.context("required sender-key session setup failed"));
+                    return Err(GroupStanzaError::SessionSetup(
+                        crate::error::BoxedErrorSource::new(error),
+                    ));
                 }
                 Err(e) => {
                     log::warn!(
                         "SKDM session setup failed for group {}, continuing without distribution: {e}",
                         to_jid.observe()
                     );
-                    if is_device_unregistered_error(&e) {
+                    if e.server_error()
+                        .is_some_and(|error| error.code == UNREGISTERED_DEVICE_CODE)
+                    {
                         had_unregistered_devices = true;
                     }
                     None
@@ -373,11 +467,16 @@ pub async fn prepare_group_stanza(
 
     // Padding is chain-independent; compute it before the lock so the
     // per-(group,sender) serialization point covers only the ratchet steps.
-    let plaintext = match &shared_content {
-        Some(content) => {
-            MessageUtils::pad_with_context_from_encoded(content, reporting_context.as_ref())
+    let plaintext = {
+        // The splice context is needed only while constructing plaintext. Keep
+        // it out of the device-resolution and sender-key futures.
+        let reporting_context = reporting_result.as_ref().map(reporting_context_info);
+        match &shared_content {
+            Some(content) => {
+                MessageUtils::pad_with_context_from_encoded(content, reporting_context.as_ref())
+            }
+            None => MessageUtils::encode_and_pad_with_context(message, reporting_context.as_ref()),
         }
-        None => MessageUtils::encode_and_pad_with_context(message, reporting_context.as_ref()),
     };
 
     // The lock spans SKDM creation, the pairwise SKDM fan-out, and the skmsg
@@ -398,7 +497,10 @@ pub async fn prepare_group_stanza(
             stores.sender_key_store,
             &sender_key_name,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            GroupStanzaError::SenderKeyCreation(crate::error::BoxedErrorSource::new(error))
+        })?;
 
         if let Some(plan) = session_plan {
             let skdm_plaintext_to_encrypt =
@@ -410,7 +512,11 @@ pub async fn prepare_group_stanza(
             // `decrypt-fail="hide"` but the payload does not (e.g. AdminRevoke), recipients
             // without a sender key never decrypt the skmsg and the revoke is silently dropped.
             let skdm_hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit, message);
-            match encrypt_for_devices_with_sessions_detailed(
+            let EncryptAttempt {
+                result,
+                first_error,
+                unkeyed_at_encrypt,
+            } = encrypt_for_devices_with_sessions_detailed(
                 runtime,
                 stores,
                 distribution_list,
@@ -419,92 +525,75 @@ pub async fn prepare_group_stanza(
                 None,
                 plan,
             )
-            .await
+            .await;
+            // The SKDM fan-out is the last place a group member can be
+            // dropped, and it happens before the Required check below
+            // can turn the send into an error.
+            report_encrypt_drops(resolver, unkeyed_at_encrypt);
+            let EncryptResult {
+                participant_nodes,
+                includes_prekey_message: result_includes_prekey,
+                encrypted_devices,
+                had_unregistered_device,
+                rejected_devices,
+            } = result;
+            if distribution_policy == SenderKeyDistributionPolicy::Required
+                && (encrypted_devices.len() != distribution_list.len() || first_error.is_some())
             {
-                Ok(EncryptAttempt {
-                    result,
-                    first_error,
-                    unkeyed_at_encrypt,
-                }) => {
-                    // The SKDM fan-out is the last place a group member can be
-                    // dropped, and it happens before the Required check below
-                    // can turn the send into an error.
-                    report_encrypt_drops(resolver, unkeyed_at_encrypt);
-                    let EncryptResult {
-                        participant_nodes,
-                        includes_prekey_message: result_includes_prekey,
-                        encrypted_devices,
-                        had_unregistered_device,
-                        rejected_devices,
-                    } = result;
-                    if distribution_policy == SenderKeyDistributionPolicy::Required
-                        && (encrypted_devices.len() != distribution_list.len()
-                            || first_error.is_some())
-                    {
-                        let error = first_error.unwrap_or_else(|| {
-                            anyhow!(
-                                "sender-key distribution encrypted {} of {} required targets",
-                                encrypted_devices.len(),
-                                distribution_list.len()
-                            )
-                        });
-                        let stale_device_users = stale_users_for(
-                            had_unregistered_device,
-                            &rejected_devices,
-                            Some(distribution_list),
-                            &encrypted_devices,
-                            group_info,
-                        );
-                        return Err(RequiredSenderKeyDistributionError::new(
-                            error,
-                            stale_device_users,
-                        )
-                        .into());
-                    }
+                let error = first_error
+                    .map(|error| RequiredDistributionCause::Device(error.into()))
+                    .unwrap_or(RequiredDistributionCause::Incomplete {
+                        encrypted: encrypted_devices.len(),
+                        required: distribution_list.len(),
+                    });
+                let stale_device_users = stale_users_for(
+                    had_unregistered_device,
+                    &rejected_devices,
+                    Some(distribution_list),
+                    &encrypted_devices,
+                    group_info,
+                );
+                return Err(GroupStanzaError::RequiredDistribution(
+                    crate::error::BoxedErrorSource::new(RequiredSenderKeyDistributionError::new(
+                        error,
+                        stale_device_users,
+                    )),
+                ));
+            }
 
-                    includes_prekey_message |= result_includes_prekey;
-                    if had_unregistered_device {
-                        had_unregistered_devices = true;
-                        skdm_rejected_devices.extend(rejected_devices);
-                    }
-                    skdm_encrypted_devices = encrypted_devices;
+            includes_prekey_message |= result_includes_prekey;
+            if had_unregistered_device {
+                had_unregistered_devices = true;
+                skdm_rejected_devices.extend(rejected_devices);
+            }
+            skdm_encrypted_devices = encrypted_devices;
 
-                    if !participant_nodes.is_empty() {
-                        message_children.push(
-                            NodeBuilder::new("participants")
-                                .children(participant_nodes)
-                                .build(),
-                        );
-                        let device_identity = match distribution_policy {
-                            SenderKeyDistributionPolicy::BestEffort => {
-                                needs_device_identity(includes_prekey_message, account)
-                                    .ok()
-                                    .flatten()
-                            }
-                            SenderKeyDistributionPolicy::Required => {
-                                needs_device_identity(includes_prekey_message, account)?
-                            }
-                        };
-                        if let Some(device_identity_bytes) = device_identity {
-                            message_children.push(
-                                NodeBuilder::new("device-identity")
-                                    .bytes(device_identity_bytes)
-                                    .build(),
-                            );
-                        }
-                    }
-                }
-                Err(error) if distribution_policy == SenderKeyDistributionPolicy::Required => {
-                    return Err(RequiredSenderKeyDistributionError::new(error, Vec::new()).into());
-                }
-                Err(e) => {
-                    log::warn!(
-                        "SKDM distribution failed for group {}, continuing without it: {e}",
-                        to_jid.observe()
+            if !participant_nodes.is_empty() {
+                message_children.push(
+                    NodeBuilder::new("participants")
+                        .children_vec(participant_nodes)
+                        .build(),
+                );
+                let device_identity = match distribution_policy {
+                    SenderKeyDistributionPolicy::BestEffort => needs_device_identity_for_role(
+                        includes_prekey_message,
+                        account,
+                        sender_role,
+                    )
+                    .ok()
+                    .flatten(),
+                    SenderKeyDistributionPolicy::Required => needs_device_identity_for_role(
+                        includes_prekey_message,
+                        account,
+                        sender_role,
+                    )?,
+                };
+                if let Some(device_identity_bytes) = device_identity {
+                    message_children.push(
+                        NodeBuilder::new("device-identity")
+                            .bytes(device_identity_bytes)
+                            .build(),
                     );
-                    if is_device_unregistered_error(&e) {
-                        had_unregistered_devices = true;
-                    }
                 }
             }
         }
@@ -515,16 +604,37 @@ pub async fn prepare_group_stanza(
     // it (avoids head-of-line blocking a concurrent DM to a shared device).
     drop(session_guard);
 
-    let skmsg = encrypt_group_message(
-        stores.sender_key_store,
-        &sender_key_name,
-        &plaintext,
-        &mut rand::make_rng::<rand::rngs::StdRng>(),
-    )
-    .await?;
+    let crypto_provider = runtime.crypto_provider();
+    let skmsg = if let Some(provider) = crypto_provider {
+        crate::libsignal::protocol::group_encrypt_serialized_with_provider(
+            &*provider,
+            stores.sender_key_store,
+            &sender_key_name,
+            &plaintext,
+            &mut rand::make_rng::<rand::rngs::StdRng>(),
+        )
+        .await
+        .map_err(|error| {
+            GroupStanzaError::GroupEncrypt(crate::error::BoxedErrorSource::new(error))
+        })?
+    } else {
+        encrypt_group_message(
+            stores.sender_key_store,
+            &sender_key_name,
+            &plaintext,
+            &mut rand::make_rng::<rand::rngs::StdRng>(),
+        )
+        .await
+        .map_err(|error| {
+            GroupStanzaError::GroupEncrypt(crate::error::BoxedErrorSource::new(error))
+        })?
+    };
 
-    // Release before the chain-independent stanza build.
+    // Release before buffer cleanup and the chain-independent stanza build.
     drop(chain_guard);
+    // The ciphertext owns its bytes. Release input buffers outside the locks.
+    drop(plaintext);
+    drop(shared_content);
 
     let skmsg_ciphertext = skmsg.into_serialized();
 
@@ -580,7 +690,7 @@ pub async fn prepare_group_stanza(
     // Add any extra stanza nodes provided by the caller
     message_children.extend(extra_stanza_nodes.iter().cloned());
 
-    let stanza = stanza_builder.children(message_children).build();
+    let stanza = stanza_builder.children_vec(message_children).build();
 
     let stale_users = stale_users_for(
         had_unregistered_devices,
@@ -710,7 +820,7 @@ pub(crate) fn collect_stale_device_users(
 pub async fn create_sender_key_distribution_message_for_group(
     store: &mut (dyn SenderKeyStore + Send + Sync),
     sender_key_name: &SenderKeyName,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>, crate::libsignal::protocol::SignalProtocolError> {
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
 
     let skdm = crate::libsignal::protocol::create_sender_key_distribution_message(
@@ -730,10 +840,10 @@ pub async fn create_sender_key_distribution_message_for_group(
 pub fn build_member_label_message(label: String, ts_secs: i64) -> wa::Message {
     {
         let mut proto_ = wa::Message::default();
-        proto_.protocol_message = buffa::MessageField::some({
+        proto_.protocol_message = waproto::protobuf::MessageField::some({
             let mut proto_ = wa::message::ProtocolMessage::default();
             proto_.r#type = Some(wa::message::protocol_message::Type::GroupMemberLabelChange);
-            proto_.member_label = buffa::MessageField::some({
+            proto_.member_label = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MemberLabel::default();
                 proto.label = Some(label);
                 proto.label_timestamp = Some(ts_secs);

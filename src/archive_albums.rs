@@ -151,7 +151,7 @@ mod tests {
     use crate::archive::tests::{PN, fixture, record};
     use whatsapp_rust::{
         prelude::wa,
-        waproto::{buffa::MessageField, codec},
+        waproto::{codec, protobuf::MessageField},
     };
 
     fn album_photos(count: i32) -> Vec<Record> {

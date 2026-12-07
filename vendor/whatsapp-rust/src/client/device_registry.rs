@@ -3,16 +3,101 @@
 //! Manages the device registry cache for tracking known devices per user.
 //! Uses LID-first storage with bidirectional lookup support.
 
-use anyhow::Result;
 use log::{debug, info, warn};
-use std::collections::HashMap;
+use portable_atomic::AtomicU64;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wacore_binary::{Jid, JidExt as _, Server};
 
 use super::Client;
+use super::device_topology::DeviceRegistryMutationGuard;
 use super::member_index::MemberIndex;
 
 const SIGNAL_NAMESPACE_COUNT: usize = 4;
+
+#[derive(Clone, Copy)]
+enum RegistryReadKind {
+    Single { include_empty: bool },
+    Batch,
+}
+
+impl Client {
+    /// Order the durable read itself with publication, not only its cache fill:
+    /// a cache-first writer can publish topology before its durable write ACK.
+    /// DB fallback fills only the in-process cache, so this read cannot start a
+    /// host write that outlives cancellation or calls back into another read.
+    async fn read_device_registry_rows(
+        &self,
+        keys: &[&str],
+        kind: RegistryReadKind,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> Result<Vec<Arc<wacore::store::traits::DeviceListRecord>>, wacore::store::error::StoreError>
+    {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(guard) = publication {
+            return self
+                .read_device_registry_rows_guarded(keys, kind, guard, true)
+                .await;
+        }
+        let guard = self.device_topology.lock_registry().await;
+        self.read_device_registry_rows_guarded(keys, kind, &guard, true)
+            .await
+    }
+
+    /// Select durable rows under Registry and optionally promote the local tier.
+    /// Never call a host cache's set callback from a read under this guard.
+    async fn read_device_registry_rows_guarded(
+        &self,
+        keys: &[&str],
+        kind: RegistryReadKind,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        fill: bool,
+    ) -> Result<Vec<Arc<wacore::store::traits::DeviceListRecord>>, wacore::store::error::StoreError>
+    {
+        let backend = self.persistence_manager.backend();
+        let rows = match kind {
+            RegistryReadKind::Batch => backend.get_devices_batch(keys).await?,
+            RegistryReadKind::Single { include_empty } => {
+                let mut selected = Vec::new();
+                for key in keys {
+                    match backend.get_devices(key).await {
+                        Ok(Some(record)) if include_empty || !record.devices.is_empty() => {
+                            selected.push(record);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(error) => warn!(
+                            "device registry DB lookup failed for {}: {error}",
+                            wacore_binary::jid::ObservedJid::from(*key)
+                        ),
+                    }
+                }
+                selected
+            }
+        };
+        let include_empty = matches!(
+            kind,
+            RegistryReadKind::Single {
+                include_empty: true
+            }
+        );
+        let records: Vec<_> = rows
+            .into_iter()
+            .filter(|record| include_empty || !record.devices.is_empty())
+            .map(Arc::new)
+            .collect();
+        if fill {
+            for record in &records {
+                self.device_registry_cache
+                    .promote_guarded(guard, Arc::clone(&record.user), Arc::clone(record))
+                    .await;
+            }
+        }
+        Ok(records)
+    }
+}
 
 /// Per-group device-list snapshot for `resolve_group_devices_memoized`.
 /// Valid while the producing `GroupRoutingInfo` Arc is still the cached one AND the
@@ -23,11 +108,11 @@ pub(crate) struct GroupDevicesMemo {
     /// (participants, maps) is freed as soon as the metadata cache drops its
     /// Arc — the memo retains a struct-sized header, not the whole GroupRoutingInfo.
     pub(crate) group_info: std::sync::Weak<wacore::client::context::GroupRoutingInfo>,
-    pub(crate) generation: u64,
+    generation: AtomicU64,
     /// Member identifiers in BOTH namespaces (participant users, their mapped
     /// counterparts, resolved device users): the scoped-invalidation check
     /// tests the topology log's touched users against this set.
-    pub(crate) members: Arc<MemberIndex>,
+    pub(crate) members: MemberIndex,
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
 }
 
@@ -44,7 +129,7 @@ impl wacore::stats::HeapSize for GroupDevicesMemo {
 /// generation is unchanged (or every change since it provably missed
 /// [`members`](Self::members)).
 pub(crate) struct DmDevicesMemo {
-    pub(crate) generation: u64,
+    generation: AtomicU64,
     /// The sending identity the fan-out was built for. It decides self-DM
     /// detection, which device is excluded as the sender, and the PN->LID
     /// realignment of our own devices, so a re-pair or a first-time-known
@@ -55,7 +140,7 @@ pub(crate) struct DmDevicesMemo {
     /// BOTH namespaces (recipient, self, and every resolved device user, each
     /// with its mapped counterpart): the scoped-invalidation check tests the
     /// topology log's touched users against this set.
-    pub(crate) members: Arc<MemberIndex>,
+    pub(crate) members: MemberIndex,
     pub(crate) devices: Arc<wacore::send::ResolvedDmDevices>,
 }
 
@@ -129,6 +214,13 @@ impl UserLookupKeys {
 }
 
 impl Client {
+    pub(crate) async fn canonical_device_record_key(
+        &self,
+        user: &str,
+    ) -> wacore_binary::CompactString {
+        self.resolve_lookup_keys(user).await.canonical_key().into()
+    }
+
     /// Resolve a user identifier to its canonical storage key (LID preferred).
     ///
     /// This is a convenience wrapper around `resolve_lookup_keys().canonical_key()`.
@@ -154,7 +246,7 @@ impl Client {
         group: &Jid,
         group_info: &Arc<wacore::client::context::GroupRoutingInfo>,
         own_sending_jid: &Jid,
-    ) -> Result<Arc<wacore::send::ResolvedGroupDevices>, anyhow::Error> {
+    ) -> Result<Arc<wacore::send::ResolvedGroupDevices>, crate::usync::DeviceSyncError> {
         use crate::client::GroupDevicesMemoOutcome as Outcome;
         // Store-backed registry or mapping caches can be written by OTHER
         // processes (e.g. shared Redis across pods), which this process's
@@ -172,29 +264,28 @@ impl Client {
                 .await?,
             )));
         }
-        // Load the generation BEFORE resolving (do NOT move this after
-        // get_user_devices): a write racing the resolve bumps it afterwards,
-        // so the memo we store is already stale by its own stamp and the next
-        // read revalidates. Loading after would stamp racing writes as seen
-        // and serve their effects stale.
-        let generation = self.device_topology.current();
+        // Sample after waiting for the memo and before any registry reads.
+        let generation;
 
         // Each exit records the term that decided it, on the branch that
         // decided it, rather than classifying into a value and dispatching on
         // it twice — the counter is meant to be free on the hit path, and a
         // second dispatch is not free.
         if let Some(memo) = self.group_devices_memo.get(group).await {
+            use std::sync::atomic::Ordering;
+            let memo_generation = memo.generation.load(Ordering::Acquire);
+            generation = self.device_topology.current();
             if !std::ptr::eq(memo.group_info.as_ptr(), Arc::as_ptr(group_info)) {
                 self.device_memo_counters
                     .record_group_devices(Outcome::MissGroupInfo);
-            } else if memo.generation == generation {
+            } else if memo_generation == generation {
                 // Refcount bump: the snapshot is immutable, so a hit shares
                 // it instead of cloning the device Vec.
                 self.device_memo_counters.record_group_devices(Outcome::Hit);
                 return Ok(Arc::clone(&memo.devices));
             } else if self
                 .device_topology
-                .unchanged_for(memo.generation, &memo.members)
+                .unchanged_for(memo_generation, &memo.members)
             {
                 // Stale stamp, but every change since it touched only users
                 // outside this group: re-stamp instead of recomputing, so
@@ -203,34 +294,29 @@ impl Client {
                 // the recompute below.
                 self.device_memo_counters
                     .record_group_devices(Outcome::Restamp);
-                self.group_devices_memo
-                    .insert(
-                        group.clone(),
-                        Arc::new(GroupDevicesMemo {
-                            group_info: memo.group_info.clone(),
-                            generation,
-                            members: Arc::clone(&memo.members),
-                            devices: Arc::clone(&memo.devices),
-                        }),
-                    )
-                    .await;
+                // A concurrent validation may have published a later stamp.
+                memo.generation.fetch_max(generation, Ordering::AcqRel);
                 return Ok(Arc::clone(&memo.devices));
             } else {
                 self.device_memo_counters
                     .record_group_devices(Outcome::MissTopology);
             }
         } else {
+            generation = self.device_topology.current();
             self.device_memo_counters
                 .record_group_devices(Outcome::MissAbsent);
         }
 
-        let devices = self
-            .resolve_group_devices_uncached(
+        let (devices, complete) = self
+            .resolve_group_devices_checked(
                 group_info,
                 own_sending_jid,
                 crate::cache::Freshness::CachePreferred,
             )
             .await?;
+        if !complete {
+            return Ok(Arc::new(wacore::send::ResolvedGroupDevices::new(devices)));
+        }
 
         // Member identifiers in both namespaces, so the scoped-invalidation
         // check can match however a write was keyed: writes record every
@@ -251,8 +337,14 @@ impl Client {
             }
         }
         members.insert(&own_sending_jid.user);
-        for device in &devices {
-            members.insert(&device.user);
+        if devices.len() / 2 >= group_info.participants.len().max(1) {
+            for devices_for_user in devices.chunk_by(|left, right| left.user == right.user) {
+                members.insert(&devices_for_user[0].user);
+            }
+        } else {
+            for device in &devices {
+                members.insert(&device.user);
+            }
         }
         let members = members.build();
 
@@ -262,8 +354,8 @@ impl Client {
                 group.clone(),
                 Arc::new(GroupDevicesMemo {
                     group_info: Arc::downgrade(group_info),
-                    generation,
-                    members: Arc::new(members),
+                    generation: AtomicU64::new(generation),
+                    members,
                     devices: Arc::clone(&devices),
                 }),
             )
@@ -280,7 +372,22 @@ impl Client {
         group_info: &wacore::client::context::GroupRoutingInfo,
         own_sending_jid: &Jid,
         freshness: crate::cache::Freshness,
-    ) -> Result<Vec<Jid>, anyhow::Error> {
+    ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
+        self.resolve_group_devices_checked(group_info, own_sending_jid, freshness)
+            .await
+            .map(|(devices, _)| devices)
+    }
+
+    /// As [`Self::resolve_group_devices_uncached`], plus whether every member
+    /// resolved. A partial view must not be memoized: a member rejected on a
+    /// transient failure writes nothing to the topology, so a memo would keep
+    /// it out of the fanout until an unrelated change.
+    async fn resolve_group_devices_checked(
+        &self,
+        group_info: &wacore::client::context::GroupRoutingInfo,
+        own_sending_jid: &Jid,
+        freshness: crate::cache::Freshness,
+    ) -> Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError> {
         let is_lid_mode = group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
         let mut jids_to_resolve: Vec<Jid> = group_info
             .participants
@@ -311,13 +418,14 @@ impl Client {
             jids_to_resolve.push(own);
         }
 
-        let mut devices = match freshness {
+        let (mut devices, complete) = match freshness {
             crate::cache::Freshness::CachePreferred => {
-                self.get_user_devices_owned(jids_to_resolve).await?
+                self.get_group_user_devices_owned(jids_to_resolve).await?
             }
-            crate::cache::Freshness::Refresh => {
-                self.refresh_group_user_devices(jids_to_resolve).await?
-            }
+            crate::cache::Freshness::Refresh => (
+                self.refresh_group_user_devices(jids_to_resolve).await?,
+                true,
+            ),
         };
         if is_lid_mode {
             // WA Web expects LID addressing in SKDM <to> nodes for LID groups.
@@ -326,7 +434,7 @@ impl Client {
                 .map(|d| group_info.phone_device_jid_into_lid(d))
                 .collect();
         }
-        Ok(devices)
+        Ok((devices, complete))
     }
 
     /// Resolve the DM fan-out (recipient devices + our own companions),
@@ -352,7 +460,7 @@ impl Client {
         own_jid: &Jid,
         own_lid: Option<&Jid>,
         freshness: crate::cache::Freshness,
-    ) -> Result<Arc<wacore::send::ResolvedDmDevices>, anyhow::Error> {
+    ) -> Result<Arc<wacore::send::ResolvedDmDevices>, crate::usync::DeviceSyncError> {
         // Refresh asks for the server's truth, so a memo hit would serve
         // exactly what the caller asked to bypass. Store-backed registry or
         // mapping caches can be written by OTHER processes (e.g. a shared
@@ -384,8 +492,10 @@ impl Client {
             // is exactly the missed-device case this memo must never cause.
             // The store below deliberately keeps the earlier snapshot, so a
             // racing write leaves the stored entry stale by its own stamp.
+            use std::sync::atomic::Ordering;
+            let memo_generation = memo.generation.load(Ordering::Acquire);
             let observed = self.device_topology.current();
-            if memo.generation == observed {
+            if memo_generation == observed {
                 // Refcount bump: the snapshot is immutable, so a hit shares
                 // it (and its warm phash) instead of rebuilding.
                 return Ok(Arc::clone(&memo.devices));
@@ -396,20 +506,9 @@ impl Client {
             // (log overflow, member touched) falls through to the recompute.
             if self
                 .device_topology
-                .unchanged_for(memo.generation, &memo.members)
+                .unchanged_for(memo_generation, &memo.members)
             {
-                self.dm_devices_memo
-                    .insert(
-                        recipient_bare.clone(),
-                        Arc::new(DmDevicesMemo {
-                            generation: observed,
-                            own_pn: memo.own_pn.clone(),
-                            own_lid: memo.own_lid.clone(),
-                            members: Arc::clone(&memo.members),
-                            devices: Arc::clone(&memo.devices),
-                        }),
-                    )
-                    .await;
+                memo.generation.fetch_max(observed, Ordering::AcqRel);
                 return Ok(Arc::clone(&memo.devices));
             }
         }
@@ -432,10 +531,10 @@ impl Client {
                 .insert(
                     recipient_bare.clone(),
                     Arc::new(DmDevicesMemo {
-                        generation,
+                        generation: AtomicU64::new(generation),
                         own_pn: own_jid.clone(),
                         own_lid: own_lid.cloned(),
-                        members: Arc::new(members),
+                        members,
                         devices: Arc::clone(&resolved),
                     }),
                 )
@@ -458,7 +557,7 @@ impl Client {
         own_jid: &Jid,
         own_lid: Option<&Jid>,
         freshness: crate::cache::Freshness,
-    ) -> Result<(Vec<Jid>, bool), anyhow::Error> {
+    ) -> Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError> {
         #[cfg(test)]
         self.dm_devices_memo_recomputes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -504,18 +603,17 @@ impl Client {
 
         let complete = recipient_cached.is_some() && (own_lookup_skipped || own_cached.is_some());
 
-        // Build device list, filter hosted in-place, reuse Vecs
+        // Build device list. In 1:1 user DMs, hosted devices (:99@hosted / :99@hosted.lid)
+        // are included in the fanout for WhatsApp Business Coexistence (WA Web:
+        // WAWebSendUserMsgJob setting chatWidSetToIncludeHostedInFanoutOneToOneChatOnly
+        // and WAWebDBDeviceListFanout).
         let mut all_dm_jids = match recipient_cached {
-            Some(mut devices) => {
-                devices.retain(|j| !j.is_hosted());
-                devices
-            }
+            Some(devices) => devices,
             // No record at all, so use the bare JID and let the server fan out
             None => vec![recipient_bare.clone()],
         };
 
         if let Some(mut own_devices) = own_cached {
-            own_devices.retain(|j| !j.is_hosted());
             all_dm_jids.append(&mut own_devices);
         }
 
@@ -528,16 +626,15 @@ impl Client {
         });
 
         // own_cached is keyed by the bot's PN, so own devices come back
-        // PN-addressed. The server rejects a stanza that mixes PN and LID
-        // participants, so align own devices to LID for a LID recipient
-        // (whatsmeow switches ownID to LID before fanout).
+        // PN-addressed (either Server::Pn or Server::Hosted). The server rejects
+        // a stanza that mixes PN and LID participants, so align own devices to LID
+        // for a LID recipient (whatsmeow switches ownID to LID before fanout;
+        // Server::Pn becomes Server::Lid, Server::Hosted becomes Server::HostedLid).
         if recipient_bare.is_lid() {
-            let lid = own_lid.ok_or_else(|| {
-                anyhow::anyhow!("Cannot send a LID-addressed DM before the device LID is known")
-            })?;
+            let lid = own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
             for j in all_dm_jids.iter_mut() {
-                if j.is_pn() && j.is_same_user_as(own_jid) {
-                    *j = Jid::lid_device(lid.user.clone(), j.device);
+                if j.server.is_pn_family() && j.is_same_user_as(own_jid) {
+                    *j = lid.with_device_hosting(j.device, j.is_hosted());
                 }
             }
         }
@@ -585,7 +682,7 @@ impl Client {
             // Probe BOTH directions instead of trusting the jid's namespace:
             // a hosted or unmapped identity can be keyed either way, and a
             // mapping missed here is a change we could not prove unrelated.
-            if let Some(pn) = self.lid_pn_cache.get_phone_number(user).await {
+            if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(user).await {
                 members.insert(pn.as_str());
             }
             if let Some(lid) = self.lid_pn_cache.get_current_lid(user).await {
@@ -593,6 +690,15 @@ impl Client {
             }
         }
         members.build()
+    }
+
+    /// Own both alias keys while publication releases its guards for host code.
+    pub(crate) async fn device_registry_lookup_keys(&self, user: &str) -> Vec<String> {
+        self.resolve_lookup_keys(user)
+            .await
+            .all_keys()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Resolve a user identifier to its lookup keys with type information.
@@ -605,10 +711,10 @@ impl Client {
         // Check if user is a LID (has a phone number mapping). The `user`-derived
         // key is built inline via CompactString (LID/PN are short), avoiding a
         // heap String per member on every group send.
-        if let Some(pn) = self.lid_pn_cache.get_phone_number(user).await {
+        if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(user).await {
             return UserLookupKeys::LidWithPn {
                 lid: user.into(),
-                pn: pn.into(),
+                pn,
             };
         }
 
@@ -631,10 +737,10 @@ impl Client {
     /// group send). Other namespaces keep the two-probe fallback.
     async fn resolve_lookup_keys_for_jid(&self, jid: &Jid) -> UserLookupKeys {
         if jid.server == Server::Lid {
-            if let Some(pn) = self.lid_pn_cache.get_phone_number(&jid.user).await {
+            if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(&jid.user).await {
                 return UserLookupKeys::LidWithPn {
                     lid: jid.user.as_str().into(),
-                    pn: pn.into(),
+                    pn,
                 };
             }
             return UserLookupKeys::Unknown {
@@ -653,6 +759,101 @@ impl Client {
             };
         }
         self.resolve_lookup_keys(&jid.user).await
+    }
+
+    /// Check presence under the same current PN/LID keys used by registry reads.
+    pub(crate) async fn device_list_contains_user(&self, devices: &[Jid], user: &Jid) -> bool {
+        let lookup = self.resolve_lookup_keys_for_jid(user).await;
+        lookup
+            .all_keys()
+            .any(|key| devices.iter().any(|device| device.user.as_str() == key))
+    }
+
+    /// Return the current account alias while the caller holds the mapping guard.
+    pub(crate) async fn device_list_identity_alias(&self, user: &Jid) -> Option<Jid> {
+        match self.resolve_lookup_keys_for_jid(user).await {
+            UserLookupKeys::LidWithPn { pn, .. } => Some(Jid::pn(pn)),
+            UserLookupKeys::PnWithLid { lid, .. } => Some(Jid::lid(lid)),
+            UserLookupKeys::Unknown { .. } => None,
+        }
+    }
+
+    /// Recover cleanup-only history after its registry row was invalidated.
+    /// This set of device IDs is never published as the current fanout.
+    #[cold]
+    #[inline(never)]
+    pub(crate) async fn recover_device_cleanup_record(
+        &self,
+        user: &Jid,
+    ) -> Result<wacore::store::traits::DeviceListRecord, crate::usync::DeviceSyncError> {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        let lookup = self.resolve_lookup_keys_for_jid(user).await;
+        let backend = self.persistence_manager.backend();
+        let mut ids = HashSet::new();
+        for key in lookup.all_keys() {
+            for address in self
+                .signal_cache
+                .signal_addresses_for_user(key, backend.as_ref())
+                .await?
+            {
+                // Signal stores append the protocol device suffix; sender-key
+                // tracking stores the wire JID without it.
+                // Fail closed on corrupt/unsupported state: silently omitting a
+                // row would accept new trust without proving complete cleanup.
+                // Group refresh may skip this user and still apply valid peers.
+                let wire_address = address.strip_suffix(".0").unwrap_or(&address);
+                let wire_address = wacore::types::jid::status_session_base_name(wire_address)
+                    .unwrap_or(wire_address);
+                let jid: Jid = wire_address
+                    .parse()
+                    .map_err(|_| crate::usync::DeviceSyncErrorKind::InvalidStoredSignalAddress)?;
+                // Jid's fast parser deliberately treats an overflowing device
+                // as device 0. Cleanup cannot silently drop that stored suffix.
+                if !wire_address
+                    .split_once('@')
+                    .and_then(|(local, _)| local.rsplit_once(':'))
+                    .is_none_or(|(_, device)| device.parse::<u16>().ok() == Some(jid.device))
+                {
+                    return Err(crate::usync::DeviceSyncErrorKind::InvalidStoredSignalDevice.into());
+                }
+                if jid.user == key && jid.device != 0 {
+                    ids.insert(jid.device);
+                }
+            }
+        }
+        Ok(DeviceListRecord {
+            user: Arc::from(user.user.as_str()),
+            devices: ids
+                .into_iter()
+                .map(|id| DeviceInfo::new(id, None))
+                .collect(),
+            timestamp: self.runtime.wall_time_secs(),
+            phash: None,
+            raw_id: None,
+        })
+    }
+
+    /// Replace earlier cached aliases with the identities covered by a network result.
+    pub(crate) async fn remove_superseded_cached_devices(
+        &self,
+        cached: &mut Vec<Jid>,
+        fetched: &[Jid],
+    ) {
+        if cached.is_empty() || fetched.is_empty() {
+            return;
+        }
+        // A response may teach a mapping after the caller's initial cache read.
+        // Resolve each fetched identity once against one published mapping view.
+        let _mapping_guard = self.lid_pn_cache.lock_mutation().await;
+        let mut refreshed = HashSet::<wacore_binary::CompactString>::new();
+        for device in fetched {
+            if refreshed.contains(device.user.as_str()) {
+                continue;
+            }
+            let lookup = self.resolve_lookup_keys_for_jid(device).await;
+            refreshed.extend(lookup.all_keys().map(wacore_binary::CompactString::from));
+        }
+        cached.retain(|device| !refreshed.contains(device.user.as_str()));
     }
 
     /// Owned-key variant of `resolve_lookup_keys`. Test-only: production callers
@@ -699,6 +900,7 @@ impl Client {
         self.has_device_in(&lookup, device_id).await
     }
 
+    /// Check every current alias and serialize durable fallback with publication ACKs.
     async fn has_device_in(&self, lookup: &UserLookupKeys, device_id: u16) -> bool {
         for key in lookup.all_keys() {
             if let Some(record) = self.device_registry_cache.get(key).await {
@@ -706,26 +908,28 @@ impl Client {
             }
         }
 
-        let backend = self.persistence_manager.backend();
-        for key in lookup.all_keys() {
-            match backend.get_devices(key).await {
-                Ok(Some(record)) => {
-                    let has_device = record.devices.iter().any(|d| d.device_id() == device_id);
-                    // Cache under the record's actual stored key, not our guessed one,
-                    // to keep the cache and backend consistent.
-                    self.device_registry_cache
-                        .promote(Arc::clone(&record.user), Arc::new(record))
-                        .await;
-                    return has_device;
-                }
-                Ok(None) => continue,
-                Err(e) => {
-                    warn!("Failed to check device registry for {}: {e}", key);
-                }
+        let keys: Vec<_> = lookup.all_keys().collect();
+        match self
+            .read_device_registry_rows(
+                &keys,
+                RegistryReadKind::Single {
+                    include_empty: true,
+                },
+                None,
+            )
+            .await
+        {
+            Ok(records) => records.first().is_some_and(|record| {
+                record
+                    .devices
+                    .iter()
+                    .any(|device| device.device_id() == device_id)
+            }),
+            Err(error) => {
+                warn!("Failed to check device registry: {error}");
+                false
             }
         }
-
-        false
     }
 
     /// Update the device list for a user.
@@ -742,18 +946,17 @@ impl Client {
     pub(crate) async fn update_device_list(
         &self,
         record: wacore::store::traits::DeviceListRecord,
-    ) -> Result<()> {
+    ) -> Result<(), wacore::store::error::StoreError> {
         let guard = self.device_topology.lock_registry().await;
         self.update_device_list_guarded(record, &guard).await
     }
 
+    /// Publish the canonical cache row and retain Registry through its durable ACK and alias cleanup.
     pub(crate) async fn update_device_list_guarded(
         &self,
         mut record: wacore::store::traits::DeviceListRecord,
-        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
-    ) -> Result<()> {
-        use anyhow::Context;
-
+        guard: &DeviceRegistryMutationGuard<'_>,
+    ) -> Result<(), wacore::store::error::StoreError> {
         let original_user = Arc::clone(&record.user);
         let lookup = self.resolve_lookup_keys(&original_user).await;
         // One allocation for the canonical name: the record carries it and
@@ -777,10 +980,7 @@ impl Client {
             .await;
 
         let backend = self.persistence_manager.backend();
-        backend
-            .update_device_list(record)
-            .await
-            .context("Failed to update device list in backend")?;
+        backend.update_device_list(record).await?;
 
         if *canonical_key != *original_user {
             // Invalidate before + after delete so a concurrent reader that
@@ -794,7 +994,7 @@ impl Client {
             if let Err(e) = backend.delete_devices(&original_user).await {
                 warn!(
                     "Failed to delete stale device row under {} after canonical flip: {e}",
-                    original_user
+                    wacore_binary::jid::ObservedJid::from(&original_user)
                 );
             }
             self.device_registry_cache
@@ -802,7 +1002,8 @@ impl Client {
                 .await;
             debug!(
                 "Device registry: stored under LID {} (resolved from {})",
-                canonical_key, original_user
+                wacore_binary::jid::ObservedJid::from(&canonical_key),
+                wacore_binary::jid::ObservedJid::from(&original_user)
             );
         }
 
@@ -819,18 +1020,17 @@ impl Client {
     pub(crate) async fn update_device_lists(
         &self,
         records: Vec<wacore::store::traits::DeviceListRecord>,
-    ) -> Result<()> {
+    ) -> Result<(), wacore::store::error::StoreError> {
         let guard = self.device_topology.lock_registry().await;
         self.update_device_lists_guarded(records, &guard).await
     }
 
+    /// Publish an accepted batch under one Registry guard and retain ordering through the storage ACK.
     pub(crate) async fn update_device_lists_guarded(
         &self,
         records: Vec<wacore::store::traits::DeviceListRecord>,
-        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
-    ) -> Result<()> {
-        use anyhow::Context;
-
+        guard: &DeviceRegistryMutationGuard<'_>,
+    ) -> Result<(), wacore::store::error::StoreError> {
         // Test-only fault hook (see `Client::fail_next_device_list_write`):
         // fail before touching cache or backend so the caller observes a
         // write that never happened.
@@ -839,7 +1039,9 @@ impl Client {
             .fail_next_device_list_write
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            anyhow::bail!("injected device-list write failure");
+            return Err(wacore::store::error::StoreError::Validation(
+                "injected device-list write failure".into(),
+            ));
         }
 
         if records.is_empty() {
@@ -879,10 +1081,7 @@ impl Client {
             .await;
 
         let backend = self.persistence_manager.backend();
-        backend
-            .update_device_lists(prepared)
-            .await
-            .context("Failed to update device lists in backend")?;
+        backend.update_device_lists(prepared).await?;
 
         // Canonical-flip cleanup is rare and per-row; keep the original
         // pattern (invalidate cache + best-effort delete + re-invalidate)
@@ -895,7 +1094,7 @@ impl Client {
             if let Err(e) = backend.delete_devices(&original_user).await {
                 warn!(
                     "Failed to delete stale device row under {} after canonical flip: {e}",
-                    original_user
+                    wacore_binary::jid::ObservedJid::from(&original_user)
                 );
             }
             self.device_registry_cache
@@ -917,14 +1116,23 @@ impl Client {
     /// (primary-device, skip-self) lives in [`handle_local_identity_change`].
     ///
     /// [`handle_local_identity_change`]: crate::handlers::notification::handle_local_identity_change
-    pub(crate) fn react_to_local_identity_change(&self, sender: &Jid) {
+    pub(crate) fn react_to_local_identity_change(
+        &self,
+        sender: &Jid,
+        change: wacore::libsignal::protocol::IdentityChange,
+    ) {
         let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
         let sender = sender.clone();
         self.runtime
             .spawn(Box::pin(async move {
-                crate::handlers::notification::handle_local_identity_change(&client, sender).await;
+                crate::handlers::notification::handle_local_identity_change(
+                    &client,
+                    sender,
+                    change.keys(),
+                )
+                .await;
             }))
             .detach();
     }
@@ -946,11 +1154,22 @@ impl Client {
         self.invalidate_device_cache_guarded(user, &guard).await;
     }
 
+    /// Preserve best-effort invalidation for callers that cannot return storage errors.
     pub(crate) async fn invalidate_device_cache_guarded(
         &self,
         user: &str,
-        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
+        guard: &DeviceRegistryMutationGuard<'_>,
     ) {
+        let _ = self.try_invalidate_device_cache_guarded(user, guard).await;
+    }
+
+    /// Identity replacement must abort if any stale persistent alias survives.
+    pub(crate) async fn try_invalidate_device_cache_guarded(
+        &self,
+        user: &str,
+        guard: &DeviceRegistryMutationGuard<'_>,
+    ) -> Result<(), wacore::store::error::StoreError> {
+        let mut failure = None;
         let lookup = self.resolve_lookup_keys(user).await;
 
         for key in lookup.all_keys() {
@@ -958,7 +1177,11 @@ impl Client {
             // Also delete from DB so get_devices_from_registry doesn't
             // fall back to stale persisted data — forces a network re-fetch
             if let Err(e) = self.persistence_manager.backend().delete_devices(key).await {
-                warn!("Failed to delete device registry from DB for {key}: {e}");
+                warn!(
+                    "Failed to delete device registry from DB for {}: {e}",
+                    wacore_binary::jid::ObservedJid::from(key)
+                );
+                failure.get_or_insert(e);
             }
             // Invalidate again after the delete: a concurrent reader that read
             // the doomed DB row can promote() it back between the first
@@ -967,7 +1190,11 @@ impl Client {
             self.device_registry_cache.invalidate(guard, key).await;
         }
 
-        debug!("Invalidated device cache for user: {} ({:?})", user, lookup);
+        debug!(
+            "Invalidated device cache for user: {}",
+            wacore_binary::jid::ObservedJid::from(user)
+        );
+        failure.map_or(Ok(()), Err)
     }
 
     /// Patch device registry after a device add notification.
@@ -978,7 +1205,7 @@ impl Client {
     /// 3. Add the new device
     /// 4. Replace the full device record
     ///
-    /// If `signed_bytes` is absent, falls back to simple append (lenient).
+    /// Missing or unverifiable signed bytes never authorize a device addition.
     ///
     /// New devices need no explicit cache invalidation: `resolve_skdm_targets`
     /// queries the registry on each send and `device_has_key()` returns `None`
@@ -992,28 +1219,62 @@ impl Client {
         user: &str,
         device: &wacore::stanza::devices::DeviceElement,
         key_index_info: Option<&wacore::stanza::devices::KeyIndexInfo>,
-    ) {
-        let guard = self.device_topology.lock_registry().await;
-        // The notification carries the id as a `u32`; a registry device id is
-        // a `u16`, as it is on the wire, so anything wider names a device that
-        // cannot exist rather than one to add.
-        let Ok(device_id) = u16::try_from(device.device_id()) else {
-            warn!(
-                "patch_device_add: device_id {} exceeds u16 — ignoring",
-                device.device_id()
-            );
-            return;
-        };
-        let is_hosted = wacore_binary::JidExt::is_hosted(&device.jid);
+    ) -> bool {
+        self.patch_device_add_inner(user, device, key_index_info)
+            .await
+    }
 
-        let Some(mut record) = self.load_device_record(user).await else {
-            return;
-        };
+    // Keep the notification dispatcher from embedding the maintenance scope's
+    // complete state and cancellation/drop paths in its add/remove branches.
+    #[inline(never)]
+    /// Serialize companion admission with account maintenance before modifying durable device topology.
+    fn patch_device_add_inner<'a>(
+        &'a self,
+        user: &'a str,
+        device: &'a wacore::stanza::devices::DeviceElement,
+        key_index_info: Option<&'a wacore::stanza::devices::KeyIndexInfo>,
+    ) -> wacore::runtime::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            // The notification carries the id as a `u32`; a registry device id is
+            // a `u16`, as it is on the wire, so anything wider names a device that
+            // cannot exist rather than one to add.
+            let Ok(device_id) = u16::try_from(device.device_id()) else {
+                warn!(
+                    "patch_device_add: device_id {} exceeds u16 — ignoring",
+                    device.device_id()
+                );
+                return true;
+            };
+            let is_hosted = wacore_binary::JidExt::is_hosted(&device.jid);
 
-        let signed_bytes = key_index_info.and_then(|ki| ki.signed_bytes.as_deref());
+            // Device notifications run off the socket read loop. Enter before
+            // the registry and persist retirement before publishing a new raw_id.
+            let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
+                warn!("patch_device_add: client ownership unavailable");
+                return false;
+            };
+            let maintenance = match client.begin_signal_maintenance().await {
+                Ok(maintenance) => maintenance,
+                Err(error) => {
+                    warn!("patch_device_add: cannot enter Signal maintenance: {error}");
+                    return false;
+                }
+            };
+            let guard = self.device_topology.lock_registry().await;
 
-        if let Some(bytes) = signed_bytes {
-            if let Some(decoded) = wacore::adv::decode_key_index_list(bytes) {
+            let Some(mut record) = self.load_device_record_guarded(user, &guard).await else {
+                return true;
+            };
+
+            let signed_bytes = key_index_info.and_then(|ki| ki.signed_bytes.as_deref());
+
+            let Some(bytes) = signed_bytes else {
+                return true;
+            };
+            let Ok(Some(identity)) = self.cached_adv_account_identity(&device.jid).await else {
+                return true;
+            };
+            if let Some(decoded) = wacore::adv::verify_key_index_list(bytes, &identity) {
                 // Clear tracking before pruning, including an ID re-added by
                 // this same notification with a different key index.
                 let identity_changed = record.raw_id.is_some_and(|raw_id| raw_id != decoded.raw_id);
@@ -1025,8 +1286,11 @@ impl Client {
                             .delete_sender_key_rows_for_device(user, previous.device_id())
                             .await
                     {
-                        warn!("patch_device_add: sender-key cleanup failed for {user}: {error}");
-                        return;
+                        warn!(
+                            "patch_device_add: sender-key cleanup failed for {}: {error}",
+                            wacore_binary::jid::ObservedJid::from(user)
+                        );
+                        return false;
                     }
                 }
                 // Check raw_id mismatch (identity change)
@@ -1037,11 +1301,14 @@ impl Client {
                     && stored_raw_id != decoded.raw_id
                 {
                     info!(
-                        "raw_id mismatch for user {user}: stored={stored_raw_id}, received={}. Resetting companion devices.",
+                        "raw_id mismatch for user {}: stored={stored_raw_id}, received={}. Resetting companion devices.",
+                        wacore_binary::jid::ObservedJid::from(user),
                         decoded.raw_id
                     );
-                    self.clear_device_record(user, device.jid.server.as_str(), &record)
-                        .await;
+                    if let Err(error) = maintenance.clear_device_record(user, &record).await {
+                        warn!("patch_device_add: cannot persist session retirement: {error}");
+                        return false;
+                    }
                     record.edit_devices(|devices| devices.retain(|device| device.device_id() == 0));
                 } else {
                     // Filter stale devices by valid_indexes. A raw_id reset already
@@ -1053,7 +1320,14 @@ impl Client {
                 record.raw_id = Some(decoded.raw_id);
 
                 // Only trust notification metadata when its key index is accepted.
-                if wacore::adv::is_key_index_valid(device.key_index, &decoded) {
+                if device.key_index.is_some_and(|index| {
+                    decoded.valid_indexes.contains(&index)
+                        || index > decoded.current_index
+                            && record.devices.iter().any(|previous| {
+                                previous.device_id() == device_id
+                                    && previous.key_index() == Some(index)
+                            })
+                }) {
                     self.append_or_refresh_device(
                         &mut record,
                         device_id,
@@ -1062,33 +1336,36 @@ impl Client {
                     );
                 }
             } else {
-                warn!("patch_device_add: failed to decode key-index-list for user {user}");
-                self.append_or_refresh_device(&mut record, device_id, device.key_index, is_hosted);
+                warn!("patch_device_add: invalid key-index-list signature");
+                return true;
             }
-        } else {
-            // No signed bytes — fall back to simple append
-            self.append_or_refresh_device(&mut record, device_id, device.key_index, is_hosted);
-        }
 
-        // WA Web `AdvDeviceNotificationApi.handleDeviceAddNotification` re-adds the
-        // primary (device 0) to the rebuilt list unconditionally. Preserve an
-        // existing primary and its metadata across a raw_id reset; restore a
-        // neutral entry only when the input record did not contain one.
-        //
-        // The primary's key_index is never read (`filter_devices_by_key_index` keeps
-        // device 0 regardless and `is_key_index_valid` is not applied to it), so store
-        // `None` to match how device 0 is recorded everywhere else. Hosting belongs
-        // to each device-list entry, so the companion notification cannot classify
-        // the primary.
-        if !record.devices.iter().any(|d| d.device_id() == 0) {
-            record.edit_devices(|devices| {
-                devices.push(wacore::store::traits::DeviceInfo::new(0, None))
-            });
-        }
+            // WA Web `AdvDeviceNotificationApi.handleDeviceAddNotification` re-adds the
+            // primary (device 0) to the rebuilt list unconditionally. Preserve an
+            // existing primary and its metadata across a raw_id reset; restore a
+            // neutral entry only when the input record did not contain one.
+            //
+            // The primary's key_index is never read (`filter_devices_by_key_index` keeps
+            // device 0 regardless and `is_key_index_valid` is not applied to it), so store
+            // `None` to match how device 0 is recorded everywhere else. Hosting belongs
+            // to each device-list entry, so the companion notification cannot classify
+            // the primary.
+            if !record.devices.iter().any(|d| d.device_id() == 0) {
+                record.edit_devices(|devices| {
+                    devices.push(wacore::store::traits::DeviceInfo::new(0, None))
+                });
+            }
 
-        if let Err(e) = self.update_device_list_guarded(record, &guard).await {
-            warn!("patch_device_add: failed to persist: {e}");
-        }
+            if let Err(error) = maintenance.ensure_current() {
+                warn!("patch_device_add: retired processing scope: {error}");
+                return false;
+            }
+            if let Err(e) = self.update_device_list_guarded(record, &guard).await {
+                warn!("patch_device_add: failed to persist: {e}");
+                return false;
+            }
+            true
+        })
     }
 
     /// Append a new device or refresh the addressing metadata of an existing one.
@@ -1113,20 +1390,34 @@ impl Client {
         });
     }
 
-    /// Delete Signal sessions for specific device IDs in every user namespace,
-    /// then flush. Shared by `clear_device_record` and `patch_device_remove`.
-    async fn delete_sessions_for_devices(&self, user: &str, device_ids: &[u16]) {
+    /// Fixture cleanup; production retirement uses its owned maintenance scope.
+    #[cfg(test)]
+    pub(crate) async fn delete_sessions_for_devices(&self, user: &str, device_ids: &[u16]) {
+        self.delete_sessions_for_devices_unflushed(user, device_ids)
+            .await;
+        self.flush_signal_cache_batch_safe_logged("delete_sessions_for_devices", None)
+            .await;
+    }
+
+    /// Stage removals for a caller that owns its durability/processing scope.
+    pub(crate) async fn delete_sessions_for_devices_unflushed(
+        &self,
+        user: &str,
+        device_ids: &[u16],
+    ) {
         let lookup = self.resolve_lookup_keys(user).await;
         for (key, server) in lookup.signal_namespaces() {
             for &device_id in device_ids {
                 let mut jid = Jid::new(key, server);
                 jid.device = device_id;
                 let addr = wacore::types::jid::JidExt::to_protocol_address(&jid);
-                self.signal_cache.delete_session(&addr).await;
+                let status = wacore::types::jid::status_session_address(&addr);
+                for addr in std::iter::once(addr).chain(status) {
+                    self.signal_cache.delete_session(&addr).await;
+                    self.signal_cache.delete_identity(&addr).await;
+                }
             }
         }
-        self.flush_signal_cache_batch_safe_logged("delete_sessions_for_devices", None)
-            .await;
     }
 
     /// Clear device record on raw_id mismatch (identity change).
@@ -1150,6 +1441,16 @@ impl Client {
         record: &wacore::store::traits::DeviceListRecord,
     ) {
         let _identity_change = self.signal_cache.identity_continuity.changing([user]);
+        self.clear_device_record_unflushed(user, record).await;
+        self.flush_signal_cache_batch_safe_logged("delete_sessions_for_devices", None)
+            .await;
+    }
+
+    pub(crate) async fn clear_device_record_unflushed(
+        &self,
+        user: &str,
+        record: &wacore::store::traits::DeviceListRecord,
+    ) {
         let non_primary_ids: Vec<u16> = record
             .devices
             .iter()
@@ -1157,11 +1458,12 @@ impl Client {
             .filter(|id| *id != 0)
             .collect();
         info!(
-            "Clearing device record for user {user}: removing {} non-primary device(s) due to raw_id change",
+            "Clearing device record for user {}: removing {} non-primary device(s) due to raw_id change",
+            wacore_binary::jid::ObservedJid::from(user),
             non_primary_ids.len()
         );
 
-        self.delete_sessions_for_devices(user, &non_primary_ids)
+        self.delete_sessions_for_devices_unflushed(user, &non_primary_ids)
             .await;
 
         // WA Web's `WAWebUpdateLocalSignalSession` only calls `markForgetSenderKey`
@@ -1176,50 +1478,81 @@ impl Client {
     /// then invalidates the sender key device cache so SKDM will be
     /// redistributed on the next group send.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.patch_device_remove", level = "debug", skip_all, fields(device_id = device_id)))]
-    pub(crate) async fn patch_device_remove(&self, user: &str, device_id: u32) {
-        // WA Web's remove path re-adds the primary unconditionally, mirroring its
-        // add path: device 0 is never dropped. Without this guard a remove for the
-        // primary would both delete its sender-key rows and persist a record with no
-        // device 0, which then suppresses the usync re-fetch forever (the symmetric
-        // failure to the add path fixed above).
-        if device_id == 0 {
-            return;
-        }
-        // A registry device id is a `u16`, as it is on the wire and as the
-        // JID-keyed structures (Signal sessions, sender_key_devices) store it,
-        // so a wider id names no device the registry could be holding. This
-        // used to remove it from the record and then skip the session cleanup;
-        // there is now nothing to remove.
-        let Ok(device_id) = u16::try_from(device_id) else {
-            warn!("patch_device_remove: device_id {device_id} > u16::MAX — nothing to remove");
-            return;
-        };
-        let guard = self.device_topology.lock_registry().await;
-        if let Some(mut record) = self.load_device_record(user).await {
-            let before = record.devices.len();
-            record.edit_devices(|devices| devices.retain(|d| d.device_id() != device_id));
-            if record.devices.len() != before {
-                self.delete_sessions_for_devices(user, &[device_id]).await;
-                // WA Web's `updateGroupParticipantsInTransaction` deletes the
-                // device JID from each affected group's senderKey Map. Skip
-                // the registry update on failure: a half-applied state where
-                // `resolve_devices` says "gone" but the tracker still vouches
-                // `has_key=true` would silently skip SKDM redistribution.
-                if let Err(e) = self
-                    .delete_sender_key_rows_for_device(user, device_id)
-                    .await
-                {
-                    warn!(
-                        "patch_device_remove: sender-key cleanup failed for {user}:{device_id}: {e} \
-                         — aborting registry update"
-                    );
-                    return;
+    pub(crate) async fn patch_device_remove(&self, user: &str, device_id: u32) -> bool {
+        self.patch_device_remove_inner(user, device_id).await
+    }
+
+    #[inline(never)]
+    /// Retire companion state under maintenance while retaining primary device zero and publication ordering.
+    fn patch_device_remove_inner<'a>(
+        &'a self,
+        user: &'a str,
+        device_id: u32,
+    ) -> wacore::runtime::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            // WA Web's remove path re-adds the primary unconditionally, mirroring its
+            // add path: device 0 is never dropped. Without this guard a remove for the
+            // primary would both delete its sender-key rows and persist a record with no
+            // device 0, which then suppresses the usync re-fetch forever (the symmetric
+            // failure to the add path fixed above).
+            if device_id == 0 {
+                return true;
+            }
+            // A registry device id is a `u16`, as it is on the wire and as the
+            // JID-keyed structures (Signal sessions, sender_key_devices) store it,
+            // so a wider id names no device the registry could be holding. This
+            // used to remove it from the record and then skip the session cleanup;
+            // there is now nothing to remove.
+            let Ok(device_id) = u16::try_from(device_id) else {
+                warn!("patch_device_remove: device_id {device_id} > u16::MAX — nothing to remove");
+                return true;
+            };
+            let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
+                warn!("patch_device_remove: client ownership unavailable");
+                return false;
+            };
+            let maintenance = match client.begin_signal_maintenance().await {
+                Ok(maintenance) => maintenance,
+                Err(error) => {
+                    warn!("patch_device_remove: cannot enter Signal maintenance: {error}");
+                    return false;
                 }
-                if let Err(e) = self.update_device_list_guarded(record, &guard).await {
-                    warn!("patch_device_remove: failed to persist: {e}");
+            };
+            let guard = self.device_topology.lock_registry().await;
+            if let Some(mut record) = self.load_device_record_guarded(user, &guard).await {
+                let before = record.devices.len();
+                record.edit_devices(|devices| devices.retain(|d| d.device_id() != device_id));
+                if record.devices.len() != before {
+                    // WA Web's `updateGroupParticipantsInTransaction` deletes the
+                    // device JID from each affected group's senderKey Map. Skip
+                    // the registry update on failure: a half-applied state where
+                    // `resolve_devices` says "gone" but the tracker still vouches
+                    // `has_key=true` would silently skip SKDM redistribution.
+                    if let Err(e) = self
+                        .delete_sender_key_rows_for_device(user, device_id)
+                        .await
+                    {
+                        warn!(
+                            "patch_device_remove: sender-key cleanup failed for {user}:{device_id}: {e} \
+                         — aborting registry update",
+                            user = wacore_binary::jid::ObservedJid::from(user)
+                        );
+                        return false;
+                    }
+                    self.delete_sessions_for_devices_unflushed(user, &[device_id])
+                        .await;
+                    if let Err(error) = maintenance.flush().await {
+                        warn!("patch_device_remove: cannot persist session retirement: {error}");
+                        return false;
+                    }
+                    if let Err(e) = self.update_device_list_guarded(record, &guard).await {
+                        warn!("patch_device_remove: failed to persist: {e}");
+                        return false;
+                    }
                 }
             }
-        }
+            true
+        })
     }
 
     /// Delete `sender_key_devices` rows whose `device_jid` matches the given
@@ -1238,36 +1571,50 @@ impl Client {
         user: &str,
         device_id: u16,
     ) -> Result<(), wacore::store::error::StoreError> {
-        let lookup = self.resolve_lookup_keys(user).await;
-        let namespaces = lookup.signal_namespaces();
-        let mut device_id_buffer = itoa::Buffer::new();
-        let device_id_text = device_id_buffer.format(device_id);
-        let separator_len = ':'.len_utf8() + '@'.len_utf8();
-        let capacity = namespaces
-            .iter()
-            .map(|(key, server)| {
-                key.len() + device_id_text.len() + server.as_str().len() + separator_len
-            })
-            .sum();
-        let mut candidates = String::with_capacity(capacity);
-        let mut ranges = [(0, 0); SIGNAL_NAMESPACE_COUNT];
-        for ((key, server), range) in namespaces.into_iter().zip(&mut ranges) {
-            let start = candidates.len();
-            wacore_binary::push_jid_to_string(key, server, 0, device_id, &mut candidates);
-            *range = (start, candidates.len());
-        }
-        let refs: [&str; SIGNAL_NAMESPACE_COUNT] =
-            ranges.map(|(start, end)| &candidates[start..end]);
-        self.persistence_manager
-            .delete_sender_key_device_rows(&refs)
-            .await?;
+        self.delete_sender_key_rows_for_device_inner(user, device_id)
+            .await
+    }
 
-        for key in lookup.all_keys() {
-            self.sender_key_device_cache
-                .invalidate_entries_for_device(key, device_id)
-                .await;
-        }
-        Ok(())
+    // Notifications and USync share this cold cleanup state machine instead
+    // of embedding its namespace construction and cache polling in each caller.
+    #[inline(never)]
+    fn delete_sender_key_rows_for_device_inner<'a>(
+        &'a self,
+        user: &'a str,
+        device_id: u16,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), wacore::store::error::StoreError>> {
+        Box::pin(async move {
+            let lookup = self.resolve_lookup_keys(user).await;
+            let namespaces = lookup.signal_namespaces();
+            let mut device_id_buffer = itoa::Buffer::new();
+            let device_id_text = device_id_buffer.format(device_id);
+            let separator_len = ':'.len_utf8() + '@'.len_utf8();
+            let capacity = namespaces
+                .iter()
+                .map(|(key, server)| {
+                    key.len() + device_id_text.len() + server.as_str().len() + separator_len
+                })
+                .sum();
+            let mut candidates = String::with_capacity(capacity);
+            let mut ranges = [(0, 0); SIGNAL_NAMESPACE_COUNT];
+            for ((key, server), range) in namespaces.into_iter().zip(&mut ranges) {
+                let start = candidates.len();
+                wacore_binary::push_jid_to_string(key, server, 0, device_id, &mut candidates);
+                *range = (start, candidates.len());
+            }
+            let refs: [&str; SIGNAL_NAMESPACE_COUNT] =
+                ranges.map(|(start, end)| &candidates[start..end]);
+            self.persistence_manager
+                .delete_sender_key_device_rows(&refs)
+                .await?;
+
+            for key in lookup.all_keys() {
+                self.sender_key_device_cache
+                    .invalidate_entries_for_device(key, device_id)
+                    .await;
+            }
+            Ok(())
+        })
     }
 
     /// Update key_index for a device in the registry.
@@ -1285,7 +1632,7 @@ impl Client {
             return;
         };
 
-        if let Some(mut record) = self.load_device_record(user).await {
+        if let Some(mut record) = self.load_device_record_guarded(user, &guard).await {
             let mut updated = false;
             record.edit_devices(|devices| {
                 if let Some(d) = devices.iter_mut().find(|d| d.device_id() == device_id) {
@@ -1306,7 +1653,19 @@ impl Client {
         user: &str,
     ) -> Option<wacore::store::traits::DeviceListRecord> {
         let lookup = self.resolve_lookup_keys(user).await;
-        self.load_device_record_in(&lookup).await
+        self.load_device_record_in(&lookup, None).await
+    }
+
+    /// Patch callers already serialize the read and their later authoritative
+    /// write. Do not start a second cache-fill worker or a cancellation-unsafe
+    /// promotion while their borrowed registry guard is held.
+    async fn load_device_record_guarded(
+        &self,
+        user: &str,
+        guard: &DeviceRegistryMutationGuard<'_>,
+    ) -> Option<wacore::store::traits::DeviceListRecord> {
+        let lookup = self.resolve_lookup_keys(user).await;
+        self.load_device_record_in(&lookup, Some(guard)).await
     }
 
     /// `load_device_record` for a caller holding the full `Jid`, so the known
@@ -1317,12 +1676,14 @@ impl Client {
         jid: &Jid,
     ) -> Option<wacore::store::traits::DeviceListRecord> {
         let lookup = self.resolve_lookup_keys_for_jid(jid).await;
-        self.load_device_record_in(&lookup).await
+        self.load_device_record_in(&lookup, None).await
     }
 
+    /// Prefer the current alias cache rows, then load a durable row under the supplied publication scope.
     async fn load_device_record_in(
         &self,
         lookup: &UserLookupKeys,
+        patch: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> Option<wacore::store::traits::DeviceListRecord> {
         for key in lookup.all_keys() {
             if let Some(record) = self.device_registry_cache.get(key).await {
@@ -1331,23 +1692,23 @@ impl Client {
             }
         }
 
-        let backend = self.persistence_manager.backend();
-        for key in lookup.all_keys() {
-            match backend.get_devices(key).await {
-                Ok(Some(record)) => {
-                    self.device_registry_cache
-                        .promote(record.user.clone(), Arc::new(record.clone()))
-                        .await;
-                    return Some(record);
-                }
-                Ok(None) => continue,
-                Err(e) => {
-                    warn!("load_device_record: DB lookup failed for {key}: {e}");
-                }
+        let keys: Vec<_> = lookup.all_keys().collect();
+        let kind = RegistryReadKind::Single {
+            include_empty: true,
+        };
+        let result = if let Some(guard) = patch {
+            self.read_device_registry_rows_guarded(&keys, kind, guard, false)
+                .await
+        } else {
+            self.read_device_registry_rows(&keys, kind, None).await
+        };
+        match result {
+            Ok(records) => records.first().map(|record| (**record).clone()),
+            Err(error) => {
+                warn!("load_device_record: DB lookup failed: {error}");
+                None
             }
         }
-
-        None
     }
 
     /// Backend rows for `keys`, each promoted into the registry cache and
@@ -1360,37 +1721,39 @@ impl Client {
     async fn fetch_registry_rows(
         &self,
         keys: &[&str],
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> HashMap<Arc<str>, Arc<wacore::store::traits::DeviceListRecord>> {
-        if keys.is_empty() {
-            return HashMap::new();
-        }
-        let rows = match self
-            .persistence_manager
-            .backend()
-            .get_devices_batch(keys)
-            .await
-        {
+        match self.fetch_registry_rows_checked(keys, publication).await {
             Ok(rows) => rows,
             Err(e) => {
                 warn!(
                     "device registry: batched DB lookup failed for {} keys: {e}",
                     keys.len()
                 );
-                return HashMap::new();
+                HashMap::new()
             }
-        };
-        let mut out = HashMap::with_capacity(rows.len());
-        for record in rows {
-            if record.devices.is_empty() {
-                continue;
-            }
-            let record = Arc::new(record);
-            self.device_registry_cache
-                .promote(Arc::clone(&record.user), Arc::clone(&record))
-                .await;
-            out.insert(Arc::clone(&record.user), record);
         }
-        out
+    }
+
+    /// Batch durable registry misses without hiding storage failures from authoritative publication.
+    async fn fetch_registry_rows_checked(
+        &self,
+        keys: &[&str],
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> Result<
+        HashMap<Arc<str>, Arc<wacore::store::traits::DeviceListRecord>>,
+        wacore::store::error::StoreError,
+    > {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = self
+            .read_device_registry_rows(keys, RegistryReadKind::Batch, publication)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|record| (Arc::clone(&record.user), record))
+            .collect())
     }
 
     /// Owned registry records for `users`, positionally, from the cache or
@@ -1401,11 +1764,81 @@ impl Client {
         &self,
         users: &[&Jid],
     ) -> Vec<Option<wacore::store::traits::DeviceListRecord>> {
+        self.load_device_records_batch_projected(users, &HashMap::new())
+            .await
+    }
+
+    /// Select exactly the cache/backend tiers that would be visible after
+    /// accepting these aliases, without publishing the aliases themselves.
+    pub(crate) async fn load_device_records_batch_projected(
+        &self,
+        users: &[&Jid],
+        proposed: &HashMap<Jid, Jid>,
+    ) -> Vec<Option<wacore::store::traits::DeviceListRecord>> {
+        let (records, status) = self
+            .load_device_records_projected_inner(users, proposed, None)
+            .await;
+        if let Err(e) = status {
+            warn!("device registry: projected DB lookup failed: {e}");
+        }
+        records
+    }
+
+    /// Admission must distinguish an absent record from an unavailable backend.
+    pub(crate) async fn load_device_records_batch_projected_checked(
+        &self,
+        users: &[&Jid],
+        proposed: &HashMap<Jid, Jid>,
+        publication: &DeviceRegistryMutationGuard<'_>,
+    ) -> Result<
+        Vec<Option<wacore::store::traits::DeviceListRecord>>,
+        wacore::store::error::StoreError,
+    > {
+        let (records, status) = self
+            .load_device_records_projected_inner(users, proposed, Some(publication))
+            .await;
+        status?;
+        Ok(records)
+    }
+
+    /// Load positional records under an existing publication guard and preserve backend errors.
+    pub(crate) async fn load_device_records_batch_checked(
+        &self,
+        users: &[&Jid],
+        publication: &DeviceRegistryMutationGuard<'_>,
+    ) -> Result<
+        Vec<Option<wacore::store::traits::DeviceListRecord>>,
+        wacore::store::error::StoreError,
+    > {
+        self.load_device_records_batch_projected_checked(users, &HashMap::new(), publication)
+            .await
+    }
+
+    /// Resolve prospective aliases without publishing them, retaining per-user cache preference and batch errors.
+    async fn load_device_records_projected_inner(
+        &self,
+        users: &[&Jid],
+        proposed: &HashMap<Jid, Jid>,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> (
+        Vec<Option<wacore::store::traits::DeviceListRecord>>,
+        Result<(), wacore::store::error::StoreError>,
+    ) {
         let mut out: Vec<Option<wacore::store::traits::DeviceListRecord>> =
             Vec::with_capacity(users.len());
         let mut pending: Vec<(usize, UserLookupKeys)> = Vec::new();
         for (index, jid) in users.iter().enumerate() {
-            let lookup = self.resolve_lookup_keys_for_jid(jid).await;
+            let lookup = match proposed.get(&jid.with_device(0)) {
+                Some(alias) if jid.server == Server::Pn => UserLookupKeys::PnWithLid {
+                    lid: alias.user.clone(),
+                    pn: jid.user.clone(),
+                },
+                Some(alias) if jid.server == Server::Lid => UserLookupKeys::LidWithPn {
+                    lid: jid.user.clone(),
+                    pn: alias.user.clone(),
+                },
+                _ => self.resolve_lookup_keys_for_jid(jid).await,
+            };
             let mut cached = None;
             for key in lookup.all_keys() {
                 if let Some(record) = self.device_registry_cache.get(key).await {
@@ -1420,19 +1853,22 @@ impl Client {
             out.push(cached);
         }
         if pending.is_empty() {
-            return out;
+            return (out, Ok(()));
         }
         let keys: Vec<&str> = pending
             .iter()
             .flat_map(|(_, lookup)| lookup.all_keys())
             .collect();
-        let rows = self.fetch_registry_rows(&keys).await;
+        let rows = match self.fetch_registry_rows_checked(&keys, publication).await {
+            Ok(rows) => rows,
+            Err(e) => return (out, Err(e)),
+        };
         for (index, lookup) in &pending {
             if let Some(record) = lookup.all_keys().find_map(|key| rows.get(key)) {
                 out[*index] = Some((**record).clone());
             }
         }
-        out
+        (out, Ok(()))
     }
 
     /// Registry devices for many users at once: the cache is probed per
@@ -1445,16 +1881,56 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> (Vec<Jid>, Vec<Jid>) {
+        self.get_devices_from_registry_batch_inner(jids, None).await
+    }
+
+    pub(crate) async fn get_devices_from_registry_batch_guarded(
+        &self,
+        jids: Vec<Jid>,
+        publication: &DeviceRegistryMutationGuard<'_>,
+    ) -> (Vec<Jid>, Vec<Jid>) {
+        self.get_devices_from_registry_batch_inner(jids, Some(publication))
+            .await
+    }
+
+    /// Resolve cached device sets first and batch the remaining durable lookups under publication ordering.
+    async fn get_devices_from_registry_batch_inner(
+        &self,
+        jids: Vec<Jid>,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> (Vec<Jid>, Vec<Jid>) {
         let mut devices = Vec::with_capacity(jids.len() * 2);
         let mut pending: Vec<(Jid, UserLookupKeys)> = Vec::new();
+        // Keep alias reads for mappings subject to expiry, eviction, or an external store.
+        let can_skip_alias_lookup = self.lid_pn_cache.is_unbounded_local();
         'users: for jid in jids {
+            // For a LID query, its own key is always first, even with a PN alias.
+            let lid_first = can_skip_alias_lookup && jid.server == Server::Lid;
+            if lid_first
+                && let Some(record) = self.device_registry_cache.get(&jid.user).await
+                && !record.devices.is_empty()
+            {
+                devices.extend(Self::device_jids(&jid, &record));
+                continue;
+            }
+
             let lookup = self.resolve_lookup_keys_for_jid(&jid).await;
-            for key in lookup.all_keys() {
-                if let Some(record) = self.device_registry_cache.get(key).await {
-                    let found = Self::reconstruct_device_jids(&jid, &record);
-                    if !found.is_empty() {
-                        devices.extend(found);
-                        continue 'users;
+            if lid_first {
+                if let UserLookupKeys::LidWithPn { pn, .. } = &lookup
+                    && let Some(record) = self.device_registry_cache.get(pn).await
+                    && !record.devices.is_empty()
+                {
+                    devices.extend(Self::device_jids(&jid, &record));
+                    continue;
+                }
+            } else {
+                for key in lookup.all_keys() {
+                    if let Some(record) = self.device_registry_cache.get(key).await {
+                        let found = Self::device_jids(&jid, &record);
+                        if found.len() != 0 {
+                            devices.extend(found);
+                            continue 'users;
+                        }
                     }
                 }
             }
@@ -1469,14 +1945,14 @@ impl Client {
             .iter()
             .flat_map(|(_, lookup)| lookup.all_keys())
             .collect();
-        let rows = self.fetch_registry_rows(&keys).await;
+        let rows = self.fetch_registry_rows(&keys, publication).await;
         let mut missing = Vec::new();
         for (jid, lookup) in pending {
             let found = lookup
                 .all_keys()
                 .find_map(|key| rows.get(key))
-                .map(|record| Self::reconstruct_device_jids(&jid, record))
-                .filter(|found| !found.is_empty());
+                .map(|record| Self::device_jids(&jid, record))
+                .filter(|found| found.len() != 0);
             match found {
                 Some(found) => devices.extend(found),
                 None => missing.push(jid),
@@ -1516,28 +1992,25 @@ impl Client {
         }
 
         // L2: backend DB
-        let backend = self.persistence_manager.backend();
-        for key in lookup.all_keys() {
-            match backend.get_devices(key).await {
-                Ok(Some(record)) => {
-                    let devices = Self::reconstruct_device_jids(jid, &record);
-                    // Same invariant as L1: an empty row is corruption, treat as a miss.
-                    if devices.is_empty() {
-                        continue;
-                    }
-                    self.device_registry_cache
-                        .promote(Arc::clone(&record.user), Arc::new(record))
-                        .await;
-                    return Some(devices);
-                }
-                Ok(None) => continue,
-                Err(e) => {
-                    warn!("get_devices_from_registry: DB lookup failed for {key}: {e}");
-                }
+        let keys: Vec<_> = lookup.all_keys().collect();
+        match self
+            .read_device_registry_rows(
+                &keys,
+                RegistryReadKind::Single {
+                    include_empty: false,
+                },
+                None,
+            )
+            .await
+        {
+            Ok(records) => records
+                .first()
+                .map(|record| Self::reconstruct_device_jids(jid, record)),
+            Err(error) => {
+                warn!("get_devices_from_registry: DB lookup failed: {error}");
+                None
             }
         }
-
-        None
     }
 
     /// Reconstruct `Vec<Jid>` from a `DeviceListRecord`, using the query JID's
@@ -1547,14 +2020,20 @@ impl Client {
         query_jid: &Jid,
         record: &wacore::store::traits::DeviceListRecord,
     ) -> Vec<Jid> {
+        Self::device_jids(query_jid, record).collect()
+    }
+
+    fn device_jids<'a>(
+        query_jid: &Jid,
+        record: &'a wacore::store::traits::DeviceListRecord,
+    ) -> impl ExactSizeIterator<Item = Jid> + use<'a> {
         let base = query_jid.to_non_ad();
         // No range check: a registry device id is a `u16`, the width the JID
         // itself carries, so the conversion this used to guard cannot fail.
         record
             .devices
             .iter()
-            .map(|device| base.with_device_hosting(device.device_id(), device.is_hosted()))
-            .collect()
+            .map(move |device| base.with_device_hosting(device.device_id(), device.is_hosted()))
     }
 
     /// Migrate device registry entries from PN key to LID key.
@@ -1567,18 +2046,54 @@ impl Client {
         )
     )]
     pub(crate) async fn migrate_device_registry_on_lid_discovery(&self, pn: &str, lid: &str) {
+        let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         let guard = self.device_topology.lock_registry().await;
+        match self
+            .discovery_pair_is_current_guarded(pn, lid, &mapping_guard)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(
+                    "Skipping registry discovery migration after ownership lookup failure: {error:#}"
+                );
+                return;
+            }
+        }
         let backend = self.persistence_manager.backend();
 
         match backend.get_devices(pn).await {
             Ok(Some(mut record)) => {
                 info!(
                     "Migrating device registry entry from PN {} to LID {} ({} devices)",
-                    pn,
-                    lid,
+                    wacore_binary::jid::ObservedJid::from(pn),
+                    wacore_binary::jid::ObservedJid::from(lid),
                     record.devices.len()
                 );
 
+                // A verified LID response can publish before this detached
+                // migration obtains the registry guard. Do not revive an older
+                // PN snapshot over that newer record; prefer canonical on ties.
+                let canonical = if let Some(current) = self.device_registry_cache.get(lid).await {
+                    Some((*current).clone())
+                } else {
+                    match backend.get_devices(lid).await {
+                        Ok(current) => current,
+                        Err(error) => {
+                            warn!(
+                                "Failed to check canonical device registry during migration: {error}"
+                            );
+                            return;
+                        }
+                    }
+                };
+                if let Some(current) = canonical
+                    && !current.devices.is_empty()
+                    && (record.devices.is_empty() || current.timestamp >= record.timestamp)
+                {
+                    record = current;
+                }
                 record.user = Arc::from(lid);
 
                 if let Err(e) = backend.update_device_list(record.clone()).await {
@@ -1653,6 +2168,27 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn registry_batch_prefers_lid_and_uses_pn_when_lid_has_no_devices() {
+        let client = create_test_client().await;
+        let lid = "100000000000007";
+        let pn = "15550103177";
+        setup_lid_pn(&client, lid, pn).await;
+        setup_device_record(&client, pn, &[0, 7]).await;
+
+        for (lid_devices, expected) in [(&[0, 3][..], 3), (&[][..], 7)] {
+            setup_device_record(&client, lid, lid_devices).await;
+            let (devices, missing) = client
+                .get_devices_from_registry_batch(vec![Jid::lid(lid)])
+                .await;
+            assert!(missing.is_empty());
+            assert_eq!(
+                devices,
+                [Jid::lid_device(lid, 0), Jid::lid_device(lid, expected)]
+            );
+        }
+    }
+
     /// The server-aware probe must resolve the same canonical record as the
     /// blind two-probe for both namespaces: a LID jid via its lid->pn mapping
     /// and a PN jid via pn->lid, plus the unmapped-PN fallback.
@@ -1688,6 +2224,87 @@ mod tests {
                 .is_some(),
             "unmapped PN must resolve via its own record"
         );
+    }
+
+    #[tokio::test]
+    async fn group_devices_maintenance_reclaims_only_unowned_snapshots() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let client = create_test_client().await;
+        let group: Jid = "120363000000000042@g.us".parse().expect("group jid");
+        let own = Jid::pn("15550100000");
+        setup_device_record(&client, &own.user, &[0, 5]).await;
+        let info = Arc::new(GroupRoutingInfo::new(vec![own.clone()], AddressingMode::Pn));
+        let group_cache = client.get_group_cache();
+        group_cache.insert(group.clone(), Arc::clone(&info)).await;
+        let devices = client
+            .resolve_group_devices_memoized(&group, &info, &own)
+            .await
+            .expect("resolve should succeed");
+
+        group_cache.invalidate(&group).await;
+        client.run_cache_maintenance().await;
+        let repeat = client
+            .resolve_group_devices_memoized(&group, &info, &own)
+            .await
+            .expect("resolve should still hit");
+        assert!(Arc::ptr_eq(&devices, &repeat));
+
+        drop(info);
+        client.run_cache_maintenance().await;
+        assert!(client.group_devices_memo.get(&group).await.is_none());
+        assert_eq!(devices.devices().len(), repeat.devices().len());
+    }
+
+    #[tokio::test]
+    async fn group_device_memo_observes_topology_write_while_lookup_waits() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let client = create_test_client().await;
+        let group: Jid = "120363000000000042@g.us".parse().unwrap();
+        let own = Jid::pn("15550103021");
+        let member = Jid::pn("15550103022");
+        setup_device_record(&client, &own.user, &[0]).await;
+        setup_device_record(&client, &member.user, &[0, 3]).await;
+        let info = Arc::new(GroupRoutingInfo::new(
+            vec![own.clone(), member.clone()],
+            AddressingMode::Pn,
+        ));
+        client
+            .resolve_group_devices_memoized(&group, &info, &own)
+            .await
+            .unwrap();
+
+        let (locked, entered) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let locker = client.clone();
+        let cache_key = group.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let writer = tokio::task::spawn_blocking(move || {
+            runtime.block_on(
+                locker
+                    .group_devices_memo
+                    .upsert_with_by_ref(&cache_key, move |_| {
+                        locked.send(()).unwrap();
+                        wait.recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        (None, ())
+                    }),
+            );
+        });
+        entered.await.unwrap();
+
+        let mut resolve =
+            std::pin::pin!(client.resolve_group_devices_memoized(&group, &info, &own));
+        assert!(futures::poll!(resolve.as_mut()).is_pending());
+        publish_device_record(&client, &member.user, &[0, 7]).await;
+        release.send(()).unwrap();
+        writer.await.unwrap();
+
+        let fresh = resolve.await.unwrap();
+        assert_eq!(device_ids_of(fresh.devices(), &member.user), vec![0, 7]);
     }
 
     /// Locks the three validity gates of the group-devices memo: a repeat
@@ -2049,9 +2666,15 @@ mod tests {
             "add_lid_pn_mapping must bump"
         );
 
-        // Fresh pair: the record must live under its PN key (no mapping yet)
-        // for the migration to find and move it.
+        // Learn the real pair first, then seed a legacy PN row directly:
+        // canonicalized update_device_list would already store it under LID.
         client
+            .add_lid_pn_mapping("100000000000043", "5511999990005", LearningSource::Usync)
+            .await
+            .unwrap();
+        client
+            .persistence_manager
+            .backend()
             .update_device_list(wacore::store::traits::DeviceListRecord {
                 user: "5511999990005".into(),
                 devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
@@ -2285,6 +2908,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsigned_device_add_cannot_mutate_the_registry() {
+        let client = create_test_client().await;
+        let user = "15551234567";
+        setup_device_record(&client, user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &Jid::pn(user)).await;
+        let device = make_device_element(7, Some(7));
+        client.patch_device_add(user, &device, None).await;
+        let invalid = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 100,
+            signed_bytes: Some(vec![0xff]),
+        };
+        client.patch_device_add(user, &device, Some(&invalid)).await;
+        assert_eq!(
+            client.load_device_record(user).await.unwrap().devices.len(),
+            1
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
     async fn test_patch_device_add_to_existing_cache() {
         let client = create_test_client().await;
 
@@ -2293,7 +2936,7 @@ mod tests {
 
         // Patch: add device 3
         let elem = make_device_element(3, Some(5));
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         let updated = client
             .device_registry_cache
@@ -2315,7 +2958,7 @@ mod tests {
         // Patch: add device 3 again — should refresh its namespace, not duplicate it.
         let mut elem = make_device_element(3, None);
         elem.jid.server = Server::Hosted;
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         let updated = client
             .device_registry_cache
@@ -2346,7 +2989,7 @@ mod tests {
 
         // No pre-populated cache — patch should be a no-op
         let elem = make_device_element(3, None);
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         assert!(
             client
@@ -2390,10 +3033,15 @@ mod tests {
             Jid::new(lid, Server::HostedLid).with_device(5),
         ]
         .iter()
-        .map(wacore::types::jid::JidExt::to_protocol_address)
+        .flat_map(|jid| {
+            let ordinary = wacore::types::jid::JidExt::to_protocol_address(jid);
+            let status = wacore::types::jid::status_session_address(&ordinary);
+            std::iter::once(ordinary).chain(status)
+        })
         .collect();
 
         for address in &addresses {
+            client.signal_cache.put_identity(address, &[7; 32]).await;
             client
                 .signal_cache
                 .put_session(address, SessionRecord::new_fresh())
@@ -2404,6 +3052,14 @@ mod tests {
 
         let snapshot = client.persistence_manager.get_device_snapshot();
         for address in addresses {
+            assert!(
+                client
+                    .signal_cache
+                    .get_identity(&address, &*snapshot.backend)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert!(
                 !client
                     .signal_cache
@@ -2505,7 +3161,7 @@ mod tests {
 
         // Patch: add device 3
         let elem = make_device_element(3, Some(2));
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         let updated = client
             .device_registry_cache
@@ -2524,7 +3180,7 @@ mod tests {
 
         let mut elem = make_device_element(3, Some(2));
         elem.jid.server = Server::Hosted;
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         let updated = client
             .device_registry_cache
@@ -2545,33 +3201,21 @@ mod tests {
         );
     }
 
-    /// Encode an `ADVSignedKeyIndexList` whose decoded `raw_id`/`valid_indexes`
-    /// drive `patch_device_add` (the signature is not verified locally; the
-    /// notification arrives over the authenticated Noise channel).
-    fn make_signed_key_index_bytes(
+    async fn make_signed_key_index_bytes(
+        client: &Client,
+        user: &str,
         raw_id: u32,
         current_index: u32,
         valid_indexes: Vec<u32>,
     ) -> Vec<u8> {
-        use buffa::Message;
-        let details = {
-            let mut proto_ = waproto::whatsapp::ADVKeyIndexList::default();
-            proto_.raw_id = Some(raw_id);
-            proto_.timestamp = Some(100);
-            proto_.current_index = Some(current_index);
-            proto_.valid_indexes = valid_indexes;
-            proto_.account_type = None;
-            proto_
-        }
-        .encode_to_vec();
-        {
-            let mut proto_ = waproto::whatsapp::ADVSignedKeyIndexList::default();
-            proto_.details = Some(details);
-            proto_.account_signature = None;
-            proto_.account_signature_key = None;
-            proto_
-        }
-        .encode_to_vec()
+        crate::test_utils::seed_adv_primary(client, &Jid::pn(user)).await;
+        crate::test_utils::seed_adv_primary(client, &Jid::new(user, Server::Hosted)).await;
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(raw_id);
+        details.timestamp = Some(100);
+        details.current_index = Some(current_index);
+        details.valid_indexes = valid_indexes;
+        crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(&details))
     }
 
     fn record_with_raw_id(
@@ -2606,7 +3250,9 @@ mod tests {
 
         let key_index_info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(make_signed_key_index_bytes(1, 0, vec![7])),
+            signed_bytes: Some(
+                make_signed_key_index_bytes(&client, "15551234567", 1, 0, vec![7]).await,
+            ),
         };
         let mut elem = make_device_element(5, Some(7));
         elem.jid.server = Server::Hosted;
@@ -2650,7 +3296,7 @@ mod tests {
 
         // New raw_id (2) != stored (1) → clear + rebuild. Notified device 19 has a
         // valid key index, so the rebuilt list is the companion plus the primary.
-        let signed = make_signed_key_index_bytes(2, 0, vec![7]);
+        let signed = make_signed_key_index_bytes(&client, "15551234567", 2, 0, vec![7]).await;
         let key_index_info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
             signed_bytes: Some(signed),
@@ -2701,7 +3347,7 @@ mod tests {
 
         // current_index 10, empty valid set → notified key index 3 is invalid
         // (not in valid set, not > current_index), so no companion is added.
-        let signed = make_signed_key_index_bytes(2, 10, vec![]);
+        let signed = make_signed_key_index_bytes(&client, "15551234567", 2, 10, vec![]).await;
         let key_index_info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
             signed_bytes: Some(signed),
@@ -2887,7 +3533,7 @@ mod tests {
         );
 
         let elem = make_device_element(3, Some(7));
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         // Verify patch was applied to DB (not silently dropped)
         let updated = client
@@ -2971,7 +3617,7 @@ mod tests {
             .await;
 
         let elem = make_device_element(3, Some(5));
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         let warm = client
             .sender_key_device_cache
@@ -3016,7 +3662,7 @@ mod tests {
 
         // Re-add device 3 (already exists) — should NOT invalidate cache
         let elem = make_device_element(3, Some(5));
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         // Cache should still have the old entry
         let cached = client
@@ -3117,6 +3763,58 @@ mod tests {
         let lid_row = backend.get_devices(lid).await.unwrap();
         assert!(lid_row.is_some(), "new LID-keyed DB row must exist");
         assert_eq!(lid_row.unwrap().devices[0].device_id(), 7);
+    }
+
+    /// A delayed migration must preserve the newest valid device snapshot.
+    #[tokio::test]
+    async fn migration_preserves_newer_canonical_devices_and_prefers_lid_on_ties() {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        for canonical_cached in [false, true] {
+            for (pn_time, lid_time, expected_device) in [(1, 2, 2), (2, 1, 7), (1, 1, 2)] {
+                let client = create_test_client().await;
+                let pn = "12025550141";
+                let lid = "100000000000141";
+                let make_record = |user: &str, timestamp, companion| DeviceListRecord {
+                    user: user.into(),
+                    devices: [
+                        DeviceInfo::new(0, None),
+                        DeviceInfo::new(companion, Some(1)),
+                    ]
+                    .into(),
+                    timestamp,
+                    phash: None,
+                    raw_id: Some(1),
+                };
+                let phone_record = make_record(pn, pn_time, 7);
+                let canonical_record = make_record(lid, lid_time, 2);
+                let backend = client.persistence_manager.backend();
+                backend.update_device_list(phone_record).await.unwrap();
+                backend
+                    .update_device_list(canonical_record.clone())
+                    .await
+                    .unwrap();
+                if canonical_cached {
+                    client
+                        .device_registry_cache
+                        .raw_insert_for_tests(lid.into(), Arc::new(canonical_record))
+                        .await;
+                }
+                setup_lid_pn(&client, lid, pn).await;
+                client
+                    .migrate_device_registry_on_lid_discovery(pn, lid)
+                    .await;
+                let stored = backend.get_devices(lid).await.unwrap().unwrap();
+                assert_eq!(stored.devices[1].device_id(), expected_device);
+                assert_eq!(stored.timestamp, pn_time.max(lid_time));
+                assert!(backend.get_devices(pn).await.unwrap().is_none());
+                let devices = client
+                    .get_devices_from_registry(&Jid::lid(lid))
+                    .await
+                    .unwrap();
+                assert!(devices.contains(&Jid::lid(lid).with_device(expected_device)));
+                client.signal_shutdown_sync();
+            }
+        }
     }
 
     /// U2 — `migrate_device_registry_on_lid_discovery` deletes the PN-keyed DB
@@ -3354,7 +4052,7 @@ mod tests {
             .unwrap();
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(make_signed_key_index_bytes(1, 4, vec![4])),
+            signed_bytes: Some(make_signed_key_index_bytes(&client, user, 1, 4, vec![4]).await),
         };
         client
             .patch_device_add(
@@ -3424,7 +4122,7 @@ mod tests {
             .await;
 
         let elem = make_device_element(3, Some(5));
-        client.patch_device_add("15551234567", &elem, None).await;
+        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
 
         let warm = client
             .sender_key_device_cache
@@ -3921,7 +4619,7 @@ mod tests {
         client: &Arc<Client>,
         recipient: &Jid,
         freshness: crate::cache::Freshness,
-    ) -> Result<Arc<wacore::send::ResolvedDmDevices>> {
+    ) -> Result<Arc<wacore::send::ResolvedDmDevices>, crate::usync::DeviceSyncError> {
         let own = dm_own_jid();
         client
             .resolve_dm_devices_memoized(recipient, recipient, &own, None, freshness)
@@ -3960,6 +4658,38 @@ mod tests {
             Arc::ptr_eq(&first, &second),
             "a hit shares the snapshot instead of rebuilding it"
         );
+    }
+
+    #[tokio::test]
+    async fn dm_devices_memo_restamps_in_place_after_an_unrelated_write() {
+        let client = create_test_client().await;
+        setup_device_record(&client, DM_RECIPIENT_PN, &[0, 3]).await;
+        setup_device_record(&client, DM_OWN_PN, &[0, 1, 2]).await;
+        let recipient = Jid::pn(DM_RECIPIENT_PN);
+        let freshness = crate::cache::Freshness::CachePreferred;
+        let first = resolve_dm(&client, &recipient, freshness).await.unwrap();
+        let memo = client.dm_devices_memo.get(&recipient).await.unwrap();
+
+        publish_device_record(&client, "15550103177", &[0, 7]).await;
+        let reused = resolve_dm(&client, &recipient, freshness).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert!(Arc::ptr_eq(
+            &memo,
+            &client.dm_devices_memo.get(&recipient).await.unwrap()
+        ));
+        assert_eq!(
+            memo.generation.load(std::sync::atomic::Ordering::Acquire),
+            client.device_topology.current()
+        );
+        assert_eq!(dm_recomputes(&client), 1);
+
+        publish_device_record(&client, DM_RECIPIENT_PN, &[0, 3, 9]).await;
+        let updated = resolve_dm(&client, &recipient, freshness).await.unwrap();
+        assert_eq!(
+            device_ids_of(updated.devices(), DM_RECIPIENT_PN),
+            vec![0, 3, 9]
+        );
+        assert_eq!(dm_recomputes(&client), 2);
     }
 
     /// `Freshness::Refresh` must never be answered from the memo: it enters the
@@ -4159,10 +4889,11 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
     }
 
-    /// Hosted devices stay out of the fan-out (WAWebDBDeviceListFanout), on the
-    /// memoized path exactly as on the cold one.
+    /// Hosted devices are included in 1:1 DM fan-out for WhatsApp Business Coexistence
+    /// (WA Web: WAWebSendUserMsgJob and WAWebDBDeviceListFanout), on the memoized
+    /// path exactly as on the cold one.
     #[tokio::test]
-    async fn dm_devices_memo_excludes_hosted_devices() {
+    async fn dm_devices_memo_includes_hosted_devices() {
         let client = create_test_client().await;
         setup_hosted_device_record(
             &client,
@@ -4176,14 +4907,85 @@ mod tests {
         let first = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
             .await
             .expect("first resolve");
-        assert_eq!(device_ids_of(first.devices(), DM_RECIPIENT_PN), vec![0, 5]);
-        assert_eq!(device_ids_of(first.devices(), DM_OWN_PN), vec![0]);
+        assert_eq!(
+            device_ids_of(first.devices(), DM_RECIPIENT_PN),
+            vec![0, 2, 5],
+            "recipient hosted device (:2) is included"
+        );
+        assert_eq!(
+            device_ids_of(first.devices(), DM_OWN_PN),
+            vec![0, 3],
+            "own hosted device (:3) is included"
+        );
+
+        let recipient_hosted = first
+            .devices()
+            .iter()
+            .find(|j| j.user == DM_RECIPIENT_PN && j.device == 2)
+            .expect("recipient hosted device present");
+        assert_eq!(recipient_hosted.server, Server::Hosted);
+
+        let own_hosted = first
+            .devices()
+            .iter()
+            .find(|j| j.user == DM_OWN_PN && j.device == 3)
+            .expect("own hosted device present");
+        assert_eq!(own_hosted.server, Server::Hosted);
 
         let second = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
             .await
             .expect("second resolve");
         assert_eq!(dm_recomputes(&client), 1);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// When sending to a LID recipient, own hosted devices are properly aligned to
+    /// Server::HostedLid alongside regular companion devices.
+    #[tokio::test]
+    async fn dm_devices_memo_includes_hosted_devices_with_lid_recipient() {
+        let client = create_test_client().await;
+        setup_hosted_device_record(&client, DM_RECIPIENT_LID, &[(0, false), (99, true)]).await;
+        setup_hosted_device_record(&client, DM_OWN_PN, &[(0, false), (1, false), (99, true)]).await;
+        let recipient = Jid::lid(DM_RECIPIENT_LID);
+
+        let own = dm_own_jid();
+        let own_lid = dm_own_lid_jid();
+
+        let resolved = client
+            .resolve_dm_devices_memoized(
+                &recipient,
+                &recipient,
+                &own,
+                Some(&own_lid),
+                crate::cache::Freshness::CachePreferred,
+            )
+            .await
+            .expect("resolve with LID recipient");
+
+        assert_eq!(
+            device_ids_of(resolved.devices(), DM_RECIPIENT_LID),
+            vec![0, 99]
+        );
+        assert_eq!(device_ids_of(resolved.devices(), DM_OWN_LID), vec![0, 99]);
+
+        let own_hosted = resolved
+            .devices()
+            .iter()
+            .find(|j| j.user == DM_OWN_LID && j.device == 99)
+            .expect("own hosted device aligned to LID");
+        assert_eq!(own_hosted.server, Server::HostedLid);
+
+        let recipient_hosted = resolved
+            .devices()
+            .iter()
+            .find(|j| j.user == DM_RECIPIENT_LID && j.device == 99)
+            .expect("recipient hosted device");
+        assert_eq!(recipient_hosted.server, Server::HostedLid);
+
+        assert!(
+            resolved.devices().iter().all(|j| j.server.is_lid_family()),
+            "all devices must belong to the LID family for a LID recipient"
+        );
     }
 
     /// The memo is keyed by recipient only, so the sending identity it was built
@@ -4333,8 +5135,8 @@ mod tests {
 
         GroupDevicesMemo {
             group_info: Arc::downgrade(&group_info),
-            generation: 0,
-            members: Arc::new(member_index.build()),
+            generation: AtomicU64::new(0),
+            members: member_index.build(),
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(devices)),
         }
         // `group_info` drops here on purpose: the memo retains only the

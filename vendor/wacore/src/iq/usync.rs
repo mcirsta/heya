@@ -51,10 +51,9 @@
 //! ```
 
 use crate::WireEnum;
-use crate::iq::spec::IqSpec;
+use crate::iq::spec::{IqSpec, IqStreamSpec};
 use crate::request::InfoQuery;
 use crate::stanza::business::VerifiedName;
-use anyhow::anyhow;
 use log::warn;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -155,7 +154,7 @@ fn usync_subprotocol_error_message(tag: &str, error: &UsyncSubprotocolError) -> 
 pub struct IsOnWhatsAppResult {
     pub jid: Jid,
     pub lid: Option<Jid>,
-    /// From `pn_jid` response attribute; present when server returns LID as primary JID.
+    /// PN disclosed on `<user>` or, for a LID result, on `<business>`.
     pub pn_jid: Option<Jid>,
     pub is_registered: bool,
     pub contact_error: Option<UsyncSubprotocolError>,
@@ -176,6 +175,8 @@ pub struct IsOnWhatsAppResult {
 #[non_exhaustive]
 pub struct UserInfo {
     pub jid: Jid,
+    /// PN disclosed on `<user>` or, for a LID result, on `<business>`.
+    pub pn_jid: Option<Jid>,
     pub lid: Option<Jid>,
     pub lid_error: Option<UsyncSubprotocolError>,
     pub status: Option<String>,
@@ -239,18 +240,40 @@ const LEGACY_RESULT_PROTOCOLS: &[UsyncProtocolKind] = &[
     UsyncProtocolKind::Devices,
 ];
 
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum UsyncProjectionError {
+    #[error("{}", usync_subprotocol_error_message(.protocol.as_str(), .error))]
+    Subprotocol {
+        protocol: UsyncProtocolKind,
+        error: UsyncSubprotocolError,
+    },
+    #[error("device-list response has unvalidated companions for {0}")]
+    UnvalidatedCompanions(Jid),
+    #[error("username lookup answered without a contact result")]
+    MissingContact,
+    #[error("username lookup answered with an unknown contact type: {0}")]
+    UnknownContactType(CompactString),
+    #[error("device-list response omitted user {0}")]
+    MissingUser(Jid),
+    #[error("device-list response returned no devices for {0}")]
+    NoDevices(Jid),
+}
+
+debug_as_display!(UsyncProjectionError);
+
 fn reject_result_errors(
     response: &UsyncResponse,
     protocols: &[UsyncProtocolKind],
-) -> Result<(), anyhow::Error> {
+) -> Result<(), UsyncProjectionError> {
     for state in &response.protocol_states {
         if protocols.contains(&state.protocol)
             && let Some(error) = &state.error
         {
-            return Err(anyhow!(usync_subprotocol_error_message(
-                state.protocol.as_str(),
-                error
-            )));
+            return Err(UsyncProjectionError::Subprotocol {
+                protocol: state.protocol,
+                error: error.clone(),
+            });
         }
     }
     Ok(())
@@ -281,16 +304,49 @@ fn project_lid(user: &UsyncUserResult) -> (Option<Jid>, Option<UsyncSubprotocolE
 
 fn project_business(
     user: &UsyncUserResult,
-) -> (bool, Option<VerifiedName>, Option<UsyncSubprotocolError>) {
+) -> (
+    bool,
+    Option<VerifiedName>,
+    Option<UsyncSubprotocolError>,
+    Option<Jid>,
+) {
     match user.protocol(UsyncProtocolKind::Business) {
-        Some(UsyncProtocolResult::Business(UsyncOutcome::Value(business))) => {
-            (true, business.verified_name.clone(), None)
-        }
+        Some(UsyncProtocolResult::Business(UsyncOutcome::Value(business))) => (
+            true,
+            business.verified_name.clone(),
+            None,
+            business.pn_jid.clone(),
+        ),
         Some(UsyncProtocolResult::Business(UsyncOutcome::Error(error))) => {
-            (false, None, Some((**error).clone()))
+            (false, None, Some((**error).clone()), None)
         }
-        _ => (false, None, None),
+        _ => (false, None, None, None),
     }
+}
+
+// Only a LID-primary business answer discloses a reverse mapping. The user
+// attribute retains precedence; two conflicting disclosures are not aliases.
+fn project_pn(user: &UsyncUserResult, business_pn: Option<Jid>) -> Option<Jid> {
+    user.pn_jid
+        .clone()
+        .or_else(|| {
+            user.id
+                .as_ref()
+                .filter(|jid| {
+                    jid.server.is_lid_family()
+                        && !jid.user.is_empty()
+                        && jid.user.bytes().all(|b| b.is_ascii_digit())
+                })
+                .and(business_pn)
+        })
+        .filter(|pn| {
+            pn.user != "0"
+                && pn.server.is_pn_family()
+                && !pn.user.is_empty()
+                && pn.user.bytes().all(|byte| byte.is_ascii_digit())
+                && pn.agent == 0
+                && pn.integrator == 0
+        })
 }
 
 /// Username carried by a successful `<contact>` result, if any.
@@ -356,12 +412,37 @@ pub(crate) fn project_lid_mapping(user: &UsyncUserResult) -> Option<UsyncLidMapp
 }
 
 #[inline]
+fn device_list_subject_server(server: wacore_binary::Server) -> wacore_binary::Server {
+    use wacore_binary::Server;
+    match server {
+        Server::Hosted => Server::Pn,
+        Server::HostedLid => Server::Lid,
+        server => server,
+    }
+}
+
+/// The typed USync result retains wire namespaces. Device-list accounts use
+/// logical user WIDs (WAWebUsync -> deviceJidToUserWid), while individual
+/// devices retain their separate Hosted addressing through `is_hosted`.
+fn device_list_account_subject(mut jid: Jid) -> Jid {
+    jid.server = device_list_subject_server(jid.server);
+    jid.device = 0;
+    if !jid.server.renders_agent() {
+        jid.agent = 0;
+    }
+    jid
+}
+
+#[inline]
 fn device_list_identity_matches(
     returned: &Jid,
     expected: &Jid,
     mappings: &[UsyncLidMapping],
 ) -> bool {
-    if returned.user == expected.user && returned.server == expected.server {
+    if returned.user == expected.user
+        && device_list_subject_server(returned.server)
+            == device_list_subject_server(expected.server)
+    {
         return true;
     }
 
@@ -421,12 +502,13 @@ fn is_on_whatsapp_query(spec: &IsOnWhatsAppSpec) -> UsyncQuery {
 
 impl IqSpec for IsOnWhatsAppSpec {
     type Response = Vec<IsOnWhatsAppResult>;
+    type Error = UsyncResponseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         is_on_whatsapp_query(self).build_info_query(&self.sid)
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let response = parse_usync_response(response)?;
         reject_result_errors(&response, LEGACY_RESULT_PROTOCOLS)?;
         // A username the server declines to answer for is not a reason to fail
@@ -445,16 +527,17 @@ impl IqSpec for IsOnWhatsAppSpec {
                 Some(UsyncProtocolResult::Contact(UsyncOutcome::Error(error))) => {
                     (false, Some((**error).clone()))
                 }
-                _ => (jid.is_lid(), None),
+                _ => (jid.server.is_lid_family(), None),
             };
             let (lid, lid_error) = project_lid(&user);
-            let (is_business, verified_name, business_error) = project_business(&user);
+            let (is_business, verified_name, business_error, business_pn) = project_business(&user);
+            let pn_jid = project_pn(&user, business_pn);
             let (username, username_error) = project_username(&user);
 
             results.push(IsOnWhatsAppResult {
                 jid,
                 lid,
-                pn_jid: user.pn_jid,
+                pn_jid,
                 is_registered,
                 contact_error,
                 lid_error,
@@ -580,12 +663,13 @@ impl UsernameLookupSpec {
 
 impl IqSpec for UsernameLookupSpec {
     type Response = UsernameLookup;
+    type Error = UsyncResponseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         self.query.build_info_query(&self.sid)
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let response = parse_usync_response(response)?;
         reject_result_errors(&response, LEGACY_RESULT_PROTOCOLS)?;
 
@@ -600,12 +684,13 @@ impl IqSpec for UsernameLookupSpec {
         let contact = match user.protocol(UsyncProtocolKind::Contact) {
             Some(UsyncProtocolResult::Contact(UsyncOutcome::Value(contact))) => contact,
             Some(UsyncProtocolResult::Contact(UsyncOutcome::Error(error))) => {
-                return Err(anyhow!(usync_subprotocol_error_message(
-                    UsyncProtocolKind::Contact.as_str(),
-                    error
-                )));
+                return Err(UsyncProjectionError::Subprotocol {
+                    protocol: UsyncProtocolKind::Contact,
+                    error: (**error).clone(),
+                }
+                .into());
             }
-            _ => return Err(anyhow!("username lookup answered without a contact result")),
+            _ => return Err(UsyncProjectionError::MissingContact.into()),
         };
         // WA Web only rejects "out" here, while the PN path of the same job
         // requires "in". Take the stricter reading: a type this parser cannot
@@ -615,16 +700,15 @@ impl IqSpec for UsernameLookupSpec {
             return Ok(UsernameLookup::NotFound);
         }
         if contact.contact_type != CONTACT_TYPE_IN {
-            return Err(anyhow!(
-                "username lookup answered with an unknown contact type: {}",
-                contact.contact_type
-            ));
+            return Err(
+                UsyncProjectionError::UnknownContactType(contact.contact_type.clone()).into(),
+            );
         }
         let username = contact
             .username
             .clone()
             .filter(|username| !username.is_empty());
-        let (is_business, verified_name, _) = project_business(&user);
+        let (is_business, verified_name, _, _) = project_business(&user);
         let pn_jid = match user.protocol(UsyncProtocolKind::Business) {
             Some(UsyncProtocolResult::Business(UsyncOutcome::Value(business))) => {
                 business.pn_jid.clone()
@@ -706,12 +790,13 @@ fn user_info_query(spec: &UserInfoSpec) -> UsyncQuery {
 
 impl IqSpec for UserInfoSpec {
     type Response = HashMap<Jid, UserInfo>;
+    type Error = UsyncResponseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         user_info_query(self).build_info_query(&self.sid)
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let response = parse_usync_response(response)?;
         reject_result_errors(&response, LEGACY_RESULT_PROTOCOLS)?;
         warn_result_error(&response, UsyncProtocolKind::Username);
@@ -740,7 +825,8 @@ impl IqSpec for UserInfoSpec {
                 }
                 _ => (None, None),
             };
-            let (is_business, verified_name, business_error) = project_business(&user);
+            let (is_business, verified_name, business_error, business_pn) = project_business(&user);
+            let pn_jid = project_pn(&user, business_pn);
             let (username, username_error) = project_username(&user);
             let (devices, devices_error) = match user.protocol(UsyncProtocolKind::Devices) {
                 Some(UsyncProtocolResult::Devices(UsyncOutcome::Value(devices))) => (
@@ -761,6 +847,7 @@ impl IqSpec for UserInfoSpec {
                 jid.clone(),
                 UserInfo {
                     jid,
+                    pn_jid,
                     lid,
                     lid_error,
                     status,
@@ -782,7 +869,7 @@ impl IqSpec for UserInfoSpec {
 }
 
 // Re-export types from wacore::usync for convenience
-pub use crate::usync::{UserDeviceList, UsyncLidMapping};
+pub use crate::usync::{UserDeviceList, UsyncLidMapping, UsyncResponseError};
 
 /// Response from device list query containing device lists and any LID mappings.
 #[derive(Debug, Clone)]
@@ -883,7 +970,7 @@ pub(crate) fn device_list_query(
         .iter()
         .map(|jid| {
             let bare = jid.to_non_ad();
-            let mut user = UsyncUser::from_jid(bare.clone());
+            let mut user = UsyncUser::from_jid(device_list_account_subject(bare.clone()));
             if let Some((device_hash, timestamp)) = hashes.and_then(|hashes| hashes.get(&bare)) {
                 user = user.with_device_sync(
                     UsyncDeviceSyncHint::new()
@@ -904,7 +991,14 @@ pub(crate) fn device_list_query(
 
 pub(crate) fn project_device_list_response(
     response: UsyncResponse,
-) -> Result<DeviceListResponse, anyhow::Error> {
+) -> Result<DeviceListResponse, UsyncProjectionError> {
+    project_device_list_response_checked(response, false)
+}
+
+fn project_device_list_response_checked(
+    response: UsyncResponse,
+    require_complete: bool,
+) -> Result<DeviceListResponse, UsyncProjectionError> {
     const NON_DEVICE_PROTOCOLS: &[UsyncProtocolKind] = &[
         UsyncProtocolKind::Contact,
         UsyncProtocolKind::Lid,
@@ -922,7 +1016,7 @@ pub(crate) fn project_device_list_response(
         if let Some(mapping) = project_lid_mapping(&user) {
             lid_mappings.push(mapping);
         }
-        let Some(user_jid) = user.id else {
+        let Some(user_jid) = user.id.map(device_list_account_subject) else {
             continue;
         };
 
@@ -971,6 +1065,9 @@ pub(crate) fn project_device_list_response(
         let mut phash = device_list.hash.map(|hash| hash.to_string());
         let has_companion = parsed_devices.iter().any(|device| device.device != 0);
         if has_companion && key_index_bytes.is_none() {
+            if require_complete {
+                return Err(UsyncProjectionError::UnvalidatedCompanions(user_jid));
+            }
             parsed_devices.retain(|device| device.device == 0);
             if parsed_devices.is_empty() {
                 warn!(
@@ -1006,37 +1103,75 @@ pub(crate) fn project_device_list_response(
 
 impl IqSpec for DeviceListSpec {
     type Response = DeviceListResponse;
+    type Error = UsyncResponseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         device_list_query(&self.jids, Some(&self.hashes)).build_info_query(&self.sid)
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
-        project_device_list_response(parse_usync_response(response)?)
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        Ok(project_device_list_response(parse_usync_response(
+            response,
+        )?)?)
+    }
+}
+
+impl IqStreamSpec for DeviceListSpec {
+    fn consume_response(
+        &self,
+        stream: &mut wacore_binary::NodeStream<'_>,
+    ) -> Result<Self::Response, Self::Error> {
+        Ok(project_device_list_response(consume_usync_response(
+            stream,
+        )?)?)
     }
 }
 
 impl IqSpec for CompleteDeviceListSpec {
     type Response = DeviceListResponse;
+    type Error = UsyncResponseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         self.0.build_iq()
     }
 
-    fn encode_iq_direct(&self, request_id: &str, out: &mut Vec<u8>) -> Result<bool, anyhow::Error> {
+    fn encode_iq_direct(
+        &self,
+        request_id: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, wacore_binary::error::BinaryError> {
         self.0.encode_iq_direct(request_id, out)
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
-        let parsed = self.0.parse_response(response)?;
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        let parsed = project_device_list_response_checked(parse_usync_response(response)?, true)?;
+        Ok(self.validate_response(parsed)?)
+    }
+}
+
+impl IqStreamSpec for CompleteDeviceListSpec {
+    fn consume_response(
+        &self,
+        stream: &mut wacore_binary::NodeStream<'_>,
+    ) -> Result<Self::Response, Self::Error> {
+        let parsed = project_device_list_response_checked(consume_usync_response(stream)?, true)?;
+        Ok(self.validate_response(parsed)?)
+    }
+}
+
+impl CompleteDeviceListSpec {
+    fn validate_response(
+        &self,
+        parsed: DeviceListResponse,
+    ) -> Result<DeviceListResponse, UsyncProjectionError> {
         for expected in &self.0.jids {
             let Some(returned) = parsed.device_lists.iter().find(|returned| {
                 device_list_identity_matches(&returned.user, expected, &parsed.lid_mappings)
             }) else {
-                anyhow::bail!("device-list response omitted user {expected}");
+                return Err(UsyncProjectionError::MissingUser(expected.clone()));
             };
             if returned.devices.is_empty() {
-                anyhow::bail!("device-list response returned no devices for {expected}");
+                return Err(UsyncProjectionError::NoDevices(expected.clone()));
             }
         }
         Ok(parsed)
@@ -1085,12 +1220,13 @@ pub struct LidQueryResponse {
 
 impl IqSpec for LidQuerySpec {
     type Response = LidQueryResponse;
+    type Error = UsyncResponseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         lid_query(self).build_info_query(&self.sid)
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let response = parse_usync_response(response)?;
         reject_result_errors(&response, LEGACY_RESULT_PROTOCOLS)?;
 
@@ -1124,9 +1260,16 @@ mod tests {
     use super::*;
     use wacore_binary::Server;
 
+    #[test]
+    fn projection_error_debug_keeps_the_affected_user() {
+        let user = Jid::pn("12025550123");
+        let error = UsyncProjectionError::MissingUser(user.clone());
+        assert!(format!("{error:?}").contains(&user.to_string()));
+    }
+
     /// Build a dummy key-index-list node for device IDs (used in test fixtures)
     fn build_test_key_index_list_node(device_ids: &[u16]) -> Node {
-        use buffa::Message;
+        use waproto::protobuf::Message;
         let valid_indexes: Vec<u32> = device_ids.iter().map(|&id| id as u32).collect();
         let key_index = {
             let mut proto_ = waproto::whatsapp::ADVKeyIndexList::default();
@@ -1922,6 +2065,11 @@ mod tests {
             "the server's hash describes the devices it sent, not the ones kept: \
              persisting it would let a later query call this truncated list current"
         );
+        let error = spec
+            .require_complete_response()
+            .parse_response(&response.as_node_ref())
+            .expect_err("a successful response must not hide an unvalidated companion");
+        assert!(error.to_string().contains("unvalidated companions"));
     }
 
     /// The degradation above has a floor: a device list that does not even carry
@@ -2029,6 +2177,84 @@ mod tests {
         assert_eq!(result.lid_mappings.len(), 1);
         assert_eq!(result.lid_mappings[0].phone_number, "9876543210");
         assert_eq!(result.lid_mappings[0].lid, "100000000000987");
+    }
+
+    #[test]
+    fn device_lists_scope_hosted_subjects_to_the_logical_account() {
+        for (raw, logical) in [
+            ("12025550141:99@hosted", Jid::pn("12025550141")),
+            ("100000000000241:99@hosted.lid", Jid::lid("100000000000241")),
+        ] {
+            let raw: Jid = raw.parse().unwrap();
+            let response = usync_result(vec![
+                NodeBuilder::new("user")
+                    .attr("jid", raw.to_string())
+                    .children([NodeBuilder::new("devices")
+                        .children([
+                            build_test_key_index_list_node(&[99]),
+                            NodeBuilder::new("device-list")
+                                .children([
+                                    NodeBuilder::new("device").attr("id", "0").build(),
+                                    NodeBuilder::new("device")
+                                        .attr("id", "99")
+                                        .attr("key-index", "99")
+                                        .attr("is_hosted", "true")
+                                        .build(),
+                                ])
+                                .build(),
+                        ])
+                        .build()])
+                    .build(),
+            ]);
+            let spec = DeviceListSpec::with_hashes(
+                vec![raw.clone()],
+                "logical-account",
+                HashMap::from([(raw.to_non_ad(), ("2:hosted-hint".into(), 42))]),
+            );
+            let parsed = spec.parse_response(&response.as_node_ref()).unwrap();
+            assert_eq!(parsed.device_lists[0].user, logical);
+            assert!(parsed.device_lists[0].devices[1].is_hosted);
+            assert_eq!(parsed.device_lists[0].devices[1].device, 99);
+            spec.clone()
+                .require_complete_response()
+                .parse_response(&response.as_node_ref())
+                .unwrap();
+            DeviceListSpec::new(vec![logical.clone()], "logical-request")
+                .require_complete_response()
+                .parse_response(&response.as_node_ref())
+                .unwrap();
+            assert!(
+                DeviceListSpec::new(
+                    vec![Jid::new(logical.user.as_str(), Server::Bot)],
+                    "other-namespace"
+                )
+                .require_complete_response()
+                .parse_response(&response.as_node_ref())
+                .is_err()
+            );
+            let iq = spec.build_iq();
+            let Some(NodeContent::Nodes(nodes)) = &iq.content else {
+                panic!("expected usync query");
+            };
+            let user = nodes[0]
+                .get_optional_child("list")
+                .unwrap()
+                .get_optional_child("user")
+                .unwrap();
+            assert_eq!(
+                user.attrs.get("jid").unwrap().to_string(),
+                logical.to_string()
+            );
+            assert_eq!(
+                user.get_optional_child("devices")
+                    .unwrap()
+                    .attrs
+                    .get("device_hash")
+                    .unwrap()
+                    .to_string(),
+                "2:hosted-hint"
+            );
+        }
     }
 
     #[test]
@@ -2631,6 +2857,138 @@ mod tests {
             .to_string();
         assert!(error.contains("contact"), "{error}");
         assert!(error.contains("403"), "{error}");
+    }
+
+    #[test]
+    fn business_pn_projection_is_validated_and_scoped_to_the_returned_lid() {
+        let existence = IsOnWhatsAppSpec::new(vec![], "sid-1", IsOnWhatsAppQueryType::Lid);
+        let info = UserInfoSpec::new(vec![], "sid-1");
+        for (id, primary, business, expected) in [
+            (
+                "100000001@lid",
+                None,
+                Some("12025550111@s.whatsapp.net"),
+                Some("12025550111"),
+            ),
+            (
+                "100000001@lid",
+                None,
+                Some("12025550111:7@s.whatsapp.net"),
+                Some("12025550111"),
+            ),
+            ("100000001@lid", None, None, None),
+            ("100000001@lid", None, Some("not a jid"), None),
+            ("100000001@lid", None, Some("100000002@lid"), None),
+            ("100000001@lid", None, Some("123-456@g.us"), None),
+            ("100000001@lid", None, Some("@s.whatsapp.net"), None),
+            ("100000001@lid", None, Some("abc@s.whatsapp.net"), None),
+            ("100000001@lid", None, Some("0@s.whatsapp.net"), None),
+            (
+                "12025550111@s.whatsapp.net",
+                None,
+                Some("12025550112@s.whatsapp.net"),
+                None,
+            ),
+            (
+                "100000001@lid",
+                Some("12025550112@s.whatsapp.net"),
+                Some("12025550111@s.whatsapp.net"),
+                Some("12025550112"),
+            ),
+            (
+                "100000001@lid",
+                Some("100000002@lid"),
+                Some("12025550111@s.whatsapp.net"),
+                None,
+            ),
+        ] {
+            let mut business_node = NodeBuilder::new("business");
+            if let Some(pn) = business {
+                business_node = business_node.attr("pn_jid", pn);
+            }
+            let mut user = NodeBuilder::new("user").attr("jid", id);
+            if let Some(pn) = primary {
+                user = user.attr("pn_jid", pn);
+            }
+            let response = usync_result(vec![user.children([business_node.build()]).build()]);
+            let expected = expected.map(Jid::pn);
+            assert_eq!(
+                existence.parse_response(&response.as_node_ref()).unwrap()[0].pn_jid,
+                expected,
+                "existence id={id}, primary={primary:?}, business={business:?}"
+            );
+            let results = info.parse_response(&response.as_node_ref()).unwrap();
+            assert_eq!(
+                results.values().next().unwrap().pn_jid,
+                expected,
+                "info id={id}, primary={primary:?}, business={business:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_business_does_not_disclose_a_phone_number() {
+        let response = usync_result(vec![
+            NodeBuilder::new("user")
+                .attr("jid", "100000001@lid")
+                .children([NodeBuilder::new("business")
+                    .attr("pn_jid", "12025550111@s.whatsapp.net")
+                    .children([NodeBuilder::new("error").attr("code", "403").build()])
+                    .build()])
+                .build(),
+        ]);
+        let spec = IsOnWhatsAppSpec::new(vec![], "sid-1", IsOnWhatsAppQueryType::Lid);
+        let results = spec.parse_response(&response.as_node_ref()).unwrap();
+        assert_eq!(results[0].pn_jid, None);
+        assert!(results[0].business_error.is_some());
+    }
+
+    #[test]
+    fn hosted_business_pn_is_preserved() {
+        let info = UserInfoSpec::new(vec![], "hosted-green");
+        let existence = IsOnWhatsAppSpec::new(vec![], "hosted-green", IsOnWhatsAppQueryType::Lid);
+        for primary in [false, true] {
+            let mut user = NodeBuilder::new("user").attr("jid", "100000001:99@hosted.lid");
+            if primary {
+                user = user.attr("pn_jid", "12025550111:99@hosted");
+            }
+            let response = usync_result(vec![
+                user.children([NodeBuilder::new("business")
+                    .attr("pn_jid", "12025550111:99@hosted")
+                    .build()])
+                    .build(),
+            ]);
+            let results = info.parse_response(&response.as_node_ref()).unwrap();
+            let pn = results.values().next().unwrap().pn_jid.as_ref().unwrap();
+            assert_eq!(pn.user, "12025550111");
+            assert_eq!(pn.server, Server::Hosted);
+            assert_eq!(pn.device, 0);
+            let results = existence.parse_response(&response.as_node_ref()).unwrap();
+            assert_eq!(results[0].pn_jid.as_ref(), Some(pn));
+            assert!(results[0].is_registered);
+        }
+    }
+
+    #[test]
+    fn lid_existence_preserves_business_pn() {
+        let spec = IsOnWhatsAppSpec::new(
+            vec![IsOnWhatsAppUser {
+                jid: Jid::lid("100000001"),
+                known_lid: None,
+            }],
+            "sid-1",
+            IsOnWhatsAppQueryType::Lid,
+        );
+        let response = usync_result(vec![
+            NodeBuilder::new("user")
+                .attr("jid", "100000001@lid")
+                .children([NodeBuilder::new("business")
+                    .attr("pn_jid", "12025550111:7@s.whatsapp.net")
+                    .build()])
+                .build(),
+        ]);
+        let results = spec.parse_response(&response.as_node_ref()).unwrap();
+        assert_eq!(results[0].pn_jid, Some(Jid::pn("12025550111")));
     }
 
     /// A `pn_jid` the server spelled wrong is one user's bonus field, not a

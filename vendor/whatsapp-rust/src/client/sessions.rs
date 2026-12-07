@@ -1,6 +1,5 @@
 //! E2E Session management for Client.
 
-use anyhow::Result;
 use futures::FutureExt;
 use rand::rngs::StdRng;
 use std::sync::Arc;
@@ -17,6 +16,46 @@ use wacore_binary::Jid;
 use super::Client;
 use crate::types::events::{Event, OfflineSyncCompleted, OfflineSyncInterrupted};
 use wacore::send::PrimaryDeviceRejected;
+
+/// Failure waiting for initial offline and history sync to settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartupSyncError {
+    /// Connection closed or rotated before offline sync finished.
+    #[error("Connection ended before offline sync completed")]
+    ConnectionEndedDuringOfflineSync,
+    /// Timeout expired waiting for offline sync completion.
+    #[error("Timeout waiting for offline sync completion")]
+    OfflineSyncTimeout,
+    /// Connection closed or rotated before history sync tasks became idle.
+    #[error("Connection ended before history sync tasks became idle")]
+    ConnectionEndedDuringHistorySync,
+    /// Timeout expired waiting for history sync tasks to become idle.
+    #[error("Timeout waiting for history sync tasks to become idle")]
+    HistorySyncTimeout,
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum SessionEnsureError {
+    #[error("{0}")]
+    PreKeyFetch(#[from] crate::prekeys::PreKeyFetchError),
+    #[error("{0}")]
+    PrimaryRejected(#[from] PrimaryDeviceRejected),
+    #[error("{0}")]
+    Flush(#[from] crate::client::SignalMaintenanceError),
+    #[error(
+        "session establishment for {count} address(es) was abandoned by \
+         {passes} successive callers"
+    )]
+    Abandoned { count: usize, passes: usize },
+}
+
+impl std::fmt::Debug for SessionEnsureError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 /// Waiter side of an in-flight ensure: it never receives a value, only the
 /// close that the leader's drop produces. A leader that panics or is cancelled
@@ -257,6 +296,42 @@ async fn await_leaders(deferred: Vec<(Jid, EnsureSlot)>) -> Vec<Jid> {
 }
 
 impl Client {
+    /// Reject retained companion bundles authenticated by a retired primary.
+    /// The caller holds the primary session lock through the installation.
+    pub(crate) async fn check_prekey_account_identity(
+        &self,
+        jid: &Jid,
+        bundle: &PreKeyBundle,
+    ) -> Result<(), SignalProtocolError> {
+        if jid.device == 0
+            && let Some(previous) = bundle.identity_snapshot()
+        {
+            let current = self
+                .cached_adv_account_identity(jid)
+                .await
+                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?;
+            let incoming = Some(*bundle.identity_key()?.public_key().public_key_bytes());
+            if current != previous && current != incoming {
+                return Err(SignalProtocolError::InvalidArgument(
+                    "primary prekey bundle fetched before a newer identity was published".into(),
+                ));
+            }
+        }
+        if jid.device != 0
+            && let Some(expected) = bundle.account_identity()
+            && self
+                .cached_adv_account_identity(jid)
+                .await
+                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+                != Some(*expected.public_key().public_key_bytes())
+        {
+            return Err(SignalProtocolError::InvalidArgument(
+                "companion prekey bundle authenticated by a retired primary".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Install a supplied pre-key bundle into the shared Signal cache.
     ///
     /// The caller owns batching and the final durability flush. Keeping those
@@ -269,8 +344,11 @@ impl Client {
         rng: &mut StdRng,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let signal_address = jid.to_protocol_address();
+        let _account_guard = self.lock_companion_account(jid).await;
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
+
+        self.check_prekey_account_identity(jid, bundle).await?;
 
         let identity_change = process_prekey_bundle(
             &signal_address,
@@ -283,8 +361,8 @@ impl Client {
         .await?;
 
         drop(session_guard);
-        if identity_change == IdentityChange::ReplacedExisting {
-            self.react_to_local_identity_change(jid);
+        if identity_change.is_changed() {
+            self.react_to_local_identity_change(jid, identity_change);
         }
         Ok(identity_change)
     }
@@ -351,8 +429,8 @@ impl Client {
         // loop on that would starve IQ responses and pongs — a hook awaiting
         // any server round-trip would deadlock, and a merely slow hook would
         // trip the keepalive at the end of every drain. Ordering does not need
-        // the inline await: the single permit already serializes the finisher
-        // against stanza processing, so run it off-loop.
+        // the inline await: the finisher's full-quiescence acquire already
+        // serializes it against stanza processing, so run it off-loop.
         self.runtime
             .spawn(Box::pin(async move {
                 client.finish_offline_sync(count, generation).await;
@@ -367,7 +445,7 @@ impl Client {
     /// flag/semaphore/batcher touched by the old connection's finisher.
     async fn finish_offline_sync(self: &Arc<Self>, count: i32, generation: u64) {
         // Commit the drain tail and flip the batcher to live mode under the
-        // still-single processing permit (see flush_inbound_commits_under_permit
+        // full drain quiescence (see flush_inbound_commits_under_permit
         // for the raceless-transition argument), BEFORE widening the semaphore.
         // Receipts flush after, so every receipt's message is durably committed
         // first (WA Web's createSnapshot ordering).
@@ -409,9 +487,10 @@ impl Client {
     /// are back in the batcher unacked, and receipting SKDM/session state that
     /// never became durable would trade a redeliverable failure for a
     /// crash-permanent one. In that case the batcher stays in drain mode AND
-    /// the semaphore stays at one permit: the whole-cache flush inside a
+    /// the semaphore stays on the drain pool: the whole-cache flush inside a
     /// retry commit is only safe while no other stanza can be mid-decrypt
-    /// with unenqueued ratchet advances. The first durable flush completes
+    /// with unenqueued ratchet advances, which the full-quiescence acquire
+    /// still guarantees. The first durable flush completes
     /// the deferred transition (see `complete_deferred_live_transition`) and
     /// widens the semaphore then. `None` (upgrade-failure fallback) leaves
     /// the buffer alone for the connection-state reset to clear.
@@ -443,7 +522,7 @@ impl Client {
         }
         self.offline_sync_completed.store(true, Ordering::Release);
         if durable != Some(false) {
-            self.swap_message_semaphore(64);
+            self.swap_to_live_semaphore();
         }
         if let Some(false) = durable {
             log::warn!(
@@ -606,7 +685,7 @@ impl Client {
         // A reconnect may have happened while we were waiting, making this
         // timeout belong to the old connection.
         if self.connection_generation.load(Ordering::Acquire) != wait_generation
-            || self.expected_disconnect.load(Ordering::Relaxed)
+            || self.expected_session_disconnect(Ordering::Relaxed)
         {
             log::debug!(
                 target: "Client/OfflineSync",
@@ -644,16 +723,16 @@ impl Client {
         // complete_offline_sync above started nothing, and an unbounded
         // wait here would defeat this helper's whole point — callers
         // proceed and the finisher keeps running in the background.
-        let deadline = wacore::time::Instant::now() + timeout;
+        let deadline = self.runtime.monotonic_time() + timeout;
         loop {
             let listener = self.offline_sync_notifier.listen();
             if self.offline_sync_completed.load(Ordering::Acquire)
                 || self.connection_generation.load(Ordering::Acquire) != wait_generation
-                || self.expected_disconnect.load(Ordering::Relaxed)
+                || self.expected_session_disconnect(Ordering::Relaxed)
             {
                 return;
             }
-            if wacore::time::Instant::now() >= deadline {
+            if self.runtime.monotonic_time() >= deadline {
                 log::warn!(
                     target: "Client/OfflineSync",
                     "Drain finisher still running {:?} after the offline sync timeout; proceeding without it",
@@ -682,15 +761,12 @@ impl Client {
     /// teardown and zeroes the task count while notifying every listener, so a
     /// waiter that only looked at the count would read the teardown's zero as
     /// "all tasks finished" and report a sync that never happened.
-    pub async fn wait_for_startup_sync(&self, timeout: Duration) -> Result<()> {
-        use anyhow::anyhow;
-        use wacore::time::Instant;
-
-        let deadline = Instant::now() + timeout;
+    pub async fn wait_for_startup_sync(&self, timeout: Duration) -> Result<(), StartupSyncError> {
+        let deadline = self.runtime.monotonic_time() + timeout;
         let wait_generation = self.connection_generation.load(Ordering::Acquire);
         let connection_ended = || {
             self.connection_generation.load(Ordering::Acquire) != wait_generation
-                || self.expected_disconnect.load(Ordering::Relaxed)
+                || self.expected_session_disconnect(Ordering::Relaxed)
         };
 
         // Ticked rather than one long wait: a teardown ends this wait's answer
@@ -705,11 +781,11 @@ impl Client {
                 break;
             }
             if connection_ended() {
-                return Err(anyhow!("Connection ended before offline sync completed"));
+                return Err(StartupSyncError::ConnectionEndedDuringOfflineSync);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
             if remaining.is_zero() {
-                return Err(anyhow!("Timeout waiting for offline sync completion"));
+                return Err(StartupSyncError::OfflineSyncTimeout);
             }
             let _ = wacore::runtime::timeout(
                 &*self.runtime,
@@ -726,25 +802,26 @@ impl Client {
             // `reset()` zeroes the count, so this ordering is what tells a
             // genuine idle from the one teardown manufactures.
             if connection_ended() {
-                return Err(anyhow!(
-                    "Connection ended before history sync tasks became idle"
-                ));
+                return Err(StartupSyncError::ConnectionEndedDuringHistorySync);
             }
             if idle {
                 return Ok(());
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
             wacore::runtime::timeout(&*self.runtime, remaining, history_fut)
                 .await
-                .map_err(|_| anyhow!("Timeout waiting for history sync tasks to become idle"))?;
+                .map_err(|_| StartupSyncError::HistorySyncTimeout)?;
         }
     }
 
     /// Ensure E2E sessions exist for the given device JIDs.
     /// Waits for offline delivery, resolves LID mappings, then batches prekey fetches.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.ensure", level = "debug", skip_all, fields(count = device_jids.len()), err(Debug)))]
-    pub(crate) async fn ensure_e2e_sessions(&self, device_jids: &[Jid]) -> Result<()> {
+    pub(crate) async fn ensure_e2e_sessions(
+        &self,
+        device_jids: &[Jid],
+    ) -> Result<(), SessionEnsureError> {
         if device_jids.is_empty() {
             return Ok(());
         }
@@ -757,7 +834,10 @@ impl Client {
     /// caller already resolved JIDs to the correct namespace (e.g., after
     /// alternate PN/LID key normalization in retry handling).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.ensure_resolved", level = "debug", skip_all, fields(count = jids.len()), err(Debug)))]
-    pub(crate) async fn ensure_e2e_sessions_resolved(&self, jids: &[Jid]) -> Result<()> {
+    pub(crate) async fn ensure_e2e_sessions_resolved(
+        &self,
+        jids: &[Jid],
+    ) -> Result<(), SessionEnsureError> {
         if jids.is_empty() {
             return Ok(());
         }
@@ -782,9 +862,8 @@ impl Client {
 /// The `<error code>` the server attaches to a device it no longer knows.
 const UNREGISTERED_DEVICE_CODE: u16 = 406;
 
-fn is_device_unregistered(err: &anyhow::Error) -> bool {
-    use crate::error::ErrorChainExt;
-    err.server_rejection()
+fn is_device_unregistered(err: &(dyn std::error::Error + 'static)) -> bool {
+    crate::error::ErrorChainExt::server_rejection(err)
         .is_some_and(|r| r.code == UNREGISTERED_DEVICE_CODE)
 }
 
@@ -818,7 +897,7 @@ impl Client {
 impl Client {
     /// Core session-check + prekey-fetch logic shared by both entry points.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.ensure_inner", level = "debug", skip_all, fields(count = jids.len()), err(Debug)))]
-    async fn ensure_sessions_inner(&self, mut jids: Vec<Jid>) -> Result<()> {
+    async fn ensure_sessions_inner(&self, mut jids: Vec<Jid>) -> Result<(), SessionEnsureError> {
         // A pass returns only the addresses whose leader died without doing the
         // work — not everything it deferred. A leader that ran and found no
         // bundle has already asked the question, so repeating its fetch would
@@ -844,17 +923,19 @@ impl Client {
         // Reported, not swallowed: before coalescing, this caller would have
         // run its own fetch and propagated whatever that returned. Succeeding
         // here would hand the fan-out an address nobody ever fetched for.
-        Err(anyhow::anyhow!(
-            "session establishment for {} address(es) was abandoned by \
-             {ENSURE_PASSES} successive callers",
-            jids.len()
-        ))
+        Err(SessionEnsureError::Abandoned {
+            count: jids.len(),
+            passes: ENSURE_PASSES,
+        })
     }
 
     /// One claim-probe-fetch pass. Returns the jids whose in-flight leader
     /// ended without carrying them, for the caller to re-examine.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.ensure_pass", level = "debug", skip_all, fields(count = jids.len()), err(Debug)))]
-    async fn ensure_sessions_pass(&self, mut jids: Vec<Jid>) -> Result<Vec<Jid>> {
+    async fn ensure_sessions_pass(
+        &self,
+        mut jids: Vec<Jid>,
+    ) -> Result<Vec<Jid>, SessionEnsureError> {
         use wacore::types::jid::JidExt;
 
         /// What the probe learned about one address.
@@ -945,7 +1026,7 @@ impl Client {
         // re-ask it. A later chunk failing does not unanswer an earlier one.
         let mut fetched = Ok(());
         for batch in jids_needing_sessions.chunks(crate::session::SESSION_CHECK_BATCH_SIZE) {
-            match self.fetch_and_establish_sessions(batch).await {
+            match Box::pin(self.fetch_and_establish_sessions(batch)).await {
                 Ok(_) => {
                     if let Some(lease) = &mut lease {
                         lease.mark_completed(batch);
@@ -974,14 +1055,18 @@ impl Client {
     /// Fetch prekeys and establish sessions for a batch of JIDs.
     /// Returns the number of sessions successfully established.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.fetch_establish", level = "debug", skip_all, fields(count = jids.len()), err(Debug)))]
-    async fn fetch_and_establish_sessions(&self, jids: &[Jid]) -> Result<usize, anyhow::Error> {
+    async fn fetch_and_establish_sessions(
+        &self,
+        jids: &[Jid],
+    ) -> Result<usize, SessionEnsureError> {
         if jids.is_empty() {
             return Ok(0);
         }
 
-        let prekey_bundles = match self
-            .fetch_pre_keys(jids, Some(wacore::iq::prekeys::PreKeyFetchReason::Identity))
-            .await
+        let prekey_bundles = match Box::pin(
+            self.fetch_pre_keys(jids, Some(wacore::iq::prekeys::PreKeyFetchReason::Identity)),
+        )
+        .await
         {
             Ok(bundles) => bundles,
             // A `406` means the server no longer knows these devices, so the
@@ -1011,14 +1096,14 @@ impl Client {
                 self.stats
                     .record_unkeyable_devices(UnkeyableDevice::BatchRefused, jids.len() as u64);
                 self.invalidate_device_caches_for(jids).await;
-                return Err(e);
+                return Err(e.into());
             }
             Err(e) => {
                 // Same devices left unkeyed as a refusal leaves, for a reason
                 // that names none of them: a timeout, a dropped socket, a 429.
                 self.stats
                     .record_unkeyable_devices(UnkeyableDevice::FetchFailed, jids.len() as u64);
-                return Err(e);
+                return Err(e.into());
             }
         };
 
@@ -1080,9 +1165,13 @@ impl Client {
 
         for jid in jids {
             if let Some(bundle) = prekey_bundles.bundles.get(jid) {
-                match self
-                    .install_prekey_bundle_cached(jid, bundle, &mut adapter, &mut rng)
-                    .await
+                match Box::pin(self.install_prekey_bundle_cached(
+                    jid,
+                    bundle,
+                    &mut adapter,
+                    &mut rng,
+                ))
+                .await
                 {
                     Ok(_) => {
                         success_count += 1;
@@ -1155,13 +1244,15 @@ impl Client {
             err(Debug)
         )
     )]
-    pub(crate) async fn log_primary_phone_session_state(&self) -> Result<()> {
+    pub(crate) async fn log_primary_phone_session_state(
+        &self,
+    ) -> Result<(), crate::client::ClientError> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
 
         let own_pn = device_snapshot
             .pn
             .clone()
-            .ok_or_else(|| anyhow::Error::from(crate::client::ClientError::NotLoggedIn))?;
+            .ok_or(crate::client::ClientError::NotLoggedIn)?;
 
         let Some(ref own_lid) = device_snapshot.lid else {
             log::debug!("No own LID yet, skipping primary phone session check");
@@ -1198,7 +1289,10 @@ impl Client {
     /// pre-flight so the voip offer treats a session-present-but-unacked device as
     /// pkmsg too, not as plain msg.
     #[cfg(feature = "voip-control")]
-    pub(crate) async fn would_emit_pkmsg(&self, jid: &Jid) -> Result<bool, anyhow::Error> {
+    pub(crate) async fn would_emit_pkmsg(
+        &self,
+        jid: &Jid,
+    ) -> Result<bool, wacore::send::SessionPreflightError> {
         let device_store = self.persistence_manager.clone();
         let mut adapter = self.signal_adapter_from(device_store);
         let signal_addr = jid.to_protocol_address();
@@ -1206,14 +1300,14 @@ impl Client {
     }
 
     /// Check if a session exists for the given JID.
-    pub(crate) async fn check_session_exists(&self, jid: &Jid) -> Result<bool, anyhow::Error> {
+    pub(crate) async fn check_session_exists(
+        &self,
+        jid: &Jid,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let signal_addr = jid.to_protocol_address();
 
-        device_snapshot
-            .contains_session(&signal_addr)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to check session for {}: {}", jid.observe(), e))
+        device_snapshot.contains_session(&signal_addr).await
     }
 }
 
@@ -1339,7 +1433,8 @@ mod tests {
             .expect("join")
             .expect_err("a rejected primary must not be reported as a clean fetch");
         assert!(
-            err.downcast_ref::<PrimaryDeviceRejected>().is_some(),
+            crate::error::ErrorChainExt::sources(&err)
+                .any(|source| source.is::<PrimaryDeviceRejected>()),
             "the caller must be able to match on this, not parse it: {err}"
         );
     }
@@ -1609,21 +1704,13 @@ mod tests {
         // Both spellings, because they are both real: this preflight calls
         // `fetch_pre_keys` directly and receives the first, while the fan-out
         // goes through `SendContextResolver`, which re-wraps it as the second.
-        let as_iq_error = |code| {
-            anyhow::Error::new(crate::test_utils::server_error_iq(
-                code,
-                "not-acceptable",
-                None,
-                None,
-            ))
-        };
-        let as_shared = |code| {
-            anyhow::Error::new(wacore::request::ServerErrorCode {
-                code,
-                text: "not-acceptable".to_string(),
-                error_type: None,
-                backoff: None,
-            })
+        let as_iq_error =
+            |code| crate::test_utils::server_error_iq(code, "not-acceptable", None, None);
+        let as_shared = |code| wacore::request::ServerErrorCode {
+            code,
+            text: "not-acceptable".to_string(),
+            error_type: None,
+            backoff: None,
         };
 
         assert!(
@@ -1641,7 +1728,9 @@ mod tests {
         }
 
         // Not every failure is a server error at all.
-        assert!(!is_device_unregistered(&anyhow::anyhow!("socket closed")));
+        assert!(!is_device_unregistered(&std::io::Error::other(
+            "socket closed"
+        )));
     }
 
     /// A prekey batch is several devices of the same one or two users, and each

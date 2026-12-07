@@ -1,6 +1,6 @@
 use super::*;
 use wa::message::{InteractiveMessage, TemplateMessage, interactive_message, template_message};
-use whatsapp_rust::waproto::{buffa::MessageField, codec};
+use whatsapp_rust::waproto::{codec, protobuf::MessageField};
 
 fn button(name: &str, json: String) -> interactive_message::native_flow_message::NativeFlowButton {
     let mut button = interactive_message::native_flow_message::NativeFlowButton::default();

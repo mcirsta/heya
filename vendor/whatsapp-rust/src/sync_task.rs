@@ -2,6 +2,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use wacore::appstate::patch_decode::WAPatchName;
 use wacore::messages::DetachedHistorySyncNotification;
+pub(crate) use wacore::sync_engine::history::HistoryActivitySnapshot as HistorySyncActivitySnapshot;
+use wacore::sync_engine::history::{
+    HistoryActivity as HistorySyncActivityState, HistoryGeneration as HistorySyncGeneration,
+};
 
 /// Shared accounting for queued/running history-sync work. Payload bytes are
 /// logical compressed lengths: this keeps owned downloads comparable with
@@ -9,26 +13,10 @@ use wacore::messages::DetachedHistorySyncNotification;
 pub(crate) struct HistorySyncActivity {
     state: Mutex<HistorySyncActivityState>,
     idle_notifier: event_listener::Event,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct HistorySyncGeneration(usize);
-
-#[derive(Debug, Default)]
-struct HistorySyncActivityState {
-    generation: HistorySyncGeneration,
-    tasks: usize,
-    tasks_peak: usize,
-    payload_bytes: usize,
-    payload_bytes_peak: usize,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct HistorySyncActivitySnapshot {
-    pub(crate) tasks: usize,
-    pub(crate) tasks_peak: usize,
-    pub(crate) payload_bytes: usize,
-    pub(crate) payload_bytes_peak: usize,
+    /// Shared by the worker and explicit host replay, never reset on reconnect.
+    pub(crate) processing_permits: Arc<async_lock::Semaphore>,
+    /// Replays take this first, leaving global capacity for the sync worker.
+    pub(crate) replay_permits: Arc<async_lock::Semaphore>,
 }
 
 impl HistorySyncActivity {
@@ -36,29 +24,31 @@ impl HistorySyncActivity {
         Self {
             state: Mutex::new(HistorySyncActivityState::default()),
             idle_notifier: event_listener::Event::new(),
+            processing_permits: Arc::new(async_lock::Semaphore::new(2)),
+            replay_permits: Arc::new(async_lock::Semaphore::new(1)),
         }
     }
 
     pub(crate) fn begin(self: &Arc<Self>, payload_bytes: usize) -> HistorySyncTaskTracker {
         let mut state = self.state_guard();
-        let generation = state.generation;
-        state.tasks = state.tasks.saturating_add(1);
-        state.tasks_peak = state.tasks_peak.max(state.tasks);
-        state.payload_bytes = state.payload_bytes.saturating_add(payload_bytes);
-        state.payload_bytes_peak = state.payload_bytes_peak.max(state.payload_bytes);
+        let generation = state.begin(payload_bytes);
         drop(state);
         HistorySyncTaskTracker {
-            activity: Arc::clone(self),
-            generation,
-            payload_bytes,
+            inner: Arc::new(HistorySyncTaskTrackerInner {
+                activity: Arc::clone(self),
+                generation,
+                state: Mutex::new(HistorySyncTaskState {
+                    payload_bytes,
+                    durable_key: None,
+                    processing_permits: None,
+                }),
+            }),
         }
     }
 
     pub(crate) fn reset(&self) {
         let mut state = self.state_guard();
-        state.generation.0 = state.generation.0.wrapping_add(1);
-        state.tasks = 0;
-        state.payload_bytes = 0;
+        state.reset();
         drop(state);
         self.idle_notifier.notify(usize::MAX);
     }
@@ -73,27 +63,16 @@ impl HistorySyncActivity {
     }
 
     pub(crate) fn tasks(&self) -> usize {
-        self.state_guard().tasks
+        self.state_guard().snapshot().tasks
     }
 
     pub(crate) fn snapshot(&self) -> HistorySyncActivitySnapshot {
-        let state = self.state_guard();
-        HistorySyncActivitySnapshot {
-            tasks: state.tasks,
-            tasks_peak: state.tasks_peak,
-            payload_bytes: state.payload_bytes,
-            payload_bytes_peak: state.payload_bytes_peak,
-        }
+        self.state_guard().snapshot()
     }
 
     fn release(&self, generation: HistorySyncGeneration, payload_bytes: usize) {
         let mut state = self.state_guard();
-        if state.generation != generation {
-            return;
-        }
-        state.payload_bytes = state.payload_bytes.saturating_sub(payload_bytes);
-        state.tasks = state.tasks.saturating_sub(1);
-        let is_idle = state.tasks == 0;
+        let is_idle = state.release(generation, payload_bytes);
         drop(state);
         if is_idle {
             self.idle_notifier.notify(usize::MAX);
@@ -109,46 +88,101 @@ impl HistorySyncActivity {
 
 #[doc(hidden)]
 pub struct HistorySyncTaskTracker {
+    // The bounded channel allocates every slot when the Client is built.
+    // Keep recovery state out of those empty slots, without changing the
+    // public MajorSyncTask variant or its tracker field type.
+    inner: Arc<HistorySyncTaskTrackerInner>,
+}
+
+struct HistorySyncTaskTrackerInner {
     activity: Arc<HistorySyncActivity>,
     generation: HistorySyncGeneration,
+    state: Mutex<HistorySyncTaskState>,
+}
+
+struct HistorySyncTaskState {
     payload_bytes: usize,
+    // Recovery context follows this one task through the existing public queue
+    // shape. It must not be keyed globally by the non-unique stanza ID.
+    durable_key: Option<Box<crate::HistorySyncKey>>,
+    // A blocking parser/encoder keeps a lease after its async caller is
+    // cancelled. Keep both limits in one lease so a detached replay cannot
+    // release its replay slot while still occupying global processing capacity.
+    processing_permits: Option<Arc<HistorySyncProcessingPermits>>,
+}
+
+pub(crate) struct HistorySyncProcessingPermits {
+    _processing: async_lock::SemaphoreGuardArc,
+    _replay: Option<async_lock::SemaphoreGuardArc>,
 }
 
 impl HistorySyncTaskTracker {
+    /// Retain this task's activity and capacity until physical CPU work ends.
+    pub(crate) fn blocking_lease(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, HistorySyncTaskState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_processing_permits(
+        &mut self,
+        processing: async_lock::SemaphoreGuardArc,
+        replay: Option<async_lock::SemaphoreGuardArc>,
+    ) {
+        self.state().processing_permits = Some(Arc::new(HistorySyncProcessingPermits {
+            _processing: processing,
+            _replay: replay,
+        }));
+    }
+
+    pub(crate) fn processing_permits(&self) -> Option<Arc<HistorySyncProcessingPermits>> {
+        self.state().processing_permits.clone()
+    }
+
+    pub(crate) fn clear_processing_permits(&mut self) {
+        self.state().processing_permits = None;
+    }
+
+    pub(crate) fn set_durable_key(&mut self, key: crate::HistorySyncKey) {
+        self.state().durable_key = Some(Box::new(key));
+    }
+
+    pub(crate) fn take_durable_key(&mut self) -> Option<Box<crate::HistorySyncKey>> {
+        self.state().durable_key.take()
+    }
+
     pub(crate) fn set_payload_bytes(&mut self, payload_bytes: usize) {
-        let mut state = self.activity.state_guard();
-        if state.generation != self.generation {
-            self.payload_bytes = payload_bytes;
-            return;
-        }
-        match payload_bytes.cmp(&self.payload_bytes) {
-            std::cmp::Ordering::Greater => {
-                let additional = payload_bytes - self.payload_bytes;
-                state.payload_bytes = state.payload_bytes.saturating_add(additional);
-                state.payload_bytes_peak = state.payload_bytes_peak.max(state.payload_bytes);
-            }
-            std::cmp::Ordering::Less => {
-                let released = self.payload_bytes - payload_bytes;
-                state.payload_bytes = state.payload_bytes.saturating_sub(released);
-            }
-            std::cmp::Ordering::Equal => {}
-        }
-        self.payload_bytes = payload_bytes;
+        let mut task = self.state();
+        let mut state = self.inner.activity.state_guard();
+        state.resize(self.inner.generation, task.payload_bytes, payload_bytes);
+        task.payload_bytes = payload_bytes;
     }
 }
 
 impl std::fmt::Debug for HistorySyncTaskTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HistorySyncTaskTracker")
-            .field("generation", &self.generation)
-            .field("payload_bytes", &self.payload_bytes)
+            .field("generation", &self.inner.generation)
+            .field("payload_bytes", &self.state().payload_bytes)
             .finish_non_exhaustive()
     }
 }
 
-impl Drop for HistorySyncTaskTracker {
+impl Drop for HistorySyncTaskTrackerInner {
     fn drop(&mut self) {
-        self.activity.release(self.generation, self.payload_bytes);
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(state.processing_permits.take());
+        self.activity.release(self.generation, state.payload_bytes);
     }
 }
 

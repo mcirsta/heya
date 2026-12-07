@@ -18,7 +18,22 @@ use waproto::whatsapp as wa;
 /// Dispatch an inbound `favorites` mutation synced from a linked device,
 /// returning the [`crate::client::AppStateDispatchOutcome`] for the semantic
 /// per-mutation log line.
+#[cfg(test)]
 pub(crate) fn dispatch_favorites_mutation_outcome(
+    event_bus: &wacore::types::events::CoreEventBus,
+    m: &mut Mutation,
+    event_full_sync: bool,
+) -> AppStateDispatchOutcome {
+    dispatch_favorites_mutation_outcome_with_clock(
+        wacore::time::now_utc,
+        event_bus,
+        m,
+        event_full_sync,
+    )
+}
+
+pub(crate) fn dispatch_favorites_mutation_outcome_with_clock(
+    now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
@@ -42,7 +57,7 @@ pub(crate) fn dispatch_favorites_mutation_outcome(
     {
         event_bus.dispatch(Event::FavoritesUpdate(
             FavoritesUpdate::builder()
-                .timestamp(wacore::time::from_millis_or_now(ts))
+                .timestamp(wacore::time::from_millis(ts).unwrap_or_else(now))
                 .action(Box::new(act))
                 .from_full_sync(event_full_sync)
                 .build(),
@@ -89,7 +104,7 @@ mod tests {
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some({
                 let mut proto = wa::SyncActionValue::default();
-                proto.favorites_action = buffa::MessageField::some({
+                proto.favorites_action = waproto::protobuf::MessageField::some({
                     let mut proto = wa::sync_action_value::FavoritesAction::default();
                     proto.favorites = ids
                         .iter()
@@ -145,7 +160,7 @@ mod tests {
         );
         match &*events[0] {
             Event::FavoritesUpdate(u) => {
-                assert_eq!(u.timestamp.timestamp_millis(), 1_700_000_000_000);
+                assert_eq!(u.timestamp.as_millis(), 1_700_000_000_000);
                 assert!(u.from_full_sync);
             }
             other => panic!("expected FavoritesUpdate, got {other:?}"),

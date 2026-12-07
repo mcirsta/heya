@@ -18,9 +18,185 @@ use crate::client::Client;
 use crate::types::message::MessageInfo;
 use log::{debug, info, warn};
 use std::sync::Arc;
+use wa::message::PeerDataOperationRequestType as PdoType;
 use wacore::types::message::{ChatMessageId, EditAttribute, MessageCategory, MessageSource};
 use wacore_binary::{Jid, JidExt};
 use waproto::whatsapp as wa;
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum PdoError {
+    #[error("{0}")]
+    Client(#[from] crate::client::ClientError),
+    #[error("{0}")]
+    Send(#[from] crate::send::SendError),
+    #[error("internal PDO error: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("{0}")]
+    InvalidPlaceholder(&'static str),
+    #[error("{0} is not an app-state collection this client knows")]
+    UnknownCollection(String),
+    #[error("the block list is not recovered from the primary")]
+    BlockListRecoveryDisallowed,
+    #[error("the account has peer snapshot recovery turned off")]
+    PeerSnapshotRecoveryDisabled,
+    #[error("timed out waiting for an authenticated recovery connection")]
+    RecoveryConnectionTimeout,
+    #[error("snapshot recovery connection is {0:?}")]
+    RecoveryConnectionUnreachable(crate::client::Reachability),
+    #[error("connection changed twice while sending snapshot recovery")]
+    RecoveryConnectionChanged,
+}
+
+impl std::fmt::Debug for PdoError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<crate::client::SessionEnsureError> for PdoError {
+    fn from(error: crate::client::SessionEnsureError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+#[derive(thiserror::Error)]
+enum PdoMessageInfoError {
+    #[error("WebMessageInfo missing key")]
+    MissingKey,
+    #[error("MessageKey missing remoteJid")]
+    MissingRemoteJid,
+    #[error("{0}")]
+    InvalidRemoteJid(#[source] wacore_binary::jid::JidError),
+    #[error("{0}")]
+    InvalidParticipantJid(#[source] wacore_binary::jid::JidError),
+}
+
+impl std::fmt::Debug for PdoMessageInfoError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// How many unrequested recoveries may wait behind the one being applied.
+const MAX_QUEUED_UNREQUESTED_RECOVERIES: usize = 64;
+
+/// How many wire bytes they may hold between them: one reply of the largest
+/// size the decode accepts.
+const MAX_QUEUED_UNREQUESTED_RECOVERY_BYTES: u64 = wacore::history_sync::MAX_DECOMPRESSED;
+
+/// The collections a recovery from the primary can be for, synced again when
+/// unrequested replies were dropped before anything read which collection
+/// they were for. The block list is never recovered from the primary, and an
+/// unknown name is not a collection.
+const RECOVERABLE_COLLECTIONS: [wacore::appstate::patch_decode::WAPatchName; 4] = [
+    wacore::appstate::patch_decode::WAPatchName::RegularLow,
+    wacore::appstate::patch_decode::WAPatchName::RegularHigh,
+    wacore::appstate::patch_decode::WAPatchName::Regular,
+    wacore::appstate::patch_decode::WAPatchName::CriticalUnblockLow,
+];
+
+/// What a client keeps for snapshot recoveries from the primary, built on the
+/// first recovery reply.
+#[derive(Default)]
+pub(crate) struct SnapshotRecoveryState {
+    /// Serializes the decode and apply of snapshot recoveries.
+    ///
+    /// A reply is applied whether or not this process still remembers the ask
+    /// it answers, and the phone answers late and in bursts -- dozens of
+    /// whole-collection replies within seconds, to asks made over hours. One at
+    /// a time bounds that to one inflated collection in memory, and lets each
+    /// reply after the first find the collection already moved and be
+    /// discarded by the version check rather than racing it. Locked through
+    /// `lock_arc`, so the count of handles is the count of tasks holding or
+    /// waiting for it: one per matched reply, and one drainer for however many
+    /// unrequested replies are queued behind it.
+    pub(crate) lock: Arc<async_lock::Mutex<()>>,
+    /// Unrequested snapshot recoveries waiting, in arrival order, behind the
+    /// one task that applies them.
+    ///
+    /// The lock above bounds the decodes to one, not the copies: a reply's
+    /// payload is copied off the inbound lane before anything waits for the
+    /// lock, so a burst of unrequested replies would each hold a
+    /// collection-sized copy while it waited. A matched reply is bounded by its
+    /// claim -- one per ask -- but nothing bounds replies nobody asked for.
+    ///
+    /// No admitted reply is ever dropped or replaced before it is decoded:
+    /// which collection a reply is for is inside the payload, so any reply
+    /// discarded unread can be the only one for its collection. Every one is
+    /// applied in turn, and the older ones end as stale. What bounds the copies
+    /// is admission instead -- a count, and a byte budget of one reply of the
+    /// largest size the decode accepts, which one reply may always use. A
+    /// reply refused there is dropped before anything reads which collection
+    /// it was for, so a refusal marks the queue, and once it drains every
+    /// collection a recovery can be for is scheduled to sync again (see
+    /// `Client::converge_after_dropped_recovery`): one still stuck fails as
+    /// before and asks the primary again. An admitted reply that fails to
+    /// decode cannot be read either, but gets no such sync: the primary's
+    /// answer to the ask that sync would end in is likely the same unreadable
+    /// reply, so it would only loop. A sync mutex, held only to admit (and
+    /// copy) a reply or take one.
+    pub(crate) unrequested: std::sync::Mutex<UnrequestedRecoveryQueue>,
+}
+
+impl SnapshotRecoveryState {
+    /// How many unrequested replies are queued and the wire bytes they hold,
+    /// for the memory report.
+    pub(crate) fn queued_unrequested(&self) -> (usize, u64) {
+        let queue = self.unrequested.lock().unwrap_or_else(|p| p.into_inner());
+        (queue.queued.len(), queue.queued_bytes)
+    }
+}
+
+impl Client {
+    /// The snapshot recovery state, built on first use.
+    pub(crate) fn snapshot_recovery(&self) -> &SnapshotRecoveryState {
+        self.snapshot_recovery.get_or_init(Box::default)
+    }
+}
+
+/// The unrequested snapshot recoveries waiting behind the one being applied;
+/// why is on `SnapshotRecoveryState::unrequested`.
+#[derive(Default)]
+pub(crate) struct UnrequestedRecoveryQueue {
+    /// Whether a drainer task is applying replies.
+    running: bool,
+    /// The replies that arrived while it was, in arrival order.
+    queued: std::collections::VecDeque<QueuedRecoveryReply>,
+    /// The wire bytes `queued` holds.
+    queued_bytes: u64,
+    /// Whether a reply was refused since the drainer last finished, so the
+    /// collections it may have been for are synced again once it does.
+    overflowed: bool,
+}
+
+/// The unrequested recovery drainer's exit when it dies before its end.
+///
+/// A drainer that ended any other way would leave the queue marked as running
+/// for ever, every later unrequested reply queued behind it for nothing, and
+/// the reply it was applying and the ones behind it lost. Cleared on the
+/// drainer's normal exit; dropped while set, it releases the queue and has the
+/// collections synced again.
+struct UnrequestedDrainer {
+    client: Option<Arc<Client>>,
+}
+
+impl Drop for UnrequestedDrainer {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            client.abandon_unrequested_recoveries();
+        }
+    }
+}
+
+/// A recovery reply copied off the inbound lane, not yet decoded.
+pub(crate) struct QueuedRecoveryReply {
+    payload: Vec<u8>,
+    compressed: bool,
+    request_id: String,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPdoRequest {
@@ -54,7 +230,7 @@ struct PdoAttemptGuard(Arc<PdoRequestMemo>);
 
 impl Drop for PdoAttemptGuard {
     fn drop(&mut self) {
-        let _ = self.0.outcome.fetch_update(
+        let _ = self.0.outcome.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
             |state| (state != PDO_SENT).then_some(PDO_FAILED),
@@ -94,7 +270,7 @@ impl PdoRequestMemo {
     }
 
     #[cfg(test)]
-    fn sent_for_test(
+    pub(crate) fn sent_for_test(
         info: &Arc<MessageInfo>,
         request_id: String,
         explicit_retry: bool,
@@ -216,6 +392,72 @@ fn self_peer_target(device: &wacore::store::Device) -> Result<Jid, crate::client
     Ok(Jid::pn(pn.user.clone()))
 }
 
+fn history_sync_on_demand_message(
+    chat_jid: &Jid,
+    oldest_msg_id: &str,
+    oldest_msg_from_me: bool,
+    oldest_msg_timestamp_ms: i64,
+    count: i32,
+) -> wa::Message {
+    let pdo_request = {
+        let mut proto = wa::message::PeerDataOperationRequestMessage::default();
+        proto.peer_data_operation_request_type =
+            Some(wa::message::PeerDataOperationRequestType::HISTORY_SYNC_ON_DEMAND);
+        proto.history_sync_on_demand_request = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::peer_data_operation_request_message::HistorySyncOnDemandRequest::default();
+            proto.chat_jid = Some(chat_jid.to_string());
+            proto.oldest_msg_id = Some(oldest_msg_id.to_string());
+            proto.oldest_msg_from_me = Some(oldest_msg_from_me);
+            proto.oldest_msg_timestamp_ms = Some(oldest_msg_timestamp_ms);
+            proto.on_demand_msg_count = Some(count);
+            proto
+        });
+        proto
+    };
+    pdo_request_message(pdo_request)
+}
+
+fn full_history_sync_request_message(
+    request_id: &str,
+    history_sync_config: Option<&wa::device_props::HistorySyncConfig>,
+    history_from_timestamp: Option<u64>,
+    history_duration_days: Option<u32>,
+) -> wa::Message {
+    let mut request =
+        wa::message::peer_data_operation_request_message::FullHistorySyncOnDemandRequest::default();
+    request.request_metadata = waproto::protobuf::MessageField::some({
+        let mut proto = wa::message::FullHistorySyncOnDemandRequestMetadata::default();
+        proto.request_id = Some(request_id.to_string());
+        proto
+    });
+    if let Some(config) = history_sync_config {
+        request.history_sync_config = waproto::protobuf::MessageField::some(config.clone());
+    }
+    if history_from_timestamp.is_some() || history_duration_days.is_some() {
+        let mut proto = wa::message::FullHistorySyncOnDemandConfig::default();
+        proto.history_from_timestamp = history_from_timestamp;
+        proto.history_duration_days = history_duration_days;
+        request.full_history_sync_on_demand_config = waproto::protobuf::MessageField::some(proto);
+    }
+
+    let mut pdo_request = wa::message::PeerDataOperationRequestMessage::default();
+    pdo_request.peer_data_operation_request_type = Some(PdoType::FULL_HISTORY_SYNC_ON_DEMAND);
+    pdo_request.full_history_sync_on_demand_request =
+        waproto::protobuf::MessageField::some(request);
+    pdo_request_message(pdo_request)
+}
+
+fn pdo_request_message(pdo_request: wa::message::PeerDataOperationRequestMessage) -> wa::Message {
+    let mut protocol_message = wa::message::ProtocolMessage::default();
+    protocol_message.r#type =
+        Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE);
+    protocol_message.peer_data_operation_request_message =
+        waproto::protobuf::MessageField::some(pdo_request);
+    let mut message = wa::Message::default();
+    message.protocol_message = waproto::protobuf::MessageField::some(protocol_message);
+    message
+}
+
 impl Client {
     /// Sends a PDO (Peer Data Operation) request to our own primary phone to get the
     /// decrypted content of a message that we failed to decrypt.
@@ -234,7 +476,7 @@ impl Client {
     pub async fn send_pdo_placeholder_resend_request(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), PdoError> {
         self.send_pdo_placeholder_resend_request_impl(info, false)
             .await
             .map(|_| ())
@@ -244,27 +486,29 @@ impl Client {
     pub async fn retry_pdo_placeholder_resend_request(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
-    ) -> Result<Option<String>, anyhow::Error> {
+    ) -> Result<Option<String>, PdoError> {
         use wacore_binary::Server;
-        anyhow::ensure!(!info.id.is_empty(), "message id is empty");
-        anyhow::ensure!(
-            !info.source.chat.user.is_empty()
-                && matches!(
-                    info.source.chat.server,
-                    Server::Pn | Server::Lid | Server::Group | Server::Broadcast
-                )
-                && info.source.is_group
-                    == matches!(info.source.chat.server, Server::Group | Server::Broadcast),
-            "invalid placeholder chat"
-        );
-        anyhow::ensure!(
-            !info.source.sender.user.is_empty()
-                && matches!(
-                    info.source.sender.server,
-                    Server::Pn | Server::Lid | Server::Hosted | Server::HostedLid | Server::Bot
-                ),
-            "invalid placeholder sender"
-        );
+        if info.id.is_empty() {
+            return Err(PdoError::InvalidPlaceholder("message id is empty"));
+        }
+        if info.source.chat.user.is_empty()
+            || !matches!(
+                info.source.chat.server,
+                Server::Pn | Server::Lid | Server::Group | Server::Broadcast
+            )
+            || info.source.is_group
+                != matches!(info.source.chat.server, Server::Group | Server::Broadcast)
+        {
+            return Err(PdoError::InvalidPlaceholder("invalid placeholder chat"));
+        }
+        if info.source.sender.user.is_empty()
+            || !matches!(
+                info.source.sender.server,
+                Server::Pn | Server::Lid | Server::Hosted | Server::HostedLid | Server::Bot
+            )
+        {
+            return Err(PdoError::InvalidPlaceholder("invalid placeholder sender"));
+        }
         if !self.is_socket_connected() {
             return Err(crate::client::ClientError::NotConnected.into());
         }
@@ -276,7 +520,7 @@ impl Client {
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         explicit_retry: bool,
-    ) -> Result<Option<String>, anyhow::Error> {
+    ) -> Result<Option<String>, PdoError> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let peer_target = self_peer_target(&device_snapshot)?;
 
@@ -347,7 +591,7 @@ impl Client {
                 })
                 .await;
         }
-        let request_id = self.generate_message_id_at(wacore::time::now_secs_u64());
+        let request_id = self.generate_message_id_at(self.runtime.wall_time_secs_u64());
         let mut admission = None;
         self.pdo_requested
             .upsert_with_by_ref(
@@ -417,7 +661,7 @@ impl Client {
         let pending = (
             PendingPdoRequest {
                 message_info: Arc::clone(info),
-                requested_at: wacore::time::Instant::now(),
+                requested_at: self.runtime.monotonic_time(),
             },
             memo.clone(),
         );
@@ -539,26 +783,13 @@ impl Client {
                 Some(wa::message::PeerDataOperationRequestType::PLACEHOLDER_MESSAGE_RESEND);
             proto.placeholder_message_resend_request = vec![{
                 let mut proto = wa::message::peer_data_operation_request_message::PlaceholderMessageResendRequest::default();
-                proto.message_key = buffa::MessageField::some(message_key);
+                proto.message_key = waproto::protobuf::MessageField::some(message_key);
                 proto
             }];
             proto
         };
 
-        // Wrap it in a protocol message
-        let protocol_message = {
-            let mut proto_ = wa::message::ProtocolMessage::default();
-            proto_.r#type =
-                Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE);
-            proto_.peer_data_operation_request_message = buffa::MessageField::some(pdo_request);
-            proto_
-        };
-
-        let msg = {
-            let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some(protocol_message);
-            proto_
-        };
+        let msg = pdo_request_message(pdo_request);
 
         info!(
             "Sending PDO placeholder resend request for message {} from {} in {} to {}",
@@ -619,7 +850,7 @@ impl Client {
                 "Failed to send PDO request for message {}: {:?}",
                 info.id, e
             );
-            return Err(e);
+            return Err(e.into());
         }
 
         memo.outcome
@@ -650,39 +881,43 @@ impl Client {
         oldest_msg_from_me: bool,
         oldest_msg_timestamp_ms: i64,
         count: i32,
-    ) -> Result<String, anyhow::Error> {
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let peer_target = self_peer_target(&device_snapshot)?;
+    ) -> Result<String, PdoError> {
+        let request_id = self.generate_message_id();
+        self.fetch_message_history_with_id(
+            chat_jid,
+            oldest_msg_id,
+            oldest_msg_from_me,
+            oldest_msg_timestamp_ms,
+            count,
+            &request_id,
+        )
+        .await?;
+        Ok(request_id.into_string())
+    }
 
-        let pdo_request = {
-            let mut proto = wa::message::PeerDataOperationRequestMessage::default();
-            proto.peer_data_operation_request_type =
-                Some(wa::message::PeerDataOperationRequestType::HISTORY_SYNC_ON_DEMAND);
-            proto.history_sync_on_demand_request = buffa::MessageField::some({
-                let mut proto = wa::message::peer_data_operation_request_message::HistorySyncOnDemandRequest::default();
-                proto.chat_jid = Some(chat_jid.to_string());
-                proto.oldest_msg_id = Some(oldest_msg_id.to_string());
-                proto.oldest_msg_from_me = Some(oldest_msg_from_me);
-                proto.oldest_msg_timestamp_ms = Some(oldest_msg_timestamp_ms);
-                proto.on_demand_msg_count = Some(count);
-                proto
-            });
-            proto
-        };
-
-        let protocol_message = {
-            let mut proto_ = wa::message::ProtocolMessage::default();
-            proto_.r#type =
-                Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE);
-            proto_.peer_data_operation_request_message = buffa::MessageField::some(pdo_request);
-            proto_
-        };
-
-        let msg = {
-            let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some(protocol_message);
-            proto_
-        };
+    /// Request on-demand message history with a caller-supplied session ID.
+    ///
+    /// Generate the ID with [`Client::generate_message_id`] and durably record
+    /// it before awaiting this method when an incoming history notification
+    /// must be correlated even if it arrives before the send completes.
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.pdo.fetch_history_with_id", level = "debug", skip_all, fields(chat = %chat_jid.observe(), count), err(Debug)))]
+    pub async fn fetch_message_history_with_id(
+        self: &Arc<Self>,
+        chat_jid: &Jid,
+        oldest_msg_id: &str,
+        oldest_msg_from_me: bool,
+        oldest_msg_timestamp_ms: i64,
+        count: i32,
+        request_id: &crate::MessageId,
+    ) -> Result<(), PdoError> {
+        let peer_target = self_peer_target(&self.persistence_manager.get_device_snapshot())?;
+        let msg = history_sync_on_demand_message(
+            chat_jid,
+            oldest_msg_id,
+            oldest_msg_from_me,
+            oldest_msg_timestamp_ms,
+            count,
+        );
 
         info!(
             "Sending PDO history sync on-demand request for chat {} (count={}) to {}",
@@ -691,9 +926,87 @@ impl Client {
             peer_target.observe()
         );
 
-        self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
-            .await?;
-        self.send_peer_message(peer_target, &msg).await
+        self.send_peer_message_with_id(peer_target, &msg, request_id.as_str())
+            .await
+    }
+
+    /// Ask the primary phone for a full history sync on demand
+    /// (`FULL_HISTORY_SYNC_ON_DEMAND` peer data operation).
+    ///
+    /// The request includes the start timestamp in Unix seconds and duration in
+    /// days when supplied. It uses the device's configured `HistorySyncConfig`.
+    ///
+    /// Returns the ID used for both the stanza and request metadata. The primary
+    /// can answer with [`Event::FullHistorySyncOnDemandResponse`](crate::types::events::Event::FullHistorySyncOnDemandResponse)
+    /// and send shared history as ordinary
+    /// [`Event::HistorySync`](crate::types::events::Event::HistorySync)
+    /// notifications. The primary decides whether it can serve the request.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            name = "wa.pdo.full_history_sync",
+            level = "debug",
+            skip_all,
+            err(Debug)
+        )
+    )]
+    pub async fn request_full_history_sync(
+        self: &Arc<Self>,
+        history_from_timestamp: Option<u64>,
+        history_duration_days: Option<u32>,
+    ) -> Result<crate::MessageId, PdoError> {
+        let request_id = self.generate_message_id();
+        self.request_full_history_sync_with_id(
+            history_from_timestamp,
+            history_duration_days,
+            &request_id,
+        )
+        .await?;
+        Ok(request_id)
+    }
+
+    /// [`Client::request_full_history_sync`] with a caller-supplied request ID.
+    ///
+    /// Generate the ID with [`Client::generate_message_id`] and record it
+    /// before awaiting this method when the answer must be correlated even if
+    /// it arrives before the send completes.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            name = "wa.pdo.full_history_sync_with_id",
+            level = "debug",
+            skip_all,
+            err(Debug)
+        )
+    )]
+    pub async fn request_full_history_sync_with_id(
+        self: &Arc<Self>,
+        history_from_timestamp: Option<u64>,
+        history_duration_days: Option<u32>,
+        request_id: &crate::MessageId,
+    ) -> Result<(), PdoError> {
+        let (peer_target, msg) = {
+            let device = self.persistence_manager.get_device_snapshot();
+            let peer_target = self_peer_target(&device)?;
+            let msg = full_history_sync_request_message(
+                request_id.as_str(),
+                device.device_props.history_sync_config.as_option(),
+                history_from_timestamp,
+                history_duration_days,
+            );
+            (peer_target, msg)
+        };
+
+        info!(
+            "Sending PDO full history sync on-demand request {} (from={:?}, days={:?}) to {}",
+            request_id.as_str(),
+            history_from_timestamp,
+            history_duration_days,
+            peer_target.observe()
+        );
+
+        self.send_peer_message_with_id(peer_target, &msg, request_id.as_str())
+            .await
     }
 
     /// Ask the primary device for a collection this side could not validate.
@@ -711,32 +1024,28 @@ impl Client {
     pub async fn request_syncd_snapshot_recovery(
         self: &Arc<Self>,
         collection: &str,
-    ) -> Result<String, anyhow::Error> {
+    ) -> Result<String, PdoError> {
         // Both gates are enforced here as well as at the escalation, because this
         // is public and takes a name.
         //
         // A name this client has no rules for is refused outright: the reply
-        // side rejects `Unknown` *before* spending the marker, and an
-        // outstanding request only ever expires when the same name is asked for
-        // again -- so one typo would sit in the map for the life of the process,
-        // having been sent to the phone for nothing.
+        // side refuses `Unknown` whatever the phone sends back, so the ask
+        // would have the primary serialize a whole collection for nothing, and
+        // an unanswered marker for it would sit in the map until the same name
+        // was asked for again.
         let patch_name = collection
             .parse::<wacore::appstate::patch_decode::WAPatchName>()
             .unwrap_or(wacore::appstate::patch_decode::WAPatchName::Unknown);
         if patch_name == wacore::appstate::patch_decode::WAPatchName::Unknown {
-            return Err(anyhow::anyhow!(
-                "{collection} is not an app-state collection this client knows"
-            ));
+            return Err(PdoError::UnknownCollection(collection.to_owned()));
         }
-        // And the block list is refused because a caller asking for it would
-        // otherwise mark it pending and send, and the reply passes the
-        // known-collection check and applies. Rebuilding a block list from a
-        // device that may itself be behind is the one collection where being
-        // wrong means talking to somebody who was blocked.
+        // And the block list is refused, here and again where a reply is
+        // applied, since a reply no longer has to match an ask to be applied.
+        // Rebuilding a block list from a device that may itself be behind is
+        // the one collection where being wrong means talking to somebody who
+        // was blocked.
         if patch_name == wacore::appstate::patch_decode::WAPatchName::CriticalBlock {
-            return Err(anyhow::anyhow!(
-                "the block list is not recovered from the primary"
-            ));
+            return Err(PdoError::BlockListRecoveryDisallowed);
         }
 
         // And the rollout gate, for the same reason the two above are here: an
@@ -752,9 +1061,7 @@ impl Client {
             .await
             .is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
         {
-            return Err(anyhow::anyhow!(
-                "the account has peer snapshot recovery turned off"
-            ));
+            return Err(PdoError::PeerSnapshotRecoveryDisabled);
         }
 
         let device_snapshot = self.persistence_manager.get_device_snapshot();
@@ -765,28 +1072,18 @@ impl Client {
             proto.peer_data_operation_request_type = Some(
                 wa::message::PeerDataOperationRequestType::COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY,
             );
-            proto.syncd_collection_fatal_recovery_request = buffa::MessageField::some({
-                let mut proto = wa::message::peer_data_operation_request_message::SyncDCollectionFatalRecoveryRequest::default();
-                proto.collection_name = Some(collection.to_string());
-                proto.timestamp = Some(wacore::time::now_secs() as i64);
-                proto
-            });
+            proto.syncd_collection_fatal_recovery_request = waproto::protobuf::MessageField::some(
+                {
+                    let mut proto = wa::message::peer_data_operation_request_message::SyncDCollectionFatalRecoveryRequest::default();
+                    proto.collection_name = Some(collection.to_string());
+                    proto.timestamp = Some(self.runtime.wall_time_secs());
+                    proto
+                },
+            );
             proto
         };
 
-        let protocol_message = {
-            let mut proto_ = wa::message::ProtocolMessage::default();
-            proto_.r#type =
-                Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE);
-            proto_.peer_data_operation_request_message = buffa::MessageField::some(pdo_request);
-            proto_
-        };
-
-        let msg = {
-            let mut proto_ = wa::Message::default();
-            proto_.protocol_message = buffa::MessageField::some(protocol_message);
-            proto_
-        };
+        let msg = Box::new(pdo_request_message(pdo_request));
 
         info!(
             "Asking {} to send back the {} collection after a snapshot we could not validate",
@@ -794,8 +1091,7 @@ impl Client {
             collection
         );
 
-        self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
-            .await?;
+        Box::pin(self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))).await?;
 
         // Marked before the send, not after. The reply is handled on the inbound
         // path by a different task, and a primary that answers quickly can be
@@ -807,59 +1103,80 @@ impl Client {
         // id, and a reply that beats the send's return would otherwise find the
         // request recorded with no id at all -- unrecognisable, and so unable to
         // free the ask it answers.
-        let request_id = self.generate_message_id_at(wacore::time::now_secs_u64());
-
         let proc = self.get_app_state_processor();
-        if !proc.mark_recovery_requested(collection).await {
-            // One is already outstanding, and the reply that is coming answers
-            // this ask too. Suppressing the duplicate is also what keeps the
-            // marker honest: a second send that failed would otherwise withdraw
-            // the first request's only record of itself.
-            debug!("A recovery for {collection} is already outstanding; not asking again");
-            return Ok(String::new());
-        }
-        proc.note_recovery_request_id(collection, &request_id).await;
-        match self
-            .send_peer_message_with_id(peer_target, &msg, &request_id)
+        // Retry one reconnect, with a fresh id and marker. Repeated connection
+        // churn is left to the app-state retry loop rather than an unbounded send.
+        for _ in 0..2 {
+            let reachable = wacore::runtime::timeout(
+                &*self.runtime,
+                std::time::Duration::from_secs(60),
+                self.wait_until_reachable(),
+            )
             .await
-        {
-            Ok(()) => Ok(request_id),
-            Err(e) => {
-                // By id, not by name. The window this marker holds is shorter
-                // than a send can take, so by now another ask for the same
-                // collection may have replaced this entry -- and withdrawing by
-                // name would take *its* marker, leaving a request that really is
-                // on the wire with nothing to recognise its answer. Taking by id
-                // withdraws this ask or nothing.
-                proc.take_recovery_request_by_id(&request_id).await;
-                Err(e)
+            .map_err(|_| PdoError::RecoveryConnectionTimeout)?;
+            if reachable != crate::client::Reachability::Reachable {
+                return Err(PdoError::RecoveryConnectionUnreachable(reachable));
             }
+            let generation = self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            let socket = self.get_noise_socket()?;
+            let request_id = self.generate_message_id_at(self.runtime.wall_time_secs_u64());
+            if !proc
+                .mark_recovery_requested_with_id(collection, generation, &request_id)
+                .await
+            {
+                if self
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != generation
+                {
+                    continue;
+                }
+                debug!("A recovery for {collection} is already outstanding; not asking again");
+                return Ok(String::new());
+            }
+            let result = self
+                .send_message_impl(
+                    peer_target.clone(),
+                    &msg,
+                    crate::send::SendPipelineOptions {
+                        request_id: Some(&request_id),
+                        peer: true,
+                        send_scope: Some((generation, socket)),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            if self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != generation
+                || !self.can_reach_server()
+            {
+                proc.take_recovery_request_by_id(&request_id).await;
+                continue;
+            }
+            return match result {
+                Ok(_) => Ok(request_id),
+                Err(e) => {
+                    // A replacement request must never lose its marker.
+                    proc.take_recovery_request_by_id(&request_id).await;
+                    Err(e.into())
+                }
+            };
         }
+        Err(PdoError::RecoveryConnectionChanged)
     }
 
-    /// Sends a peer message (message to our own devices).
-    /// This is used for PDO requests and similar device-to-device communication.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.pdo.send_peer_message", level = "debug", skip_all, fields(to = %to.observe()), err(Debug)))]
-    async fn send_peer_message(
-        self: &Arc<Self>,
-        to: Jid,
-        msg: &wa::Message,
-    ) -> Result<String, anyhow::Error> {
-        let msg_id = self.generate_message_id_at(wacore::time::now_secs_u64());
-        self.send_peer_message_with_id(to, msg, &msg_id).await?;
-        Ok(msg_id)
-    }
-
-    /// [`Self::send_peer_message`] for a caller that has to know the id before
-    /// the send, because it records something against it that an answer can
-    /// arrive and look up before this returns.
+    /// Sends a peer message using an ID recorded before the send starts.
     async fn send_peer_message_with_id(
         self: &Arc<Self>,
         to: Jid,
         msg: &wa::Message,
         msg_id: &str,
-    ) -> Result<(), anyhow::Error> {
-        // Send with peer category and high priority
+    ) -> Result<(), PdoError> {
+        self.ensure_e2e_sessions(std::slice::from_ref(&to)).await?;
         self.send_message_impl(
             to,
             msg,
@@ -886,6 +1203,8 @@ impl Client {
         response: &wa::message::PeerDataOperationRequestResponseMessage,
         pdo_msg_info: &MessageInfo,
     ) {
+        use wacore::types::events::{Event, EventKind, FullHistorySyncOnDemandResponse};
+
         // Only process PDO responses from device 0 (the primary phone)
         if pdo_msg_info.source.sender.device != 0 {
             debug!(
@@ -902,54 +1221,72 @@ impl Client {
             response.peer_data_operation_result.len()
         );
 
+        let (resend, full_history, snapshot) = match response.peer_data_operation_request_type {
+            Some(PdoType::PLACEHOLDER_MESSAGE_RESEND) => (true, false, false),
+            Some(PdoType::FULL_HISTORY_SYNC_ON_DEMAND) => (false, true, false),
+            Some(PdoType::COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY) => (false, false, true),
+            None => (true, true, true),
+            Some(_) => return,
+        };
+        let mut consumes_empty_snapshot = snapshot;
+        let mut recovery = None;
+        let mut has_snapshot_payload = false;
         for result in &response.peer_data_operation_result {
-            if let Some(placeholder_response) =
-                result.placeholder_message_resend_response.as_option()
+            if resend
+                && let Some(placeholder_response) =
+                    result.placeholder_message_resend_response.as_option()
             {
                 self.handle_placeholder_resend_response(placeholder_response, request_id)
                     .await;
             }
-        }
-
-        // One response can carry several recovery results, and they all answer
-        // the one ask this stanza id was made about -- so exactly one of them is
-        // handled, and a populated one wins. Taking them in order would let an
-        // empty result arriving first spend the request the good one still
-        // needs; an empty one is answered only when nothing here carries a
-        // collection at all.
-        let recoveries: Vec<_> = response
-            .peer_data_operation_result
-            .iter()
-            .filter_map(|result| result.syncd_snapshot_fatal_recovery_response.as_option())
-            .collect();
-        if let Some(recovery) = recoveries
-            .iter()
-            // Present and non-empty. A zero-length field is a result that
-            // carries nothing -- an empty payload decodes to a default recovery
-            // naming no collection, which would then spend the request in the
-            // mismatch path and leave a usable sibling unconsidered.
-            .find(|recovery| {
-                recovery
+            if full_history
+                && let Some(full_sync) = result
+                    .full_history_sync_on_demand_request_response
+                    .as_option()
+            {
+                consumes_empty_snapshot = false;
+                self.core.event_bus.dispatch_with(
+                    EventKind::FullHistorySyncOnDemandResponse,
+                    || {
+                        Event::FullHistorySyncOnDemandResponse(
+                            FullHistorySyncOnDemandResponse::builder()
+                                .maybe_request_id(
+                                    full_sync
+                                        .request_metadata
+                                        .as_option()
+                                        .and_then(|metadata| metadata.request_id.clone()),
+                                )
+                                .maybe_stanza_id(response.stanza_id.clone())
+                                .maybe_response_code(full_sync.response_code)
+                                .build(),
+                        )
+                    },
+                );
+            }
+            if snapshot
+                && !has_snapshot_payload
+                && let Some(candidate) = result.syncd_snapshot_fatal_recovery_response.as_option()
+            {
+                // All results share one stanza ID. A populated snapshot takes
+                // precedence so an empty result cannot consume its request.
+                has_snapshot_payload = candidate
                     .collection_snapshot
                     .as_deref()
-                    .is_some_and(|blob| !blob.is_empty())
-            })
-            .or(recoveries.first())
+                    .is_some_and(|blob| !blob.is_empty());
+                if has_snapshot_payload || recovery.is_none() {
+                    recovery = Some(candidate);
+                }
+            }
+        }
+
+        if let Some(recovery) = recovery
+            && (has_snapshot_payload || consumes_empty_snapshot)
         {
             self.handle_syncd_snapshot_recovery_response(recovery, request_id)
                 .await;
-        } else {
-            // A response under this id carrying no recovery result at all --
-            // an empty list, or only somebody else's result. It is still the
-            // answer to the ask that id was made about, so it spends it:
-            // leaving the request would suppress every retry for the rest of
-            // the window over a question already answered, badly.
-            //
-            // Claimed before it is spent, for the reason the absent-blob path
-            // is: a resultless response arriving beside one already being
-            // decoded must not delete the request that decoder will take at the
-            // end, or a usable recovery is dropped and the collection stays
-            // behind the MAC failure it started at.
+        } else if consumes_empty_snapshot {
+            // Legacy untyped PDO responses can answer a snapshot request with
+            // no result. Claim it first to leave an in-flight decoder's marker intact.
             let proc = self.get_app_state_processor();
             if let Some(name) = proc.claim_recovery_request_by_id(request_id).await {
                 proc.take_recovery_request_by_id(request_id).await;
@@ -989,42 +1326,60 @@ impl Client {
             // one's decoder is still working against -- and that task, finding
             // no marker at the end, would drop a usable recovery.
             let proc = self.get_app_state_processor();
-            let Some(name) = proc.claim_recovery_request_by_id(request_id).await else {
-                warn!(
-                    "Ignoring a snapshot recovery with no collection: nothing here is waiting on that ask"
-                );
-                return;
-            };
-            proc.take_recovery_request_by_id(request_id).await;
-            warn!(
-                "Snapshot recovery response for {name} carries no collection; it may be asked for again"
-            );
+            match proc.claim_recovery_reply(request_id).await {
+                wacore::appstate_sync::RecoveryClaim::Claimed(name) => {
+                    proc.take_recovery_request_by_id(request_id).await;
+                    warn!(
+                        "Snapshot recovery response for {name} carries no collection; it may be asked for again"
+                    );
+                }
+                wacore::appstate_sync::RecoveryClaim::AlreadyAnswering(_) => {}
+                wacore::appstate_sync::RecoveryClaim::Unrequested => info!(
+                    "Discarding a snapshot recovery response that carries no collection and answers no ask outstanding here"
+                ),
+            }
             return;
         };
 
-        // Which collection this id was asked about -- claimed, before a byte is
-        // cloned or inflated.
+        // Which collection this id was asked about, if any -- claimed, before a
+        // byte is cloned or inflated.
         //
-        // Correlating here rather than after the decode is the difference
-        // between a map read and up to 64 MiB of inflate plus a record graph
-        // built for a reply that was never eligible to apply. Claiming rather
-        // than reading is what makes one ask cost one decode: a response that
-        // repeats the result, or a second copy arriving before the first is
-        // consumed, would otherwise each spawn a collection-sized job against
-        // the same request.
+        // Claiming rather than reading is what makes one ask cost one decode: a
+        // response that repeats the result, or a second copy arriving before the
+        // first is consumed, would otherwise each spawn a collection-sized job
+        // against the same request.
         //
         // The payload names a collection too, but that is the reply's claim
         // about itself -- and with two recoveries outstanding, a reply carrying
         // A's id and B's name would select B's marker and be checked against its
-        // own name, which always agrees. So the ask decides.
-        let Some(asked) = self
-            .get_app_state_processor()
-            .claim_recovery_request_by_id(request_id)
-            .await
-        else {
-            warn!("Ignoring a snapshot recovery nothing here asked for");
-            return;
+        // own name, which always agrees. So where there is an ask, it decides.
+        //
+        // Where there is none, the reply is still decoded and applied. The
+        // phone answers late and in bursts, to asks made minutes or hours
+        // earlier -- on connections or in processes that are gone, or since
+        // replaced by a newer ask -- and refusing everything this process cannot
+        // match threw away nearly every answer a stuck collection ever got.
+        // What keeps a late answer from rolling a collection back is the
+        // version check at apply, not the bookkeeping here; the decode it costs
+        // is accepted because only the primary reaches this path, and the lock
+        // below makes a burst cost one decode at a time.
+        let proc = self.get_app_state_processor();
+        let asked = match proc.claim_recovery_reply(request_id).await {
+            wacore::appstate_sync::RecoveryClaim::Claimed(name) => Some(name),
+            wacore::appstate_sync::RecoveryClaim::AlreadyAnswering(name) => {
+                info!(
+                    "Ignoring a repeat of the {name} snapshot recovery answering {request_id}: a copy of it is already being handled"
+                );
+                return;
+            }
+            wacore::appstate_sync::RecoveryClaim::Unrequested => {
+                info!(
+                    "Snapshot recovery {request_id} answers no ask outstanding here; applying it as a late or unsolicited recovery from the primary"
+                );
+                None
+            }
         };
+        let about = asked.as_deref().unwrap_or("an unrequested collection");
 
         // The whole continuation is detached, not just the CPU inside it.
         // `receive.rs` awaits this handler inline and inbound processing is
@@ -1059,133 +1414,214 @@ impl Client {
             wacore::history_sync::MAX_DECOMPRESSED
         };
         if blob.len() as u64 > max_wire {
-            self.get_app_state_processor()
-                .take_recovery_request_by_id(request_id)
-                .await;
+            if asked.is_some() {
+                proc.take_recovery_request_by_id(request_id).await;
+            }
             warn!(
-                "Snapshot recovery for {asked} is {} bytes on the wire, over the {max_wire} this path allows; refusing it",
+                "Snapshot recovery for {about} is {} bytes on the wire, over the {max_wire} this path allows; refusing it",
                 blob.len()
             );
             return;
         }
-        let payload = blob.to_vec();
-        let request_id = request_id.to_string();
-        let generation = self
-            .connection_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        if asked.is_some() {
+            let reply = QueuedRecoveryReply {
+                payload: blob.to_vec(),
+                compressed,
+                request_id: request_id.to_string(),
+            };
+            self.runtime.spawn_detached(Box::pin(async move {
+                client.recover_from_reply(asked, reply).await;
+            }));
+            return;
+        }
 
-        self.runtime.spawn_detached(Box::pin(async move {
-            // Up to 64 MiB of inflate plus a decode wide enough that `waproto`
-            // pins its instantiation: off the runtime's async workers either
-            // way.
-            let decoded = wacore::runtime::blocking(&*client.runtime, move || {
-                let bytes = if compressed {
-                    let mut reader = wacore_binary::zlib_pool::InflateReader::new(
-                        &payload,
-                        wacore::history_sync::MAX_DECOMPRESSED,
-                    );
-                    let mut plain = Vec::new();
-                    loop {
-                        match reader.ensure(1) {
-                            Ok(true) => {}
-                            // `ensure(1)` answers false only with nothing left.
-                            Ok(false) => break,
-                            Err(e) => return Err(format!("failed to decompress: {e}")),
-                        }
-                        let taken = {
-                            let chunk = reader.available();
-                            plain.extend_from_slice(chunk);
-                            chunk.len()
-                        };
-                        if taken == 0 {
-                            break;
-                        }
-                        reader.consume(taken);
-                    }
-                    // Running out is not ending. A payload cut short after a
-                    // parseable prefix would otherwise be applied as the whole
-                    // collection, and a short collection cannot be told from a
-                    // real one -- nothing here knows how many records to expect.
-                    if !reader.stream_ended() {
-                        return Err("is a truncated compressed stream".to_string());
-                    }
-                    // And ending is not all of it. A complete stream followed by
-                    // a second member or by trailing bytes leaves the reader
-                    // done with input to spare, and taking the first member for
-                    // the collection is the same silent short read the check
-                    // above refuses -- reached from the other direction.
-                    let (read, whole) = reader.compressed_progress();
-                    if read != whole {
-                        return Err(format!(
-                            "carries {} byte(s) after its compressed stream",
-                            whole - read
-                        ));
-                    }
-                    std::borrow::Cow::Owned(plain)
-                } else {
-                    // Already bounded: the raw blob was measured against the
-                    // same ceiling before it was copied, which is what an
-                    // uncompressed reply needs -- the decode allocates a record
-                    // graph from whatever arrives.
-                    std::borrow::Cow::Borrowed(&payload[..])
+        // Admitted, and copied, under the queue's lock, so the decision and the
+        // copy it allows cannot be split by the drainer finishing in between.
+        // Nothing else is done under it, and nothing awaits.
+        let wire = blob.len() as u64;
+        let refused = {
+            let mut queue = self
+                .snapshot_recovery()
+                .unrequested
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let reply = || QueuedRecoveryReply {
+                payload: blob.to_vec(),
+                compressed,
+                request_id: request_id.to_string(),
+            };
+            if !queue.running {
+                queue.running = true;
+                let first = reply();
+                drop(queue);
+                // The exit guard exists before the task does, so a task dropped
+                // before its first poll still releases the queue.
+                let drainer = UnrequestedDrainer {
+                    client: Some(Arc::clone(&client)),
                 };
-                waproto::codec::syncd_snapshot_recovery_decode(&bytes)
-                    .map_err(|e| format!("failed to decode: {e}"))
-            })
-            .await;
+                self.runtime
+                    .spawn_detached(Box::pin(Self::drain_unrequested_recoveries(drainer, first)));
+                None
+            } else if queue.queued.is_empty()
+                || (queue.queued.len() < MAX_QUEUED_UNREQUESTED_RECOVERIES
+                    && queue.queued_bytes + wire <= MAX_QUEUED_UNREQUESTED_RECOVERY_BYTES)
+            {
+                queue.queued.push_back(reply());
+                queue.queued_bytes += wire;
+                None
+            } else {
+                // Refused without a copy, and so without knowing which
+                // collection it was for -- the name is inside the payload. What
+                // keeps that from losing a collection is `overflowed`: once the
+                // queue drains, every collection a recovery can be for is synced
+                // again, and one still stuck asks the primary again.
+                queue.overflowed = true;
+                Some((queue.queued.len(), queue.queued_bytes))
+            }
+        };
+        if let Some((queued, queued_bytes)) = refused {
+            warn!(
+                "Refusing the unrequested snapshot recovery {request_id} ({wire} bytes): {queued} replies holding {queued_bytes} bytes are already queued; the collections will be synced again once the queue drains"
+            );
+        }
+    }
 
-            let recovery = match decoded {
-                Ok(recovery) => recovery,
-                Err(e) => {
-                    // The request was answered, badly. Its collection name is
-                    // inside the payload that would not read, so the id the
-                    // answer carried is the only way to say which ask this was
-                    // -- and leaving the marker would suppress every retry for
-                    // the rest of the window over a question already answered.
-                    let proc = client.get_app_state_processor();
-                    match proc.take_recovery_request_by_id(&request_id).await {
-                        Some(name) => warn!(
-                            "Snapshot recovery response for {name} {e}; the collection may be asked for again"
-                        ),
-                        None => warn!("Snapshot recovery response {e}"),
+    /// Applies unrequested recoveries one after the other, in arrival order,
+    /// starting with `first` and then taking whatever is queued until nothing
+    /// is.
+    async fn drain_unrequested_recoveries(
+        mut drainer: UnrequestedDrainer,
+        first: QueuedRecoveryReply,
+    ) {
+        let Some(client) = drainer.client.clone() else {
+            return;
+        };
+        let mut next = first;
+        let overflowed = loop {
+            client.recover_from_reply(None, next).await;
+            let taken = {
+                let mut queue = client
+                    .snapshot_recovery()
+                    .unrequested
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match queue.queued.pop_front() {
+                    Some(reply) => {
+                        queue.queued_bytes -= reply.payload.len() as u64;
+                        Ok(reply)
                     }
-                    return;
+                    // Cleared under the same lock as the empty queue was seen,
+                    // so a reply arriving now either was queued before this
+                    // or starts a drainer of its own after it.
+                    None => {
+                        queue.running = false;
+                        Err(std::mem::take(&mut queue.overflowed))
+                    }
                 }
             };
-
-            let proc = client.get_app_state_processor();
-
-            match recovery.collection_name.as_deref() {
-                Some(named) if named == asked => {}
-                other => {
-                    proc.take_recovery_request_by_id(&request_id).await;
-                    warn!(
-                        "Snapshot recovery answering the ask for {asked} names {}; refusing it",
-                        other.unwrap_or("nothing")
-                    );
-                    return;
-                }
+            match taken {
+                Ok(reply) => next = reply,
+                Err(overflowed) => break overflowed,
             }
+        };
+        drainer.client = None;
+        if overflowed {
+            info!("Unrequested snapshot recoveries were refused while the queue was full");
+            client.converge_after_dropped_recovery(&RECOVERABLE_COLLECTIONS);
+        }
+    }
 
-            // The reservation is a connection's, and a disconnect clears the
-            // registry wholesale -- so a task that started before one and
-            // applied after it would write beside the new connection's own sync
-            // and dispatch events for a session that has since been replaced.
-            if client.connection_generation.load(std::sync::atomic::Ordering::Acquire) != generation
-            {
-                // Spent, like every other ending that is not an apply. The ask
-                // was answered; dropping the answer because the connection went
-                // is this side's decision, and leaving the marker would have the
-                // next connection unable to ask again until the window ran out.
-                proc.take_recovery_request_by_id(&request_id).await;
-                debug!("Dropping the {asked} recovery: the connection it belongs to is gone");
+    /// The drainer's exit when it dies before reaching its end.
+    pub(crate) fn abandon_unrequested_recoveries(self: &Arc<Self>) {
+        let dropped = {
+            let mut queue = self
+                .snapshot_recovery()
+                .unrequested
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queue.running = false;
+            queue.overflowed = false;
+            queue.queued_bytes = 0;
+            std::mem::take(&mut queue.queued).len()
+        };
+        // Scheduled whether or not anything was still queued: the reply it was
+        // applying is lost with it.
+        if self.is_permanently_stopped() {
+            return;
+        }
+        warn!(
+            "The unrequested snapshot recovery drainer ended early; dropped {dropped} queued replies"
+        );
+        self.converge_after_dropped_recovery(&RECOVERABLE_COLLECTIONS);
+    }
+
+    /// Decodes one reply and applies it, under the recovery lock.
+    ///
+    /// `asked` is the collection the reply's ask was made about, claimed for
+    /// it, or `None` for a reply nothing here is waiting for.
+    async fn recover_from_reply(&self, asked: Option<String>, reply: QueuedRecoveryReply) {
+        let QueuedRecoveryReply {
+            payload,
+            compressed,
+            request_id,
+        } = reply;
+        // Held across the decode and the apply, and taken by every reply,
+        // matched or not. See the field for why.
+        let _one_at_a_time = self.snapshot_recovery().lock.lock_arc().await;
+
+        // Up to 64 MiB of inflate plus a decode wide enough that `waproto`
+        // pins its instantiation: off the runtime's async workers either way.
+        let decoded = wacore::runtime::blocking(&*self.runtime, move || {
+            decode_snapshot_recovery(&payload, compressed)
+        })
+        .await;
+
+        let proc = self.get_app_state_processor();
+        let recovery = match decoded {
+            Ok(recovery) => recovery,
+            Err(e) => {
+                // The request was answered, badly. Its collection name is
+                // inside the payload that would not read, so the id the answer
+                // carried is the only way to say which ask this was -- and
+                // leaving the marker would suppress every retry for the rest of
+                // the window over a question already answered.
+                match &asked {
+                    Some(name) => {
+                        proc.take_recovery_request_by_id(&request_id).await;
+                        warn!(
+                            "Snapshot recovery response for {name} {e}; the collection may be asked for again"
+                        );
+                    }
+                    None => warn!(
+                        "Discarding the unrequested snapshot recovery response {request_id}: {e}"
+                    ),
+                }
                 return;
             }
+        };
 
-            client
-                .apply_recovered_collection(&asked, &request_id, generation, recovery)
-                .await;
-        }));
+        let matched = asked.is_some();
+        let name = match (asked, recovery.collection_name.as_deref()) {
+            (Some(asked), Some(named)) if named == asked => asked,
+            (Some(asked), other) => {
+                proc.take_recovery_request_by_id(&request_id).await;
+                warn!(
+                    "Snapshot recovery answering the ask for {asked} names {}; refusing it",
+                    other.unwrap_or("nothing")
+                );
+                return;
+            }
+            (None, Some(named)) => named.to_string(),
+            (None, None) => {
+                warn!(
+                    "Discarding the unrequested snapshot recovery {request_id}: it names no collection"
+                );
+                return;
+            }
+        };
+
+        self.apply_recovered_collection(&name, matched.then_some(request_id.as_str()), recovery)
+            .await;
     }
 
     async fn handle_placeholder_resend_response(
@@ -1330,7 +1766,12 @@ impl Client {
 
         let elapsed = pending
             .as_ref()
-            .map(|p| p.requested_at.elapsed().as_millis())
+            .map(|p| {
+                self.runtime
+                    .monotonic_time()
+                    .saturating_duration_since(p.requested_at)
+                    .as_millis()
+            })
             .unwrap_or(0);
 
         info!(
@@ -1412,13 +1853,13 @@ impl Client {
                     .messages(Arc::from([wacore::types::events::InboundMessage::builder(
                     )
                     .message(Arc::from(message))
-                    .info(message_info)
+                    .info(Arc::clone(&message_info))
                     .maybe_ephemeral_expiration(ephemeral_expiration)
                     .build()]))
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
-        publication.complete();
+        self.complete_dispatch_publication(publication, [&message_info], true);
     }
 
     async fn obsolete_pdo_response(
@@ -1513,9 +1954,9 @@ impl Client {
     async fn message_info_from_web_message_info(
         &self,
         web_msg: &wa::WebMessageInfo,
-    ) -> Result<MessageInfo, anyhow::Error> {
+    ) -> Result<MessageInfo, PdoMessageInfoError> {
         let Some(key) = web_msg.key.as_option() else {
-            anyhow::bail!("WebMessageInfo missing key");
+            return Err(PdoMessageInfoError::MissingKey);
         };
 
         let participant = self.pdo_key_participant(web_msg);
@@ -1548,17 +1989,19 @@ impl Client {
         participant: Option<&str>,
         message_timestamp: Option<u64>,
         push_name: Option<&str>,
-    ) -> Result<MessageInfo, anyhow::Error> {
+    ) -> Result<MessageInfo, PdoMessageInfoError> {
         let remote_jid: Jid = remote_jid
-            .ok_or_else(|| anyhow::anyhow!("MessageKey missing remoteJid"))?
-            .parse()?;
+            .ok_or(PdoMessageInfoError::MissingRemoteJid)?
+            .parse()
+            .map_err(PdoMessageInfoError::InvalidRemoteJid)?;
         let is_group = remote_jid.is_group();
         let is_from_me = from_me.unwrap_or(false);
 
         // The PDO response handler maps the top-level author, falling back to
         // the normalized key participant, for groups and broadcasts alike.
         let sender = if let Some(p) = participant {
-            p.parse()?
+            p.parse()
+                .map_err(PdoMessageInfoError::InvalidParticipantJid)?
         } else if is_from_me {
             self.persistence_manager
                 .get_device_snapshot()
@@ -1570,10 +2013,13 @@ impl Client {
         };
 
         let timestamp = message_timestamp
-            .map(|ts| wacore::time::from_secs_or_now(ts as i64))
-            .unwrap_or_else(wacore::time::now_utc);
+            .map(|ts| {
+                wacore::time::from_secs(ts as i64).unwrap_or_else(|| self.runtime.wall_time_utc())
+            })
+            .unwrap_or_else(|| self.runtime.wall_time_utc());
 
         Ok(MessageInfo {
+            is_status_stanza: false,
             id: id.unwrap_or_default().into(),
             server_id: 0,
             newsletter_server_id: None,
@@ -1623,7 +2069,7 @@ impl Client {
         // Skip ancient messages (14d, matching the AB prop), compared in seconds
         // like WA Web's `age_s > i`. Uses the wacore time primitive (mockable).
         const PDO_MAX_AGE_SECS: i64 = 14 * 24 * 60 * 60;
-        let age_secs = wacore::time::now_secs() - info.timestamp.timestamp();
+        let age_secs = self.runtime.wall_time_secs() - info.timestamp.as_secs();
         if age_secs > PDO_MAX_AGE_SECS {
             debug!(
                 "PDO request skipped for message {} (age {age_secs}s exceeds {PDO_MAX_AGE_SECS}s limit)",
@@ -1649,7 +2095,10 @@ impl Client {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use super::self_peer_target;
+    use super::{
+        PdoMessageInfoError, full_history_sync_request_message, history_sync_on_demand_message,
+        self_peer_target, wa,
+    };
     use wacore::store::Device;
     use wacore_binary::{Jid, JidExt, Server};
 
@@ -1710,6 +2159,243 @@ mod tests {
         );
     }
 
+    #[test]
+    fn history_request_preserves_all_anchor_metadata() {
+        let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+        let message = history_sync_on_demand_message(&chat, "OLDEST", true, 1_700_000_123, 50);
+        let protocol = message.protocol_message.as_option().unwrap();
+        assert_eq!(
+            protocol.r#type,
+            Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE)
+        );
+        let operation = protocol
+            .peer_data_operation_request_message
+            .as_option()
+            .unwrap();
+        assert_eq!(
+            operation.peer_data_operation_request_type,
+            Some(wa::message::PeerDataOperationRequestType::HISTORY_SYNC_ON_DEMAND)
+        );
+        let request = operation
+            .history_sync_on_demand_request
+            .as_option()
+            .unwrap();
+        let chat_text = chat.to_string();
+        assert_eq!(request.chat_jid.as_deref(), Some(chat_text.as_str()));
+        assert_eq!(request.oldest_msg_id.as_deref(), Some("OLDEST"));
+        assert_eq!(request.oldest_msg_from_me, Some(true));
+        assert_eq!(request.oldest_msg_timestamp_ms, Some(1_700_000_123));
+        assert_eq!(request.on_demand_msg_count, Some(50));
+    }
+
+    #[test]
+    fn full_history_sync_request_carries_the_window_and_request_id() {
+        use waproto::protobuf::Message as _;
+
+        let mut config = wa::device_props::HistorySyncConfig::default();
+        config.support_group_history = Some(true);
+        let msg = full_history_sync_request_message(
+            "REQ-1",
+            Some(&config),
+            Some(1_767_225_600),
+            Some(30),
+        );
+        let decoded = wa::Message::decode_from_slice(&msg.encode_to_vec()).expect("should decode");
+
+        let protocol = decoded.protocol_message.as_option().expect("protocol");
+        assert_eq!(
+            protocol.r#type,
+            Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE)
+        );
+        let pdo = protocol
+            .peer_data_operation_request_message
+            .as_option()
+            .expect("pdo");
+        assert_eq!(
+            pdo.peer_data_operation_request_type,
+            Some(wa::message::PeerDataOperationRequestType::FULL_HISTORY_SYNC_ON_DEMAND)
+        );
+        let request = pdo
+            .full_history_sync_on_demand_request
+            .as_option()
+            .expect("full history sync request");
+        assert_eq!(
+            request
+                .request_metadata
+                .as_option()
+                .and_then(|metadata| metadata.request_id.as_deref()),
+            Some("REQ-1")
+        );
+        let window = request
+            .full_history_sync_on_demand_config
+            .as_option()
+            .expect("window");
+        assert_eq!(window.history_from_timestamp, Some(1_767_225_600));
+        assert_eq!(window.history_duration_days, Some(30));
+        assert_eq!(
+            request
+                .history_sync_config
+                .as_option()
+                .and_then(|config| config.support_group_history),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn full_history_sync_request_leaves_an_unset_window_to_the_primary() {
+        for (timestamp, days) in [(None, None), (Some(0), None), (None, Some(0))] {
+            let msg = full_history_sync_request_message("REQ-2", None, timestamp, days);
+            let request = msg
+                .protocol_message
+                .peer_data_operation_request_message
+                .full_history_sync_on_demand_request
+                .as_option()
+                .expect("full history sync request");
+            assert!(request.history_sync_config.is_unset());
+            let window = request.full_history_sync_on_demand_config.as_option();
+            assert_eq!(window.is_some(), timestamp.is_some() || days.is_some());
+            assert_eq!(
+                window.and_then(|window| window.history_from_timestamp),
+                timestamp
+            );
+            assert_eq!(window.and_then(|window| window.history_duration_days), days);
+        }
+    }
+
+    fn full_history_sync_response(
+        sender: &str,
+    ) -> (
+        wa::message::PeerDataOperationRequestResponseMessage,
+        wacore::types::message::MessageInfo,
+    ) {
+        use wa::message::{
+            FullHistorySyncOnDemandRequestMetadata, PeerDataOperationRequestResponseMessage,
+            peer_data_operation_request_response_message::{
+                PeerDataOperationResult,
+                peer_data_operation_result::{
+                    FullHistorySyncOnDemandRequestResponse, FullHistorySyncOnDemandResponseCode,
+                },
+            },
+        };
+        use wacore::types::message::{MessageInfo, MessageSource};
+
+        let mut answer = FullHistorySyncOnDemandRequestResponse::default();
+        answer.request_metadata = waproto::protobuf::MessageField::some({
+            let mut proto = FullHistorySyncOnDemandRequestMetadata::default();
+            proto.request_id = Some("META-3".into());
+            proto
+        });
+        answer.response_code =
+            Some(FullHistorySyncOnDemandResponseCode::ERROR_REQUEST_ON_NON_SMB_PRIMARY);
+        let mut result = PeerDataOperationResult::default();
+        result.full_history_sync_on_demand_request_response =
+            waproto::protobuf::MessageField::some(answer);
+        let mut response = PeerDataOperationRequestResponseMessage::default();
+        response.peer_data_operation_request_type =
+            Some(super::PdoType::FULL_HISTORY_SYNC_ON_DEMAND);
+        response.stanza_id = Some("REQ-3".into());
+        response.peer_data_operation_result = vec![result];
+
+        let info = MessageInfo {
+            id: "PDO-RESPONSE".into(),
+            source: MessageSource {
+                chat: sender.parse().expect("chat jid"),
+                sender: sender.parse().expect("sender jid"),
+                is_from_me: true,
+                ..Default::default()
+            },
+            timestamp: wacore::time::now_utc(),
+            ..Default::default()
+        };
+        (response, info)
+    }
+
+    #[tokio::test]
+    async fn full_history_sync_response_reaches_the_event_bus() {
+        use wa::message::peer_data_operation_request_response_message::peer_data_operation_result::FullHistorySyncOnDemandResponseCode;
+        use wacore::types::events::{ChannelEventHandler, Event};
+
+        let client = setup_reconstruct_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+
+        let (response, info) = full_history_sync_response("12025550123@s.whatsapp.net");
+        client.handle_pdo_response(&response, &info).await;
+
+        let event = rx.try_recv().expect("PDO response event");
+        let Event::FullHistorySyncOnDemandResponse(answer) = &*event else {
+            panic!("expected a full history sync response, got {event:?}");
+        };
+        assert_eq!(answer.request_id.as_deref(), Some("META-3"));
+        assert_eq!(answer.stanza_id.as_deref(), Some("REQ-3"));
+        assert_eq!(
+            answer.response_code,
+            Some(FullHistorySyncOnDemandResponseCode::ERROR_REQUEST_ON_NON_SMB_PRIMARY)
+        );
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_history_sync_response_from_a_companion_is_ignored() {
+        use wacore::types::events::{ChannelEventHandler, Event};
+
+        let client = setup_reconstruct_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+
+        let (response, info) = full_history_sync_response("12025550123:2@s.whatsapp.net");
+        client.handle_pdo_response(&response, &info).await;
+
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(
+                &*event,
+                Event::FullHistorySyncOnDemandResponse(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn full_history_sync_response_does_not_consume_a_snapshot_request() {
+        use super::PdoType;
+        use wa::message::peer_data_operation_request_response_message::PeerDataOperationResult;
+
+        let client = setup_reconstruct_client().await;
+        let (mut response, info) = full_history_sync_response("12025550123@s.whatsapp.net");
+        let proc = client.get_app_state_processor();
+        assert!(
+            proc.mark_recovery_requested_with_id("regular_low", 0, "REQ-3")
+                .await
+        );
+
+        client.handle_pdo_response(&response, &info).await;
+        assert!(proc.has_recovery_request("regular_low").await);
+
+        response.peer_data_operation_request_type = None;
+        client.handle_pdo_response(&response, &info).await;
+        assert!(proc.has_recovery_request("regular_low").await);
+
+        let mut empty_snapshot = PeerDataOperationResult::default();
+        empty_snapshot.syncd_snapshot_fatal_recovery_response =
+            waproto::protobuf::MessageField::some(Default::default());
+        response.peer_data_operation_result.push(empty_snapshot);
+        client.handle_pdo_response(&response, &info).await;
+        assert!(proc.has_recovery_request("regular_low").await);
+
+        response.peer_data_operation_result.swap(0, 1);
+        client.handle_pdo_response(&response, &info).await;
+        assert!(proc.has_recovery_request("regular_low").await);
+
+        response.peer_data_operation_result.clear();
+        response.peer_data_operation_request_type = Some(PdoType::FULL_HISTORY_SYNC_ON_DEMAND);
+        client.handle_pdo_response(&response, &info).await;
+        assert!(proc.has_recovery_request("regular_low").await);
+
+        response.peer_data_operation_request_type =
+            Some(PdoType::COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY);
+        client.handle_pdo_response(&response, &info).await;
+        assert!(!proc.has_recovery_request("regular_low").await);
+    }
+
     // Reconstruction-path tests share a bare Client wired to mock transport
     // and an in-memory SQLite backend. The only thing they vary is the
     // WebMessageInfo they hand to `message_info_from_web_message_info`.
@@ -1745,7 +2431,7 @@ mod tests {
         use waproto::whatsapp as wa;
         {
             let mut proto = wa::WebMessageInfo::default();
-            proto.key = buffa::MessageField::some({
+            proto.key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some(remote_jid.into());
                 proto.from_me = Some(from_me);
@@ -1763,10 +2449,10 @@ mod tests {
         id: &str,
         participant: Option<&str>,
     ) -> waproto::whatsapp::message::peer_data_operation_request_response_message::peer_data_operation_result::PlaceholderMessageResendResponse
-    {
-        use buffa::Message as _;
+{
+        use waproto::protobuf::Message as _;
         let mut web_msg = make_web_msg(remote_jid, from_me, id, participant);
-        web_msg.message = buffa::MessageField::some({
+        web_msg.message = waproto::protobuf::MessageField::some({
             let mut proto_ = waproto::whatsapp::Message::default();
             proto_.conversation = Some("recovered by the phone".to_owned());
             proto_
@@ -1798,6 +2484,44 @@ mod tests {
             },
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn reconstruct_rejects_missing_keys_and_invalid_addresses() {
+        let client = setup_reconstruct_client().await;
+        let missing = wa::WebMessageInfo::default();
+        assert!(matches!(
+            client.message_info_from_web_message_info(&missing).await,
+            Err(PdoMessageInfoError::MissingKey)
+        ));
+
+        let mut missing_remote = wa::WebMessageInfo::default();
+        missing_remote.key = waproto::protobuf::MessageField::some(wa::MessageKey::default());
+        assert!(matches!(
+            client
+                .message_info_from_web_message_info(&missing_remote)
+                .await,
+            Err(PdoMessageInfoError::MissingRemoteJid)
+        ));
+
+        let invalid_remote = make_web_msg("not-a-jid", false, "PDO-ID", None);
+        let error = client
+            .message_info_from_web_message_info(&invalid_remote)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PdoMessageInfoError::InvalidRemoteJid(_)));
+        assert!(std::error::Error::source(&error).is_some());
+
+        let invalid_author = make_web_msg("status@broadcast", false, "PDO-ID", Some("not-a-jid"));
+        let error = client
+            .message_info_from_web_message_info(&invalid_author)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PdoMessageInfoError::InvalidParticipantJid(_)
+        ));
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     /// The reconstruction path preserves the real author for status
@@ -1837,7 +2561,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reconstruct_from_web_message_info_view() {
-        use buffa::Message as _;
+        use waproto::protobuf::Message as _;
         use waproto::whatsapp as wa;
 
         let client = setup_reconstruct_client().await;
@@ -2113,9 +2837,9 @@ mod tests {
     /// placeholder this change set out to fix.
     #[tokio::test]
     async fn a_response_does_not_adopt_another_senders_pending_entry() {
-        use buffa::Message as _;
         use wacore::types::events::ChannelEventHandler;
         use wacore::types::message::ChatMessageId;
+        use waproto::protobuf::Message as _;
 
         let client = setup_reconstruct_client().await;
         set_own_pn(&client).await;
@@ -2144,7 +2868,7 @@ mod tests {
 
         let web_msg = {
             let mut proto_ = waproto::whatsapp::WebMessageInfo::default();
-            proto_.key = buffa::MessageField::some({
+            proto_.key = waproto::protobuf::MessageField::some({
                 let mut proto_ = waproto::whatsapp::MessageKey::default();
                 proto_.remote_jid = Some(chat.to_owned());
                 proto_.from_me = Some(false);
@@ -2152,7 +2876,7 @@ mod tests {
                 proto_.participant = Some("111222333444555@lid".to_owned());
                 proto_
             });
-            proto_.message = buffa::MessageField::some({
+            proto_.message = waproto::protobuf::MessageField::some({
                 let mut proto_ = waproto::whatsapp::Message::default();
                 proto_.conversation = Some("recovered by the phone".to_owned());
                 proto_
@@ -2199,9 +2923,9 @@ mod tests {
     /// the sender alias and the stanza metadata the original delivery carried.
     #[tokio::test]
     async fn a_pn_response_matches_the_lid_sender_it_was_requested_for() {
-        use buffa::Message as _;
         use wacore::types::events::ChannelEventHandler;
         use wacore::types::message::ChatMessageId;
+        use waproto::protobuf::Message as _;
 
         let client = setup_reconstruct_client().await;
         set_own_pn(&client).await;
@@ -2234,7 +2958,7 @@ mod tests {
 
         let web_msg = {
             let mut proto_ = waproto::whatsapp::WebMessageInfo::default();
-            proto_.key = buffa::MessageField::some({
+            proto_.key = waproto::protobuf::MessageField::some({
                 let mut proto_ = waproto::whatsapp::MessageKey::default();
                 proto_.remote_jid = Some(chat.to_owned());
                 proto_.from_me = Some(false);
@@ -2243,7 +2967,7 @@ mod tests {
                 proto_.participant = Some("15550001234@s.whatsapp.net".to_owned());
                 proto_
             });
-            proto_.message = buffa::MessageField::some({
+            proto_.message = waproto::protobuf::MessageField::some({
                 let mut proto_ = waproto::whatsapp::Message::default();
                 proto_.conversation = Some("recovered by the phone".to_owned());
                 proto_
@@ -2581,9 +3305,9 @@ mod tests {
     /// the participant — so direction is the only thing left to agree on.
     #[tokio::test]
     async fn a_participant_less_response_checks_the_direction() {
-        use buffa::Message as _;
         use wacore::types::events::ChannelEventHandler;
         use wacore::types::message::{ChatMessageId, MessageInfo, MessageSource};
+        use waproto::protobuf::Message as _;
 
         let client = setup_reconstruct_client().await;
         set_own_pn(&client).await;
@@ -2623,7 +3347,7 @@ mod tests {
         // The response answers the incoming one, and omits the participant too.
         let web_msg = {
             let mut proto_ = waproto::whatsapp::WebMessageInfo::default();
-            proto_.key = buffa::MessageField::some({
+            proto_.key = waproto::protobuf::MessageField::some({
                 let mut proto_ = waproto::whatsapp::MessageKey::default();
                 proto_.remote_jid = Some(peer.to_owned());
                 proto_.from_me = Some(false);
@@ -2631,7 +3355,7 @@ mod tests {
                 proto_.participant = None;
                 proto_
             });
-            proto_.message = buffa::MessageField::some({
+            proto_.message = waproto::protobuf::MessageField::some({
                 let mut proto_ = waproto::whatsapp::Message::default();
                 proto_.conversation = Some("recovered by the phone".to_owned());
                 proto_
@@ -2711,6 +3435,826 @@ mod tests {
                 "MANUAL_PDO_SYNTHETIC",
             );
             (client, transport, info)
+        }
+
+        #[tokio::test]
+        async fn supplied_history_session_id_is_the_outgoing_stanza_id() {
+            let (client, transport, _) = manual_retry_client().await;
+            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+            let request_id = crate::MessageId::new("HISTORY_SESSION_SUPPLIED").unwrap();
+            assert!(crate::MessageId::new("").is_err());
+
+            client
+                .fetch_message_history_with_id(
+                    &chat,
+                    "OLDEST",
+                    false,
+                    1_700_000_123,
+                    50,
+                    &request_id,
+                )
+                .await
+                .unwrap();
+
+            let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            assert_eq!(sent.get().tag.as_ref(), "message");
+            assert_eq!(
+                sent.get().get_attr("id").unwrap().as_str(),
+                request_id.as_str()
+            );
+        }
+
+        #[tokio::test]
+        async fn generated_history_session_ids_remain_unique_and_are_returned() {
+            let (client, transport, _) = manual_retry_client().await;
+            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+
+            let first = client
+                .fetch_message_history(&chat, "FIRST", false, 1_700_000_123, 50)
+                .await
+                .unwrap();
+            let second = client
+                .fetch_message_history(&chat, "SECOND", true, 1_700_000_100, 25)
+                .await
+                .unwrap();
+
+            assert!(!first.is_empty());
+            assert!(!second.is_empty());
+            assert_ne!(first, second);
+            for (index, expected) in [(0, first.as_str()), (1, second.as_str())] {
+                let sent = crate::test_utils::decode_sent_iq(&transport, index).await;
+                assert_eq!(sent.get().get_attr("id").unwrap().as_str(), expected);
+            }
+        }
+
+        fn authenticate_recovery_fixture(client: &Arc<Client>) {
+            client.set_logged_in_for_test(true, std::sync::atomic::Ordering::Release);
+            client.authenticated_generation.store(
+                client
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            client.session_state_notifier.notify(usize::MAX);
+        }
+
+        #[tokio::test]
+        async fn recovery_retry_waits_for_the_final_authenticated_generation() {
+            let (client, _, _) = manual_retry_client().await;
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            client.set_logged_in_for_test(true, std::sync::atomic::Ordering::Release);
+            client
+                .authenticated_generation
+                .store(generation, std::sync::atomic::Ordering::SeqCst);
+            let peer: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
+            let mutex = client
+                .session_lock_for(peer.to_protocol_address().as_str())
+                .await;
+            let held = mutex.lock().await;
+            let proc = client.get_app_state_processor();
+            let sender = Arc::clone(&client);
+            let job =
+                tokio::spawn(
+                    async move { sender.request_syncd_snapshot_recovery("regular_low").await },
+                );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !proc.has_recovery_request("regular_low").await {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            // Teardown increments first; connect publishes a socket; success
+            // authenticates and increments again only after the parked send resumes.
+            client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::SeqCst);
+            client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Release);
+            let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+            install_socket(&client, replacement.clone());
+            let prior_listeners = client.session_state_notifier.total_listeners();
+            drop(held);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !job.is_finished()
+                    && client.session_state_notifier.total_listeners() <= prior_listeners
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                replacement.sent().is_empty(),
+                "an intermediate pre-login generation must send no recovery"
+            );
+            assert!(!job.is_finished(), "retry must await authentication");
+            client.set_generation_for_test(generation + 2, std::sync::atomic::Ordering::SeqCst);
+            client
+                .authenticated_generation
+                .store(generation + 2, std::sync::atomic::Ordering::SeqCst);
+            client.set_logged_in_for_test(true, std::sync::atomic::Ordering::Release);
+            client.session_state_notifier.notify(usize::MAX);
+            let id = tokio::time::timeout(std::time::Duration::from_secs(5), job)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(replacement.sent().len(), 1);
+            assert_eq!(
+                proc.take_recovery_request_with_generation_by_id(&id).await,
+                Some(("regular_low".into(), generation + 2))
+            );
+        }
+
+        #[tokio::test]
+        async fn recovery_send_stops_after_two_reconnects_and_releases_markers() {
+            let (client, _, _) = manual_retry_client().await;
+            authenticate_recovery_fixture(&client);
+            let (first_entered, first_release) = failure_socket(&client);
+            let sender = Arc::clone(&client);
+            let job =
+                tokio::spawn(
+                    async move { sender.request_syncd_snapshot_recovery("regular_low").await },
+                );
+            tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (second_entered, second_release) = failure_socket(&client);
+            client.advance_generation_for_test(1, std::sync::atomic::Ordering::AcqRel);
+            authenticate_recovery_fixture(&client);
+            first_release.send(()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), second_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            client.advance_generation_for_test(1, std::sync::atomic::Ordering::AcqRel);
+            authenticate_recovery_fixture(&client);
+            second_release.send(()).await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), job)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(
+                !client
+                    .get_app_state_processor()
+                    .has_recovery_request("regular_low")
+                    .await
+            );
+        }
+
+        type RecoveryResponse = wa::message::peer_data_operation_request_response_message::peer_data_operation_result::SyncDSnapshotFatalRecoveryResponse;
+
+        const RECOVERY_KEY_ID: &[u8] = b"recovery-test-key";
+        const RECOVERY_KEY: [u8; 32] = [7; 32];
+        const OLD_INDEX_MAC: &[u8] = b"index-mac-before-the-recovery";
+
+        async fn seed_regular_low(client: &Arc<Client>, version: u64) {
+            seed_collection(client, "regular_low", version).await;
+        }
+
+        /// `collection` at `version`, with an ltHash, a MAC row and the key
+        /// the replies below are signed with.
+        async fn seed_collection(client: &Arc<Client>, collection: &str, version: u64) {
+            let backend = client.persistence_manager.backend();
+            backend
+                .set_sync_key(
+                    RECOVERY_KEY_ID,
+                    wacore::store::traits::AppStateSyncKey {
+                        key_data: RECOVERY_KEY.to_vec(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            backend
+                .set_version(
+                    collection,
+                    wacore::appstate::hash::HashState {
+                        version,
+                        hash: [0x11; 128],
+                        bootstrapped: true,
+                        mac_mismatch_fatal: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            backend
+                .put_mutation_macs(
+                    collection,
+                    version,
+                    &[wacore::appstate::processor::AppStateMutationMAC {
+                        index_mac: OLD_INDEX_MAC.to_vec(),
+                        value_mac: vec![0x22; 32],
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+
+        fn regular_low_reply(version: u64, chat: &str, mark: u8) -> RecoveryResponse {
+            recovery_reply("regular_low", version, chat, mark)
+        }
+
+        /// The primary's `collection` at `version`: one mute record for `chat`,
+        /// and the ltHash byte and value MAC byte that identify this reply.
+        fn recovery_reply(
+            collection: &str,
+            version: u64,
+            chat: &str,
+            mark: u8,
+        ) -> RecoveryResponse {
+            use waproto::protobuf::Message as _;
+            let mut record = wa::SyncdPlainTextRecord::default();
+            record.value = waproto::protobuf::MessageField::some({
+                let mut data = wa::SyncActionData::default();
+                data.index = Some(format!(r#"["mute","{chat}"]"#).into_bytes());
+                data.value = waproto::protobuf::MessageField::some({
+                    let mut value = wa::SyncActionValue::default();
+                    value.mute_action = waproto::protobuf::MessageField::some({
+                        let mut mute = wa::sync_action_value::MuteAction::default();
+                        mute.muted = Some(true);
+                        mute
+                    });
+                    value
+                });
+                data
+            });
+            record.key_id = Some(RECOVERY_KEY_ID.to_vec());
+            record.mac = Some(vec![mark; 32]);
+            let mut recovery = wa::SyncdSnapshotRecovery::default();
+            recovery.collection_name = Some(collection.to_string());
+            recovery.version = waproto::protobuf::MessageField::some({
+                let mut v = wa::SyncdVersion::default();
+                v.version = Some(version);
+                v
+            });
+            recovery.collection_lthash = Some(vec![mark; 128]);
+            recovery.mutation_records = vec![record];
+            let mut response = RecoveryResponse::default();
+            response.collection_snapshot = Some(recovery.encode_to_vec());
+            response.is_compressed = Some(false);
+            response
+        }
+
+        async fn regular_low_state(client: &Arc<Client>) -> wacore::appstate::hash::HashState {
+            collection_state(client, "regular_low").await
+        }
+
+        #[tokio::test]
+        async fn mixed_pdo_response_applies_the_first_populated_snapshot() {
+            use wa::message::peer_data_operation_request_response_message::PeerDataOperationResult;
+
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let request_id = "snapshot-request";
+            let mut response = wa::message::PeerDataOperationRequestResponseMessage::default();
+            response.stanza_id = Some(request_id.into());
+            response.peer_data_operation_result = [
+                RecoveryResponse::default(),
+                regular_low_reply(8, "12025550124@s.whatsapp.net", 0x5A),
+                regular_low_reply(9, "12025550125@s.whatsapp.net", 0x6B),
+            ]
+            .into_iter()
+            .map(|recovery| {
+                let mut result = PeerDataOperationResult::default();
+                result.syncd_snapshot_fatal_recovery_response =
+                    waproto::protobuf::MessageField::some(recovery);
+                result
+            })
+            .collect();
+            let mut full_history = PeerDataOperationResult::default();
+            full_history.full_history_sync_on_demand_request_response =
+                waproto::protobuf::MessageField::some(Default::default());
+            response.peer_data_operation_result.insert(2, full_history);
+            let proc = client.get_app_state_processor();
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            assert!(
+                proc.mark_recovery_requested_with_id("regular_low", generation, request_id)
+                    .await
+            );
+
+            let held = client.snapshot_recovery().lock.lock().await;
+            client
+                .handle_pdo_response(&response, &MessageInfo::default())
+                .await;
+            crate::test_utils::poll_until("the selected snapshot reply to start", || {
+                Arc::strong_count(&client.snapshot_recovery().lock) > 1
+            })
+            .await;
+            drop(held);
+            wait_for_recoveries(&client).await;
+
+            assert_eq!(regular_low_state(&client).await.version, 8);
+            assert!(!proc.has_recovery_request("regular_low").await);
+        }
+
+        async fn collection_state(
+            client: &Arc<Client>,
+            collection: &str,
+        ) -> wacore::appstate::hash::HashState {
+            client
+                .persistence_manager
+                .backend()
+                .get_version(collection)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn regular_low_mac(client: &Arc<Client>, index_mac: &[u8]) -> Option<Vec<u8>> {
+            client
+                .persistence_manager
+                .backend()
+                .get_mutation_mac("regular_low", index_mac)
+                .await
+                .unwrap()
+        }
+
+        fn mute_index_mac(chat: &str) -> Vec<u8> {
+            let keys = wacore::appstate::keys::expand_app_state_keys(&RECOVERY_KEY);
+            wacore::appstate::hash::generate_index_mac(
+                format!(r#"["mute","{chat}"]"#).as_bytes(),
+                &keys.index,
+            )
+        }
+
+        /// The request ids of the unrequested replies queued behind the drainer,
+        /// and the wire bytes they hold.
+        fn queued_unrequested_recoveries(client: &Arc<Client>) -> (Vec<String>, u64) {
+            let queue = client.snapshot_recovery().unrequested.lock().unwrap();
+            (
+                queue
+                    .queued
+                    .iter()
+                    .map(|reply| reply.request_id.clone())
+                    .collect(),
+                queue.queued_bytes,
+            )
+        }
+
+        /// Hands each reply to the handler, letting the task it spawns, if
+        /// any, reach the recovery lock before the next one is handed over.
+        async fn hand_over(client: &Arc<Client>, replies: &[(&RecoveryResponse, &str)]) {
+            for (reply, request_id) in replies {
+                client
+                    .handle_syncd_snapshot_recovery_response(reply, request_id)
+                    .await;
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
+        /// Waits until no recovery task holds or waits for the lock and the
+        /// unrequested drainer has finished.
+        async fn wait_for_recoveries(client: &Arc<Client>) {
+            crate::test_utils::poll_until("every recovery reply to finish", || {
+                Arc::strong_count(&client.snapshot_recovery().lock) == 1
+                    && !client
+                        .snapshot_recovery()
+                        .unrequested
+                        .lock()
+                        .unwrap()
+                        .running
+            })
+            .await;
+        }
+
+        /// Hands every reply to the handler while the recovery lock is held, so
+        /// all of them are in flight together, checks that `tasks` of them
+        /// queued on the lock and which unrequested ones are `queued` behind
+        /// them, in order, and waits for every one to finish.
+        ///
+        /// A task holds a handle to the lock while it waits for it and while it
+        /// runs, so the handle count is the tasks in flight: one per matched
+        /// reply, and one drainer for all the unrequested ones.
+        async fn deliver_together(
+            client: &Arc<Client>,
+            replies: &[(&RecoveryResponse, &str)],
+            tasks: usize,
+            queued: &[&str],
+        ) {
+            let held = client.snapshot_recovery().lock.lock().await;
+            hand_over(client, replies).await;
+            assert_eq!(
+                Arc::strong_count(&client.snapshot_recovery().lock),
+                1 + tasks,
+                "tasks queued on the recovery lock"
+            );
+            assert_eq!(
+                queued_unrequested_recoveries(client).0,
+                queued,
+                "the unrequested replies queued behind them"
+            );
+            drop(held);
+            wait_for_recoveries(client).await;
+        }
+
+        #[tokio::test]
+        async fn a_recovery_reply_nothing_asked_for_is_applied_when_it_moves_the_collection() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let reply = regular_low_reply(8, "1@s.whatsapp.net", 0x5A);
+            deliver_together(&client, &[(&reply, "asked-by-an-earlier-process")], 1, &[]).await;
+
+            let state = regular_low_state(&client).await;
+            assert_eq!(state.version, 8, "the primary's version replaces ours");
+            assert_eq!(state.hash, [0x5A; 128], "and so does its ltHash");
+            assert!(!state.mac_mismatch_fatal);
+            assert_eq!(
+                regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
+                Some(vec![0x5A; 32]),
+                "the record's MAC is stored"
+            );
+            assert_eq!(
+                regular_low_mac(&client, OLD_INDEX_MAC).await,
+                None,
+                "and the MACs of the collection it replaced are gone"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_recovery_reply_to_an_ask_from_an_older_connection_is_applied() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let proc = client.get_app_state_processor();
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            assert!(
+                proc.mark_recovery_requested_with_id(
+                    "regular_low",
+                    generation,
+                    "asked-before-reconnect"
+                )
+                .await
+            );
+            client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::Release);
+
+            let reply = regular_low_reply(8, "1@s.whatsapp.net", 0x5A);
+            deliver_together(&client, &[(&reply, "asked-before-reconnect")], 1, &[]).await;
+
+            let state = regular_low_state(&client).await;
+            assert_eq!(state.version, 8, "applied under the current connection");
+            assert_eq!(state.hash, [0x5A; 128]);
+            assert!(
+                !proc.has_recovery_request("regular_low").await,
+                "the ask it answered is spent"
+            );
+            assert!(
+                proc.mark_recovery_requested_with_id("regular_low", generation + 1, "next")
+                    .await,
+                "and does not suppress the next one"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_recovery_reply_behind_the_collection_is_discarded_and_releases_the_ask() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 10).await;
+            let proc = client.get_app_state_processor();
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            assert!(
+                proc.mark_recovery_requested_with_id("regular_low", generation, "newest-ask")
+                    .await
+            );
+
+            let reply = regular_low_reply(10, "1@s.whatsapp.net", 0x5A);
+            deliver_together(&client, &[(&reply, "an-older-ask")], 1, &[]).await;
+
+            let state = regular_low_state(&client).await;
+            assert_eq!(state.version, 10, "the stored version stands");
+            assert_eq!(state.hash, [0x11; 128], "and so does its ltHash");
+            assert_eq!(
+                regular_low_mac(&client, OLD_INDEX_MAC).await,
+                Some(vec![0x22; 32]),
+                "and its MACs"
+            );
+            assert_eq!(
+                regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
+                None
+            );
+            assert!(
+                !proc.has_recovery_request("regular_low").await,
+                "an answer found behind still settles the outstanding ask"
+            );
+        }
+
+        #[tokio::test]
+        async fn recovery_replies_arriving_together_apply_one_after_the_other() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let first = regular_low_reply(8, "1@s.whatsapp.net", 0x5A);
+            let second = regular_low_reply(8, "2@s.whatsapp.net", 0x6B);
+            deliver_together(
+                &client,
+                &[(&first, "first"), (&second, "second")],
+                1,
+                &["second"],
+            )
+            .await;
+
+            let state = regular_low_state(&client).await;
+            assert_eq!(state.version, 8);
+            assert_eq!(
+                state.hash, [0x5A; 128],
+                "the first reply's collection stands"
+            );
+            assert_eq!(
+                regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
+                Some(vec![0x5A; 32])
+            );
+            assert_eq!(
+                regular_low_mac(&client, &mute_index_mac("2@s.whatsapp.net")).await,
+                None,
+                "the second, at the same version, was discarded as stale"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_burst_of_unrequested_recoveries_ends_at_the_newest_version() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let first = regular_low_reply(8, "1@s.whatsapp.net", 0x5A);
+            let second = regular_low_reply(8, "2@s.whatsapp.net", 0x6B);
+            let newest = regular_low_reply(9, "3@s.whatsapp.net", 0x7C);
+            deliver_together(
+                &client,
+                &[(&first, "first"), (&second, "second"), (&newest, "third")],
+                1,
+                &["second", "third"],
+            )
+            .await;
+
+            let state = regular_low_state(&client).await;
+            assert_eq!(state.version, 9, "every reply is applied in turn");
+            assert_eq!(state.hash, [0x7C; 128]);
+            assert_eq!(
+                regular_low_mac(&client, &mute_index_mac("3@s.whatsapp.net")).await,
+                Some(vec![0x7C; 32])
+            );
+            assert_eq!(queued_unrequested_recoveries(&client), (Vec::new(), 0));
+
+            let later = regular_low_reply(10, "4@s.whatsapp.net", 0x8D);
+            deliver_together(&client, &[(&later, "after-the-burst")], 1, &[]).await;
+            assert_eq!(
+                regular_low_state(&client).await.version,
+                10,
+                "a drained queue starts a drainer for the next reply"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_burst_whose_newest_version_arrives_first_ends_at_it() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let newest = regular_low_reply(9, "1@s.whatsapp.net", 0x7C);
+            let older = regular_low_reply(8, "2@s.whatsapp.net", 0x5A);
+            deliver_together(
+                &client,
+                &[(&newest, "first"), (&older, "second")],
+                1,
+                &["second"],
+            )
+            .await;
+
+            let state = regular_low_state(&client).await;
+            assert_eq!(
+                state.version, 9,
+                "the older reply applied after it is discarded as stale"
+            );
+            assert_eq!(state.hash, [0x7C; 128]);
+            assert_eq!(
+                regular_low_mac(&client, &mute_index_mac("2@s.whatsapp.net")).await,
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn unrequested_recoveries_for_different_collections_are_all_applied() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            seed_collection(&client, "regular", 1).await;
+            let low = regular_low_reply(8, "1@s.whatsapp.net", 0x5A);
+            let regular = recovery_reply("regular", 3, "2@s.whatsapp.net", 0x6B);
+            let newer_low = regular_low_reply(9, "3@s.whatsapp.net", 0x7C);
+            deliver_together(
+                &client,
+                &[
+                    (&low, "regular-low-v8"),
+                    (&regular, "regular-v3"),
+                    (&newer_low, "regular-low-v9"),
+                ],
+                1,
+                &["regular-v3", "regular-low-v9"],
+            )
+            .await;
+
+            let low_state = regular_low_state(&client).await;
+            assert_eq!(low_state.version, 9);
+            assert_eq!(low_state.hash, [0x7C; 128]);
+            let regular_state = collection_state(&client, "regular").await;
+            assert_eq!(
+                regular_state.version, 3,
+                "a later reply for another collection does not cost this one its recovery"
+            );
+            assert_eq!(regular_state.hash, [0x6B; 128]);
+        }
+
+        /// Whether a sync holds a collection no recovery here touches: the
+        /// reservation `process_app_state_sync_task` keeps while its request is
+        /// out, which the fixture's transport never answers.
+        fn recoverable_collection_reserved(client: &Arc<Client>) -> bool {
+            [
+                wacore::appstate::patch_decode::WAPatchName::RegularHigh,
+                wacore::appstate::patch_decode::WAPatchName::CriticalUnblockLow,
+            ]
+            .into_iter()
+            .any(|name| client.app_state_syncing.is_held(name))
+        }
+
+        /// The convergence sync waits for a usable connection rather than
+        /// giving up without one: nothing is reserved while the fixture is
+        /// unauthenticated, past the scheduler's first backoff, and the sync
+        /// runs once it authenticates.
+        async fn assert_converges_once_connected(client: &Arc<Client>) {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            assert!(
+                !recoverable_collection_reserved(client),
+                "nothing is synced without a connection"
+            );
+            authenticate_recovery_fixture(client);
+            crate::test_utils::poll_until("the recoverable collections to be synced again", || {
+                recoverable_collection_reserved(client)
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn an_unrequested_recovery_past_the_queue_bound_is_refused_before_it_is_copied_and_the_collections_are_synced_again()
+         {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let running = regular_low_reply(8, "1@s.whatsapp.net", 0x5A);
+            let queued = regular_low_reply(9, "2@s.whatsapp.net", 0x6B);
+            // The largest reply the size check lets through, uncompressed: it
+            // fits the byte budget alone but not beside the one queued above.
+            let mut oversized = RecoveryResponse::default();
+            oversized.collection_snapshot =
+                Some(vec![0; wacore::history_sync::MAX_DECOMPRESSED as usize]);
+            oversized.is_compressed = Some(false);
+
+            let held = client.snapshot_recovery().lock.lock().await;
+            hand_over(
+                &client,
+                &[
+                    (&running, "running"),
+                    (&queued, "queued"),
+                    (&oversized, "refused"),
+                ],
+            )
+            .await;
+            let (ids, bytes) = queued_unrequested_recoveries(&client);
+            assert_eq!(ids, ["queued"], "the refused reply never reached the queue");
+            assert_eq!(
+                bytes,
+                queued.collection_snapshot.as_ref().unwrap().len() as u64,
+                "and holds none of its bytes"
+            );
+            assert!(
+                client
+                    .snapshot_recovery()
+                    .unrequested
+                    .lock()
+                    .unwrap()
+                    .overflowed
+            );
+            assert!(
+                !recoverable_collection_reserved(&client),
+                "nothing is synced while the queue is still draining"
+            );
+
+            drop(held);
+            wait_for_recoveries(&client).await;
+            assert_eq!(regular_low_state(&client).await.version, 9);
+            assert!(
+                !client
+                    .snapshot_recovery()
+                    .unrequested
+                    .lock()
+                    .unwrap()
+                    .overflowed
+            );
+            assert_converges_once_connected(&client).await;
+        }
+
+        #[tokio::test]
+        async fn a_drainer_that_ends_early_releases_the_queue_and_syncs_the_collections_again() {
+            let (client, _, _) = manual_retry_client().await;
+            let reply = |request_id: &str| super::super::QueuedRecoveryReply {
+                payload: vec![1; 16],
+                compressed: false,
+                request_id: request_id.into(),
+            };
+            {
+                let mut queue = client.snapshot_recovery().unrequested.lock().unwrap();
+                queue.running = true;
+                queue.queued.push_back(reply("stranded"));
+                queue.queued_bytes = 16;
+            }
+            // Dropped before its first poll: the earliest a drainer can end.
+            drop(Client::drain_unrequested_recoveries(
+                super::super::UnrequestedDrainer {
+                    client: Some(Arc::clone(&client)),
+                },
+                reply("in-flight"),
+            ));
+            {
+                let queue = client.snapshot_recovery().unrequested.lock().unwrap();
+                assert!(!queue.running, "a later reply starts a drainer of its own");
+                assert!(queue.queued.is_empty());
+                assert_eq!(queue.queued_bytes, 0);
+            }
+            assert_converges_once_connected(&client).await;
+        }
+
+        #[tokio::test]
+        async fn a_repeat_of_a_recovery_reply_being_handled_costs_no_decode() {
+            let (client, _, _) = manual_retry_client().await;
+            seed_regular_low(&client, 5).await;
+            let proc = client.get_app_state_processor();
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            assert!(
+                proc.mark_recovery_requested_with_id("regular_low", generation, "asked")
+                    .await
+            );
+
+            let reply = regular_low_reply(8, "1@s.whatsapp.net", 0x5A);
+            deliver_together(&client, &[(&reply, "asked"), (&reply, "asked")], 1, &[]).await;
+
+            assert_eq!(regular_low_state(&client).await.version, 8);
+            assert!(!proc.has_recovery_request("regular_low").await);
+        }
+
+        #[tokio::test]
+        async fn recovery_send_retries_on_reconnect_without_using_old_marker() {
+            let (client, old_transport, _) = manual_retry_client().await;
+            authenticate_recovery_fixture(&client);
+            let peer: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
+            let mutex = client
+                .session_lock_for(peer.to_protocol_address().as_str())
+                .await;
+            let held = mutex.lock().await;
+            let proc = client.get_app_state_processor();
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            let sender = Arc::clone(&client);
+            let job =
+                tokio::spawn(
+                    async move { sender.request_syncd_snapshot_recovery("regular_low").await },
+                );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !proc.has_recovery_request("regular_low").await {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+            install_socket(&client, replacement.clone());
+            client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::Release);
+            authenticate_recovery_fixture(&client);
+            drop(held);
+            let id = tokio::time::timeout(std::time::Duration::from_secs(5), job)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(
+                old_transport.sent().is_empty(),
+                "retired send must not hit the old socket"
+            );
+            assert_eq!(
+                replacement.sent().len(),
+                1,
+                "only the freshly marked request goes out"
+            );
+            assert_eq!(
+                proc.take_recovery_request_with_generation_by_id(&id).await,
+                Some(("regular_low".to_string(), generation + 1))
+            );
         }
 
         #[tokio::test]
@@ -3008,8 +4552,8 @@ mod tests {
 
         #[tokio::test]
         async fn reviewed_obsolete_manual_replies_never_publish_old_content() {
-            use buffa::Message as _;
             use wacore::types::events::ChannelEventHandler;
+            use waproto::protobuf::Message as _;
             let (client, _, info) = manual_retry_client().await;
             let key = ChatMessageId::new(info.source.chat.clone(), info.id.clone());
             let mut alias_info = (*info).clone();
@@ -3105,10 +4649,13 @@ mod tests {
             }
             #[async_trait::async_trait]
             impl crate::transport::Transport for GatedFailure {
-                async fn send(&self, _: bytes::Bytes) -> anyhow::Result<()> {
+                async fn send(
+                    &self,
+                    _: bytes::Bytes,
+                ) -> Result<(), crate::transport::TransportError> {
                     self.entered.send(()).await.unwrap();
                     self.release.recv().await.unwrap();
-                    anyhow::bail!("synthetic send failure")
+                    return Err("synthetic send failure".into());
                 }
                 async fn disconnect(&self) {}
             }
@@ -3207,7 +4754,7 @@ mod tests {
 
         #[tokio::test]
         async fn manual_pdo_can_ask_again_after_a_contentless_response() {
-            use buffa::Message as _;
+            use waproto::protobuf::Message as _;
             let (client, transport, info) = manual_retry_client().await;
             let first = client
                 .retry_pdo_placeholder_resend_request(&info)
@@ -3431,9 +4978,9 @@ mod tests {
 
         #[tokio::test]
         async fn cancelled_pdo_ownership_preserves_automatic_recovery_and_allows_retry() {
-            use buffa::Message as _;
             use std::time::Duration;
             use wacore::types::{events::ChannelEventHandler, message::SenderMessageId};
+            use waproto::protobuf::Message as _;
             for after_publication in [false, true] {
                 let (client, transport, info) = manual_retry_client().await;
                 let key = ChatMessageId::new(info.source.chat.clone(), info.id.clone());
@@ -3649,8 +5196,8 @@ mod tests {
 
         #[tokio::test]
         async fn a_late_pdo_reply_preserves_the_new_attempt_until_its_matching_reply() {
-            use buffa::Message as _;
             use wacore::types::events::ChannelEventHandler;
+            use waproto::protobuf::Message as _;
             let (client, transport, info) = manual_retry_client().await;
             let key = ChatMessageId::new(info.source.chat.clone(), info.id.clone());
             let first = client
@@ -3717,9 +5264,9 @@ mod tests {
 
         #[tokio::test]
         async fn active_automatic_pdo_rejects_mismatched_ids_and_accepts_matching_or_legacy_ids() {
-            use buffa::Message as _;
             use wacore::types::events::ChannelEventHandler;
             use wacore::types::message::AddressingMode;
+            use waproto::protobuf::Message as _;
             for legacy_id in [false, true] {
                 let (client, transport, info) = manual_retry_client().await;
                 let key = ChatMessageId::new(info.source.chat.clone(), info.id.clone());
@@ -4022,8 +5569,8 @@ mod tests {
     /// re-asking on the next redelivery cannot produce content either.
     #[tokio::test]
     async fn pdo_missing_content_response_clears_pending_but_keeps_memo() {
-        use buffa::Message as _;
         use wacore::types::message::ChatMessageId;
+        use waproto::protobuf::Message as _;
 
         let client = setup_reconstruct_client().await;
         let chat = "5511999998888@s.whatsapp.net";
@@ -4075,7 +5622,7 @@ mod tests {
 
         let web_msg = {
             let mut proto_ = waproto::whatsapp::WebMessageInfo::default();
-            proto_.key = buffa::MessageField::some({
+            proto_.key = waproto::protobuf::MessageField::some({
                 let mut proto_ = waproto::whatsapp::MessageKey::default();
                 proto_.remote_jid = Some(chat.to_owned());
                 proto_.from_me = Some(false);
@@ -4103,5 +5650,194 @@ mod tests {
             client.pdo_requested.get(&gate_key).await.is_some(),
             "memo must survive a content-less response"
         );
+    }
+}
+
+/// Decode the complete bounded recovery before allowing any state changes.
+fn decode_snapshot_recovery(
+    payload: &[u8],
+    compressed: bool,
+) -> Result<wa::SyncdSnapshotRecovery, String> {
+    let bytes = if compressed {
+        match inflate_zlib(payload) {
+            Ok(plain) => std::borrow::Cow::Owned(plain),
+            Err(zlib) => match inflate_gzip(payload) {
+                Some(plain) => std::borrow::Cow::Owned(plain),
+                None => return Err(format!("{zlib}; not a complete gzip stream either")),
+            },
+        }
+    } else {
+        std::borrow::Cow::Borrowed(payload)
+    };
+    waproto::codec::syncd_snapshot_recovery_decode(&bytes)
+        .map_err(|e| format!("failed to decode: {e}"))
+}
+/// Inflates a zlib stream, refusing one that is cut short or followed by more
+/// bytes.
+fn inflate_zlib(payload: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = wacore_binary::zlib_pool::InflateReader::new(
+        payload,
+        wacore::history_sync::MAX_DECOMPRESSED,
+    );
+    let mut plain = Vec::new();
+    loop {
+        match reader.ensure(1) {
+            Ok(true) => {}
+            // `ensure(1)` answers false only with nothing left.
+            Ok(false) => break,
+            Err(e) => return Err(format!("failed to decompress: {e}")),
+        }
+        let taken = {
+            let chunk = reader.available();
+            plain.extend_from_slice(chunk);
+            chunk.len()
+        };
+        if taken == 0 {
+            break;
+        }
+        reader.consume(taken);
+    }
+    // Running out is not ending. A payload cut short after a
+    // parseable prefix would otherwise be applied as the whole
+    // collection, and a short collection cannot be told from a
+    // real one -- nothing here knows how many records to expect.
+    if !reader.stream_ended() {
+        return Err("is a truncated compressed stream".to_string());
+    }
+    // And ending is not all of it. A complete stream followed by
+    // a second member or by trailing bytes leaves the reader
+    // done with input to spare, and taking the first member for
+    // the collection is the same silent short read the check
+    // above refuses -- reached from the other direction.
+    let (read, whole) = reader.compressed_progress();
+    if read != whole {
+        return Err(format!(
+            "carries {} byte(s) after its compressed stream",
+            whole - read
+        ));
+    }
+    Ok(plain)
+}
+
+/// The primary's reply flagged compressed but sent as gzip (`1f 8b 08 00`),
+/// not zlib. Bounded like the zlib path, and whole or nothing like it too.
+fn inflate_gzip(payload: &[u8]) -> Option<Vec<u8>> {
+    inflate_gzip_bounded(payload, wacore::history_sync::MAX_DECOMPRESSED)
+}
+
+fn inflate_gzip_bounded(payload: &[u8], max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = flate2::bufread::GzDecoder::new(payload);
+    let mut plain = Vec::new();
+    (&mut decoder).take(max + 1).read_to_end(&mut plain).ok()?;
+    if plain.is_empty() || plain.len() as u64 > max {
+        return None;
+    }
+    // The reader stops after the first member, so a stream that ends before
+    // the payload does would hand a parseable prefix over as the whole
+    // collection. It reads from the slice itself, and what it leaves of it has
+    // to be nothing.
+    if !decoder.into_inner().is_empty() {
+        return None;
+    }
+    info!(
+        "Snapshot recovery payload is gzip, not zlib (header {:02x?})",
+        &payload[..payload.len().min(4)]
+    );
+    Some(plain)
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Synthetic protobuf fixtures, as permitted by clippy.toml.
+mod inflate_gzip_tests {
+    use super::inflate_gzip;
+    use std::io::Write;
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn recovery() -> super::wa::SyncdSnapshotRecovery {
+        let mut recovery = super::wa::SyncdSnapshotRecovery::default();
+        recovery.collection_name = Some("regular_low".to_string());
+        let mut version = super::wa::SyncdVersion::default();
+        version.version = Some(7);
+        recovery.version = waproto::protobuf::MessageField::some(version);
+        recovery
+    }
+
+    #[test]
+    fn decodes_compressed_recovery_as_gzip_and_zlib() {
+        use waproto::protobuf::Message;
+        let expected = recovery();
+        let raw = expected.encode_to_vec();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        for payload in [gzip(&raw), z.finish().unwrap()] {
+            let decoded = super::decode_snapshot_recovery(&payload, true).unwrap();
+            assert_eq!(decoded, expected);
+        }
+        assert_eq!(
+            super::decode_snapshot_recovery(&raw, false).unwrap(),
+            expected
+        );
+        assert!(super::decode_snapshot_recovery(&gzip(&raw), false).is_err());
+    }
+
+    #[test]
+    fn decoder_rejects_incomplete_or_appended_recoveries() {
+        use waproto::protobuf::Message;
+        let raw = recovery().encode_to_vec();
+        let payload = gzip(&raw);
+        assert!(super::decode_snapshot_recovery(&payload[..payload.len() - 4], true).is_err());
+        let mut members = payload.clone();
+        members.extend(gzip(&raw));
+        assert!(super::decode_snapshot_recovery(&members, true).is_err());
+        let mut corrupt = payload;
+        let n = corrupt.len();
+        corrupt[n - 8] ^= 1;
+        assert!(super::decode_snapshot_recovery(&corrupt, true).is_err());
+        assert!(super::decode_snapshot_recovery(&gzip(&[255]), true).is_err());
+    }
+
+    #[test]
+    fn inflates_a_whole_gzip_stream() {
+        assert_eq!(
+            inflate_gzip(&gzip(b"records")).as_deref(),
+            Some(&b"records"[..])
+        );
+    }
+
+    #[test]
+    fn gzip_limit_accepts_the_boundary_and_rejects_one_byte_more() {
+        assert_eq!(
+            super::inflate_gzip_bounded(&gzip(b"12345678"), 8),
+            Some(b"12345678".to_vec())
+        );
+        assert_eq!(super::inflate_gzip_bounded(&gzip(b"123456789"), 8), None);
+    }
+
+    #[test]
+    fn refuses_a_second_member() {
+        let mut payload = gzip(b"first half");
+        payload.extend(gzip(b"second half"));
+        assert_eq!(inflate_gzip(&payload), None);
+    }
+
+    #[test]
+    fn refuses_trailing_bytes() {
+        let mut payload = gzip(b"records");
+        payload.push(0);
+        assert_eq!(inflate_gzip(&payload), None);
+    }
+
+    #[test]
+    fn refuses_a_truncated_stream() {
+        let data: Vec<u8> = (0..4096u32).flat_map(|i| i.to_le_bytes()).collect();
+        let payload = gzip(&data);
+        assert_eq!(inflate_gzip(&payload[..payload.len() - 4]), None);
+        assert_eq!(inflate_gzip(&payload[..payload.len() / 2]), None);
     }
 }

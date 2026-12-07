@@ -53,7 +53,24 @@ use waproto::whatsapp as wa;
 ///
 /// `event_full_sync` is public event provenance (lands on
 /// `CallLogSync::from_full_sync`), never a logging level.
+#[cfg(test)]
 pub(crate) fn dispatch_call_log_mutation_outcome(
+    event_bus: &wacore::types::events::CoreEventBus,
+    m: &mut Mutation,
+    event_full_sync: bool,
+    is_own_jid: impl FnOnce(&Jid) -> bool,
+) -> AppStateDispatchOutcome {
+    dispatch_call_log_mutation_outcome_with_clock(
+        wacore::time::now_utc,
+        event_bus,
+        m,
+        event_full_sync,
+        is_own_jid,
+    )
+}
+
+pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
+    now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
@@ -90,7 +107,7 @@ pub(crate) fn dispatch_call_log_mutation_outcome(
         .as_ref()
         .and_then(|v| v.timestamp)
         .unwrap_or(0);
-    let timestamp = wacore::time::from_millis_or_now(ts);
+    let timestamp = wacore::time::from_millis(ts).unwrap_or_else(now);
 
     let Some(record) = m
         .action_value
@@ -141,15 +158,14 @@ fn parse_call_creator_jid(index: &[String]) -> Option<Jid> {
 /// `["call_log", callCreatorJid, callId, fromMe ? "1" : "0"]`. The registry
 /// declares only the literal, so [`Client::send_app_state_action`] would put
 /// every call on the same index.
-fn call_log_index(call_creator: &Jid, call_id: &str, from_me: bool) -> anyhow::Result<Vec<u8>> {
+fn call_log_index(
+    call_creator: &Jid,
+    call_id: &str,
+    from_me: bool,
+) -> Result<Vec<u8>, serde_json::Error> {
     let creator = call_creator.to_string();
     let direction = if from_me { "1" } else { "0" };
-    Ok(serde_json::to_vec(&[
-        schemas::CALL_LOG.name,
-        creator.as_str(),
-        call_id,
-        direction,
-    ])?)
+    serde_json::to_vec(&[schemas::CALL_LOG.name, creator.as_str(), call_id, direction])
 }
 
 impl crate::client::Client {
@@ -173,12 +189,13 @@ impl crate::client::Client {
                 "call log needs a call id".into(),
             ));
         }
-        let index = call_log_index(call_creator, call_id, from_me)?;
+        let index = call_log_index(call_creator, call_id, from_me)
+            .map_err(|error| crate::AppStateError::Internal(Box::new(error)))?;
         let mut value = wa::SyncActionValue::default();
         value.timestamp = Some(wacore::time::now_millis());
-        value.call_log_action = buffa::MessageField::some({
+        value.call_log_action = waproto::protobuf::MessageField::some({
             let mut action = wa::sync_action_value::CallLogAction::default();
-            action.call_log_record = buffa::MessageField::some(record);
+            action.call_log_record = waproto::protobuf::MessageField::some(record);
             action
         });
         self.send_app_state_mutation(
@@ -257,7 +274,7 @@ mod tests {
             action_value: Some({
                 let mut proto = wa::SyncActionValue::default();
                 proto.timestamp = Some(1_700_000_000_000);
-                proto.call_log_action = buffa::MessageField::some({
+                proto.call_log_action = waproto::protobuf::MessageField::some({
                     let mut proto = wa::sync_action_value::CallLogAction::default();
                     proto.call_log_record = record.into();
                     proto
@@ -315,7 +332,7 @@ mod tests {
         };
         assert_eq!(update.call_creator_jid.to_string(), OWN_PN);
         assert_eq!(update.call_id, "call-42");
-        assert_eq!(update.timestamp.timestamp_millis(), 1_700_000_000_000);
+        assert_eq!(update.timestamp.as_millis(), 1_700_000_000_000);
     }
 
     /// The regression: a call this account placed reads as `from_me`.

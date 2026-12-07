@@ -10,7 +10,6 @@ use std::sync::Arc;
 use wacore::appstate::patch_decode::WAPatchName;
 use wacore::iq::dirty::{DirtyBit, DirtyType};
 use wacore::stanza::ib::InfoBulletinType;
-use wacore::stanza::wire_tags::StanzaTag;
 use wacore::store::commands::DeviceCommand;
 use wacore::store::device::{ClientExpirationUpdate, ServerClientExpiration};
 
@@ -27,10 +26,6 @@ pub(crate) struct IbHandler;
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl StanzaHandler for IbHandler {
-    fn tag(&self) -> &'static str {
-        StanzaTag::InfoBanner.as_str()
-    }
-
     async fn handle(
         &self,
         client: Arc<Client>,
@@ -381,7 +376,7 @@ async fn handle_client_expiration(client: &Arc<Client>, child: &wacore_binary::N
     let decision = ServerClientExpiration::decide(
         snapshot.server_client_expiration.as_ref(),
         t,
-        wacore::time::now_secs() as i64,
+        client.runtime.wall_time_secs(),
         version,
     );
 

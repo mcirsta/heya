@@ -8,7 +8,6 @@ mod tests {
     use super::*;
     use async_lock::Mutex;
     use async_trait::async_trait;
-    use buffa::Message;
     use std::collections::HashMap;
     use std::sync::Arc;
     use wacore::appstate::WAPATCH_INTEGRITY;
@@ -25,6 +24,7 @@ mod tests {
         AppStateSyncKey, AppSyncStore, DeviceListRecord, DeviceStore, LidPnMappingEntry,
         MsgSecretStore, ProtocolStore, SignalStore,
     };
+    use waproto::protobuf::Message;
     use waproto::whatsapp as wa;
 
     type MockMacMap = Arc<Mutex<HashMap<(String, Vec<u8>), Vec<u8>>>>;
@@ -51,6 +51,15 @@ mod tests {
         status_privacy: Arc<Mutex<Option<wa::sync_action_value::StatusPrivacyAction>>>,
         status_privacy_versions: Arc<Mutex<Vec<Option<u64>>>>,
         fail_status_privacy: Arc<Mutex<bool>>,
+        fail_lid_mappings: Arc<Mutex<bool>>,
+        lid_mapping_versions: Arc<Mutex<Vec<Option<u64>>>>,
+        commit_gate: Arc<std::sync::Mutex<Option<Arc<CommitGate>>>>,
+    }
+
+    struct CommitGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+        fail: bool,
     }
 
     // Implement SignalStore - Signal protocol cryptographic operations
@@ -194,6 +203,16 @@ mod tests {
             removed_index_macs: &[Vec<u8>],
             added: &[AppStateMutationMAC],
         ) -> StoreResult<()> {
+            let gate = self.commit_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.acquire().await.unwrap().forget();
+                if gate.fail {
+                    return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                        "injected patch commit failure",
+                    )));
+                }
+            }
             // Acquire both locks before any mutation; cancellation while acquiring
             // the second one still leaves the previous cursor and MACs intact.
             let mut versions = self.versions.lock().await;
@@ -216,6 +235,29 @@ mod tests {
                 )));
             }
             self.macs.lock().await.retain(|(n, _), _| n != name);
+            Ok(())
+        }
+        async fn commit_snapshot_with_labels(
+            &self,
+            name: &str,
+            state: HashState,
+            mutation_macs: &[AppStateMutationMAC],
+            _label_commit: Option<wacore::types::labels::LabelCommit<'_>>,
+        ) -> StoreResult<()> {
+            if *self.fail_clear_macs.lock().await {
+                return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                    "injected clear_mutation_macs failure",
+                )));
+            }
+            let mut versions = self.versions.lock().await;
+            let mut macs = self.macs.lock().await;
+            macs.retain(|(n, _), _| n != name);
+            for m in mutation_macs {
+                macs.insert((name.to_string(), m.index_mac.clone()), m.value_mac.clone());
+            }
+            versions.insert(name.to_string(), state);
+            self.set_version_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
         async fn get_latest_sync_key_id(&self) -> StoreResult<Option<Vec<u8>>> {
@@ -242,17 +284,30 @@ mod tests {
         async fn delete_sender_key_device_rows(&self, _: &[&str]) -> StoreResult<()> {
             Ok(())
         }
-        async fn get_lid_mapping(&self, _: &str) -> StoreResult<Option<LidPnMappingEntry>> {
-            Ok(None)
+        async fn get_lid_mapping(&self, lid: &str) -> StoreResult<Option<LidPnMappingEntry>> {
+            self.token_store.get_lid_mapping(lid).await
         }
-        async fn get_pn_mapping(&self, _: &str) -> StoreResult<Option<LidPnMappingEntry>> {
-            Ok(None)
+        async fn get_pn_mapping(&self, pn: &str) -> StoreResult<Option<LidPnMappingEntry>> {
+            self.token_store.get_pn_mapping(pn).await
         }
-        async fn put_lid_mapping(&self, _: &LidPnMappingEntry) -> StoreResult<()> {
-            Ok(())
+        async fn put_lid_mapping(&self, mapping: &LidPnMappingEntry) -> StoreResult<()> {
+            self.put_lid_mappings(std::slice::from_ref(mapping)).await
+        }
+        async fn put_lid_mappings(&self, mappings: &[LidPnMappingEntry]) -> StoreResult<()> {
+            let version = self
+                .get_version(WAPatchName::Regular.as_str())
+                .await?
+                .map(|s| s.version);
+            self.lid_mapping_versions.lock().await.push(version);
+            if *self.fail_lid_mappings.lock().await {
+                return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                    "injected LID mapping failure",
+                )));
+            }
+            self.token_store.put_lid_mappings(mappings).await
         }
         async fn get_all_lid_mappings(&self) -> StoreResult<Vec<LidPnMappingEntry>> {
-            Ok(vec![])
+            self.token_store.get_all_lid_mappings().await
         }
         async fn save_base_key(&self, _: &str, _: &str, _: &[u8]) -> StoreResult<()> {
             Ok(())
@@ -418,19 +473,19 @@ mod tests {
         {
             let mut proto = wa::SyncdMutation::default();
             proto.operation = Some(op.into());
-            proto.record = buffa::MessageField::some({
+            proto.record = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdRecord::default();
-                proto.index = buffa::MessageField::some({
+                proto.index = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdIndex::default();
                     proto.blob = Some(index_mac.to_vec());
                     proto
                 });
-                proto.value = buffa::MessageField::some({
+                proto.value = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdValue::default();
                     proto.blob = Some(value_blob);
                     proto
                 });
-                proto.key_id = buffa::MessageField::some({
+                proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
                     proto.id = Some(key_id_bytes.to_vec());
                     proto
@@ -444,7 +499,7 @@ mod tests {
     fn status_privacy_action() -> wa::sync_action_value::StatusPrivacyAction {
         {
             let mut proto = wa::sync_action_value::StatusPrivacyAction::default();
-            proto.mode = Some(buffa::EnumValue::Unknown(99));
+            proto.mode = Some(waproto::protobuf::EnumValue::Unknown(99));
             proto.user_jid = vec!["120363000000000042@lid".into()];
             proto.custom_lists = vec![{
                 let mut proto = wa::sync_action_value::status_privacy_action::CustomList::default();
@@ -503,9 +558,9 @@ mod tests {
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
             proto.index = Some(br#"["status_privacy"]"#.to_vec());
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
-                proto.status_privacy = buffa::MessageField::some(action.clone());
+                proto.status_privacy = waproto::protobuf::MessageField::some(action.clone());
                 proto
             });
             proto
@@ -524,21 +579,24 @@ mod tests {
                 name: WAPatchName::Regular,
                 has_more_patches: false,
                 patches: Vec::new(),
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = buffa::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(version);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(version);
+                            proto
+                        });
+                        proto.records = vec![mutation.record.expect("status record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![mutation.record.expect("status record")];
-                    proto.key_id = buffa::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -549,12 +607,12 @@ mod tests {
                 patches: vec![{
                     let mut proto = wa::SyncdPatch::default();
                     proto.mutations = vec![mutation];
-                    proto.version = buffa::MessageField::some({
+                    proto.version = waproto::protobuf::MessageField::some({
                         let mut proto = wa::SyncdVersion::default();
                         proto.version = Some(version);
                         proto
                     });
-                    proto.key_id = buffa::MessageField::some({
+                    proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
                         proto.id = Some(key_id);
                         proto
@@ -567,6 +625,193 @@ mod tests {
             }
         };
         (backend, processor, list, action)
+    }
+
+    async fn pn_for_lid_chat_patch_scenario(
+        snapshot: bool,
+        install_persistence: bool,
+    ) -> (
+        Arc<MockBackend>,
+        AppStateProcessor,
+        PatchList,
+        wa::SyncActionValue,
+    ) {
+        let backend = Arc::new(MockBackend::default());
+        let processor =
+            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
+        let processor = if install_persistence {
+            processor.with_mutation_persistence(backend.clone())
+        } else {
+            processor
+        };
+        let key_id = b"pn_for_lid_chat_key".to_vec();
+        let master_key = [21u8; 32];
+        let keys = expand_app_state_keys(&master_key);
+        backend
+            .set_sync_key(
+                &key_id,
+                AppStateSyncKey {
+                    key_data: master_key.to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if snapshot {
+            backend
+                .set_version(
+                    WAPatchName::Regular.as_str(),
+                    HashState {
+                        version: 1,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut action = wa::SyncActionValue::default();
+        action.pn_for_lid_chat_action.get_or_insert_default().pn_jid =
+            Some("12025550111@s.whatsapp.net".into());
+        let plaintext = {
+            let mut proto = wa::SyncActionData::default();
+            proto.index = Some(br#"["pnForLidChat","100000001@lid"]"#.to_vec());
+            proto.value = waproto::protobuf::MessageField::some(action.clone());
+            proto
+        }
+        .encode_to_vec();
+        let mutation = create_encrypted_mutation(
+            wa::syncd_mutation::SyncdOperation::Set,
+            &[0x31; 32],
+            &plaintext,
+            &keys,
+            &key_id,
+        );
+        let version = if snapshot { 2 } else { 1 };
+        let list = if snapshot {
+            PatchList {
+                name: WAPatchName::Regular,
+                has_more_patches: false,
+                patches: Vec::new(),
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(version);
+                            proto
+                        });
+                        proto.records = vec![mutation.record.expect("status record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
+                        proto
+                    }
+                    .into(),
+                ),
+                snapshot_ref: None,
+                error: None,
+            }
+        } else {
+            PatchList {
+                name: WAPatchName::Regular,
+                has_more_patches: false,
+                patches: vec![{
+                    let mut proto = wa::SyncdPatch::default();
+                    proto.mutations = vec![mutation];
+                    proto.version = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::SyncdVersion::default();
+                        proto.version = Some(version);
+                        proto
+                    });
+                    proto.key_id = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::KeyId::default();
+                        proto.id = Some(key_id);
+                        proto
+                    });
+                    proto
+                }],
+                snapshot: None,
+                snapshot_ref: None,
+                error: None,
+            }
+        };
+        (backend, processor, list, action)
+    }
+
+    #[tokio::test]
+    async fn public_processor_learns_pn_for_lid_before_advancing_the_cursor() {
+        for snapshot in [false, true] {
+            let (backend, _, list, _) = pn_for_lid_chat_patch_scenario(snapshot, false).await;
+            let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+            let (_, state, _) = client
+                .get_app_state_processor()
+                .process_patch_list(list, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                backend.lid_mapping_versions.lock().await.as_slice(),
+                &[if snapshot { Some(1) } else { None }]
+            );
+            assert_eq!(
+                backend
+                    .get_version("regular")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                state.version
+            );
+            client.lid_pn_cache.clear().await;
+            let mapping = client
+                .get_lid_pn_entry(&wacore_binary::Jid::lid("100000001"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mapping.phone_number.as_ref(), "12025550111");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_processor_retries_pn_for_lid_after_a_durable_write_failure() {
+        for snapshot in [false, true] {
+            let (backend, _, list, _) = pn_for_lid_chat_patch_scenario(snapshot, false).await;
+            let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+            *backend.fail_lid_mappings.lock().await = true;
+            let processor = client.get_app_state_processor();
+            assert!(
+                processor
+                    .process_patch_list(list.clone(), false)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                backend
+                    .get_version("regular")
+                    .await
+                    .unwrap()
+                    .map(|s| s.version),
+                if snapshot { Some(1) } else { None }
+            );
+            assert!(
+                backend
+                    .get_lid_mapping("100000001")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            *backend.fail_lid_mappings.lock().await = false;
+            processor.process_patch_list(list, false).await.unwrap();
+            client.lid_pn_cache.clear().await;
+            let mapping = client
+                .get_lid_pn_entry(&wacore_binary::Jid::lid("100000001"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mapping.phone_number.as_ref(), "12025550111");
+        }
     }
 
     #[tokio::test]
@@ -618,9 +863,9 @@ mod tests {
         let nct_plaintext = {
             let mut proto = wa::SyncActionData::default();
             proto.index = Some(br#"["nct_salt_sync"]"#.to_vec());
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
-                proto.nct_salt_sync_action = buffa::MessageField::some({
+                proto.nct_salt_sync_action = waproto::protobuf::MessageField::some({
                     let mut proto = wa::sync_action_value::NctSaltSyncAction::default();
                     proto.salt = Some(vec![1, 2, 3]);
                     proto
@@ -640,9 +885,10 @@ mod tests {
         let status_plaintext = {
             let mut proto = wa::SyncActionData::default();
             proto.index = Some(br#"["status_privacy"]"#.to_vec());
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
-                proto.status_privacy = buffa::MessageField::some(status_privacy_action());
+                proto.status_privacy =
+                    waproto::protobuf::MessageField::some(status_privacy_action());
                 proto
             });
             proto
@@ -658,12 +904,12 @@ mod tests {
         let status_patch = {
             let mut proto = wa::SyncdPatch::default();
             proto.mutations = vec![status];
-            proto.version = buffa::MessageField::some({
+            proto.version = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdVersion::default();
                 proto.version = Some(2);
                 proto
             });
-            proto.key_id = buffa::MessageField::some({
+            proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(key_id.clone());
                 proto
@@ -675,21 +921,24 @@ mod tests {
                 name: WAPatchName::RegularHigh,
                 has_more_patches: false,
                 patches: vec![status_patch],
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = buffa::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(1);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(1);
+                            proto
+                        });
+                        proto.records = vec![nct.record.expect("nct snapshot record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![nct.record.expect("nct snapshot record")];
-                    proto.key_id = buffa::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -701,12 +950,12 @@ mod tests {
                     {
                         let mut proto = wa::SyncdPatch::default();
                         proto.mutations = vec![nct];
-                        proto.version = buffa::MessageField::some({
+                        proto.version = waproto::protobuf::MessageField::some({
                             let mut proto = wa::SyncdVersion::default();
                             proto.version = Some(1);
                             proto
                         });
-                        proto.key_id = buffa::MessageField::some({
+                        proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
                             proto.id = Some(key_id.clone());
                             proto
@@ -724,6 +973,72 @@ mod tests {
         (backend, processor, list)
     }
 
+    #[tokio::test]
+    async fn patch_publication_waits_for_the_real_backend_commit() {
+        for fail in [false, true] {
+            let (backend, processor, mut list) =
+                committed_before_status_privacy_scenario(false).await;
+            list.patches.truncate(1);
+            let gate = Arc::new(CommitGate {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+                fail,
+            });
+            *backend.commit_gate.lock().unwrap() = Some(gate.clone());
+            let task = tokio::spawn(async move { processor.process_patch_list(list, false).await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            assert!(!task.is_finished());
+            assert!(
+                backend
+                    .get_version(WAPatchName::RegularHigh.as_str())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(backend.macs.lock().await.is_empty());
+            gate.release.add_permits(1);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            if fail {
+                let error = result.expect_err("injected commit failure");
+                assert!(
+                    !matches!(
+                        error.kind(),
+                        wacore::appstate_sync::AppStateProcessingErrorKind::CommittedMutations(_)
+                    ),
+                    "an uncommitted patch must not publish mutations"
+                );
+                assert!(format!("{error:#}").contains("injected patch commit failure"));
+                assert!(
+                    backend
+                        .get_version(WAPatchName::RegularHigh.as_str())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(backend.macs.lock().await.is_empty());
+            } else {
+                let (mutations, state, _) = result.unwrap();
+                assert_eq!(mutations.len(), 1);
+                assert_eq!(state.version, 1);
+                assert_eq!(
+                    backend
+                        .get_version(WAPatchName::RegularHigh.as_str())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .version,
+                    state.version
+                );
+                assert_eq!(backend.macs.lock().await.len(), 1);
+            }
+        }
+    }
+
     async fn assert_nct_commit_survives_later_status_failure(snapshot_first: bool) {
         let (backend, processor, list) =
             committed_before_status_privacy_scenario(snapshot_first).await;
@@ -731,9 +1046,11 @@ mod tests {
             .process_patch_list(list, false)
             .await
             .expect_err("status persistence should fail");
-        let committed = error
-            .downcast::<wacore::appstate_sync::CommittedMutationsError>()
-            .expect("committed mutations should travel with the error");
+        let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedMutations(committed) =
+            error.into_kind()
+        else {
+            panic!("committed mutations should travel with the error");
+        };
         let (mutations, state, collection, source) = committed.into_parts();
         assert_eq!(collection, WAPatchName::RegularHigh);
         assert_eq!(state.version, 1);
@@ -755,8 +1072,14 @@ mod tests {
     async fn multi_collection_error_preserves_prior_results() {
         let (backend, processor, mut list) = committed_before_status_privacy_scenario(false).await;
         let mut status_patch = list.patches.pop().expect("status patch");
-        let nct_patch = list.patches.pop().expect("nct patch");
-        status_patch.version = buffa::MessageField::some({
+        let mut nct_patch = list.patches.pop().expect("nct patch");
+        // These collections pass through wire validation. Presence is required
+        // even while cryptographic MAC checking is disabled for this scenario.
+        for patch in [&mut nct_patch, &mut status_patch] {
+            patch.snapshot_mac = Some(Vec::new());
+            patch.patch_mac = Some(Vec::new());
+        }
+        status_patch.version = waproto::protobuf::MessageField::some({
             let mut proto = wa::SyncdVersion::default();
             proto.version = Some(1);
             proto
@@ -771,17 +1094,19 @@ mod tests {
             patches: vec![status_patch],
             ..list
         };
-        let download = |_ext: &wa::ExternalBlobReference| -> anyhow::Result<bytes::Bytes> {
-            Err(anyhow::anyhow!("unexpected external blob"))
+        let download = |_ext: &wa::ExternalBlobReference| -> Result<bytes::Bytes, wacore::appstate_sync::ExternalBlobError> {
+            Err(wacore::appstate_sync::ExternalBlobError::download(std::io::Error::other("unexpected external blob")))
         };
 
         let error = processor
             .process_patch_lists(vec![first, second], &download, false)
             .await
             .expect_err("second collection should fail status persistence");
-        let committed = error
-            .downcast::<wacore::appstate_sync::CommittedPatchListsError>()
-            .expect("prior collection results should travel with the error");
+        let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedPatchLists(committed) =
+            error.into_kind()
+        else {
+            panic!("prior collection results should travel with the error");
+        };
         let (results, source) = committed.into_parts();
         assert_eq!(results.len(), 1);
         let (mutations, state, applied) = &results[0];
@@ -909,7 +1234,7 @@ mod tests {
     ) -> wa::SyncdSnapshotRecovery {
         {
             let mut proto = wa::SyncdSnapshotRecovery::default();
-            proto.version = buffa::MessageField::some({
+            proto.version = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdVersion::default();
                 proto.version = Some(version);
                 proto
@@ -920,7 +1245,7 @@ mod tests {
                 .iter()
                 .map(|(index_json, value_mac)| {
                     let mut proto = wa::SyncdPlainTextRecord::default();
-                    proto.value = buffa::MessageField::some({
+                    proto.value = waproto::protobuf::MessageField::some({
                         let mut proto = wa::SyncActionData::default();
                         proto.index = Some(index_json.as_bytes().to_vec());
                         proto.version = Some(version as i32); // Carried, because it is the whole point: every consumer
@@ -928,9 +1253,9 @@ mod tests {
                         // that dropped it would pass a suite asserting only the
                         // index and the operation.
 
-                        proto.value = buffa::MessageField::some({
+                        proto.value = waproto::protobuf::MessageField::some({
                             let mut proto = wa::SyncActionValue::default();
-                            proto.mute_action = buffa::MessageField::some({
+                            proto.mute_action = waproto::protobuf::MessageField::some({
                                 let mut proto = wa::sync_action_value::MuteAction::default();
                                 proto.muted = Some(true);
                                 proto
@@ -985,8 +1310,8 @@ mod tests {
             .as_option_mut()
             .and_then(|data| data.value.as_option_mut())
             .expect("status recovery value");
-        value.mute_action = buffa::MessageField::none();
-        value.status_privacy = buffa::MessageField::some(action.clone());
+        value.mute_action = waproto::protobuf::MessageField::none();
+        value.status_privacy = waproto::protobuf::MessageField::some(action.clone());
 
         *backend.fail_status_privacy.lock().await = true;
         let processor =
@@ -1418,6 +1743,82 @@ mod tests {
         );
     }
 
+    /// The marker keeps the generation it was asked on, so a sender from an
+    /// older connection cannot replace the ask a newer one made.
+    #[tokio::test]
+    async fn a_recovery_request_remembers_the_generation_it_was_asked_on() {
+        let backend = Arc::new(MockBackend::default());
+        let processor =
+            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
+
+        assert!(
+            processor
+                .mark_recovery_requested_on_generation("regular_low", 7)
+                .await
+        );
+        processor
+            .note_recovery_request_id("regular_low", "req-7")
+            .await;
+        assert_eq!(
+            processor
+                .take_recovery_request_with_generation_by_id("req-7")
+                .await,
+            Some(("regular_low".to_string(), 7))
+        );
+        assert_eq!(
+            processor
+                .take_recovery_request_with_generation_by_id("req-7")
+                .await,
+            None,
+            "taken once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_generation_replaces_unanswered_and_claimed_recovery_requests() {
+        for claimed in [false, true] {
+            let processor = AppStateProcessor::new(
+                Arc::new(MockBackend::default()),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+            );
+            assert!(
+                processor
+                    .mark_recovery_requested_with_id("regular_low", 7, "old")
+                    .await
+            );
+            if claimed {
+                assert_eq!(
+                    processor
+                        .claim_recovery_request_with_generation_by_id("old")
+                        .await,
+                    Some(("regular_low".into(), 7))
+                );
+            }
+            assert!(
+                !processor
+                    .mark_recovery_requested_with_id("regular_low", 7, "duplicate")
+                    .await
+            );
+            assert!(
+                processor
+                    .mark_recovery_requested_with_id("regular_low", 8, "new")
+                    .await
+            );
+            assert!(
+                !processor
+                    .mark_recovery_requested_with_id("regular_low", 7, "stale-sender")
+                    .await
+            );
+            assert_eq!(processor.take_recovery_request_by_id("old").await, None);
+            assert_eq!(
+                processor
+                    .take_recovery_request_with_generation_by_id("new")
+                    .await,
+                Some(("regular_low".into(), 8))
+            );
+        }
+    }
+
     /// One reply per request, and none at all for a request nobody made.
     #[tokio::test]
     async fn a_recovery_request_is_taken_once() {
@@ -1431,11 +1832,15 @@ mod tests {
         );
 
         assert!(
-            processor.mark_recovery_requested("regular_low").await,
+            processor
+                .mark_recovery_requested_on_generation("regular_low", 0)
+                .await,
             "the first ask is a new one"
         );
         assert!(
-            !processor.mark_recovery_requested("regular_low").await,
+            !processor
+                .mark_recovery_requested_on_generation("regular_low", 0)
+                .await,
             "a second ask while one is outstanding is suppressed: the reply already coming answers it"
         );
         assert!(processor.take_recovery_request("regular_low").await);
@@ -1447,7 +1852,11 @@ mod tests {
         // And an answer is claimed, not merely recognised: a response repeating
         // its result, or a second copy of it, would otherwise each inflate and
         // decode a whole collection against the one ask.
-        assert!(processor.mark_recovery_requested("regular_low").await);
+        assert!(
+            processor
+                .mark_recovery_requested_on_generation("regular_low", 0)
+                .await
+        );
         processor
             .note_recovery_request_id("regular_low", "req-1")
             .await;
@@ -1465,6 +1874,91 @@ mod tests {
             processor.take_recovery_request_by_id("req-1").await,
             Some("regular_low".to_string()),
             "and the claim does not stop the answer from spending its request"
+        );
+    }
+
+    /// A reply nobody here is waiting for is told apart from a copy of one
+    /// already being handled: the first is decoded and applied if it moves the
+    /// collection forward, the second never costs a decode.
+    #[tokio::test]
+    async fn a_recovery_reply_is_claimed_unrequested_or_already_answering() {
+        use wacore::appstate_sync::RecoveryClaim;
+        let processor = AppStateProcessor::new(
+            Arc::new(MockBackend::default()),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("from-another-process").await,
+            RecoveryClaim::Unrequested
+        );
+        assert!(
+            processor
+                .mark_recovery_requested_with_id("regular_low", 3, "req")
+                .await
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("req").await,
+            RecoveryClaim::Claimed("regular_low".into())
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("req").await,
+            RecoveryClaim::AlreadyAnswering("regular_low".into())
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("from-another-process").await,
+            RecoveryClaim::Unrequested,
+            "a claimed ask is still not one an unrelated id answers"
+        );
+    }
+
+    /// An answer that reached the apply settles the collection's unanswered
+    /// ask whatever id it was made under, but leaves one another reply has
+    /// claimed to that reply.
+    #[tokio::test]
+    async fn ending_a_recovery_answer_releases_only_what_nothing_else_is_answering() {
+        let processor = AppStateProcessor::new(
+            Arc::new(MockBackend::default()),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        );
+        assert!(
+            processor
+                .mark_recovery_requested_with_id("regular_low", 3, "newest")
+                .await
+        );
+        assert!(
+            processor.end_recovery_answer("regular_low", None).await,
+            "an unrequested reply settles the unanswered ask under another id"
+        );
+        assert!(!processor.has_recovery_request("regular_low").await);
+
+        assert!(
+            processor
+                .mark_recovery_requested_with_id("regular_low", 3, "claimed")
+                .await
+        );
+        assert!(
+            processor
+                .claim_recovery_request_by_id("claimed")
+                .await
+                .is_some()
+        );
+        assert!(
+            !processor
+                .end_recovery_answer("regular_low", Some("other"))
+                .await,
+            "an ask another reply is answering is left to it"
+        );
+        assert!(processor.has_recovery_request("regular_low").await);
+        assert!(
+            processor
+                .end_recovery_answer("regular_low", Some("claimed"))
+                .await,
+            "and that reply ends it itself"
+        );
+        assert!(!processor.has_recovery_request("regular_low").await);
+        assert!(
+            !processor.end_recovery_answer("regular_low", None).await,
+            "nothing left to release"
         );
     }
 
@@ -1490,7 +1984,7 @@ mod tests {
 
         let original_plaintext = {
             let mut proto = wa::SyncActionData::default();
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
                 proto.timestamp = Some(1000);
                 proto
@@ -1542,7 +2036,7 @@ mod tests {
 
         let new_plaintext = {
             let mut proto = wa::SyncActionData::default();
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
                 proto.timestamp = Some(2000);
                 proto
@@ -1564,12 +2058,12 @@ mod tests {
             patches: vec![{
                 let mut proto = wa::SyncdPatch::default();
                 proto.mutations = vec![overwrite_mutation.clone()];
-                proto.version = buffa::MessageField::some({
+                proto.version = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdVersion::default();
                     proto.version = Some(2);
                     proto
                 });
-                proto.key_id = buffa::MessageField::some({
+                proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
                     proto.id = Some(key_id_bytes);
                     proto
@@ -1647,7 +2141,7 @@ mod tests {
             let keys = expand_app_state_keys(&master_key);
             let plaintext = {
                 let mut proto = wa::SyncActionData::default();
-                proto.value = buffa::MessageField::some({
+                proto.value = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncActionValue::default();
                     proto.timestamp = Some(1000 + i as i64);
                     proto
@@ -1665,12 +2159,12 @@ mod tests {
             patches.push({
                 let mut proto = wa::SyncdPatch::default();
                 proto.mutations = vec![mutation];
-                proto.version = buffa::MessageField::some({
+                proto.version = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdVersion::default();
                     proto.version = Some(i as u64 + 1);
                     proto
                 });
-                proto.key_id = buffa::MessageField::some({
+                proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
                     proto.id = Some(key_id);
                     proto
@@ -1751,7 +2245,7 @@ mod tests {
 
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
                 proto.timestamp = Some(2000);
                 proto
@@ -1773,21 +2267,24 @@ mod tests {
             name: collection_name,
             has_more_patches: false,
             patches: vec![],
-            snapshot: Some({
-                let mut proto = wa::SyncdSnapshot::default();
-                proto.version = buffa::MessageField::some({
-                    let mut proto = wa::SyncdVersion::default();
-                    proto.version = Some(2);
+            snapshot: Some(
+                {
+                    let mut proto = wa::SyncdSnapshot::default();
+                    proto.version = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::SyncdVersion::default();
+                        proto.version = Some(2);
+                        proto
+                    });
+                    proto.records = vec![record];
+                    proto.key_id = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::KeyId::default();
+                        proto.id = Some(key_id_bytes);
+                        proto
+                    });
                     proto
-                });
-                proto.records = vec![record];
-                proto.key_id = buffa::MessageField::some({
-                    let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes);
-                    proto
-                });
-                proto
-            }),
+                }
+                .into(),
+            ),
             snapshot_ref: None,
             error: None,
         };
@@ -1808,7 +2305,7 @@ mod tests {
         let keys = expand_app_state_keys(&master_key);
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
                 proto.timestamp = Some(3000);
                 proto
@@ -1827,12 +2324,12 @@ mod tests {
             patch_list.patches.push({
                 let mut proto = wa::SyncdPatch::default();
                 proto.mutations = vec![mutation];
-                proto.version = buffa::MessageField::some({
+                proto.version = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdVersion::default();
                     proto.version = Some(version);
                     proto
                 });
-                proto.key_id = buffa::MessageField::some({
+                proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
                     proto.id = Some(key_id_bytes.clone());
                     proto
@@ -1870,11 +2367,11 @@ mod tests {
 
         let snapshot = pl.snapshot.as_ref().expect("snapshot handed back");
         assert_eq!(
-            snapshot.version.as_option().and_then(|v| v.version),
+            snapshot.version(),
             Some(2),
             "the same snapshot must come back, not a substitute"
         );
-        assert_eq!(snapshot.records.len(), 1, "snapshot records preserved");
+        assert_eq!(snapshot.record_count(), 1, "snapshot records preserved");
 
         let patch_versions: Vec<_> = pl
             .patches
@@ -1964,7 +2461,7 @@ mod tests {
 
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
                 proto.timestamp = Some(5000);
                 proto
@@ -2136,7 +2633,7 @@ mod tests {
             has_more_patches: false,
             patches: vec![{
                 let mut proto = wa::SyncdPatch::default();
-                proto.version = buffa::MessageField::some({
+                proto.version = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdVersion::default();
                     proto.version = Some(5);
                     proto
@@ -2201,7 +2698,7 @@ mod tests {
             has_more_patches: false,
             patches: vec![{
                 let mut proto = wa::SyncdPatch::default();
-                proto.version = buffa::MessageField::some({
+                proto.version = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdVersion::default();
                     proto.version = Some(1);
                     proto
@@ -2242,7 +2739,7 @@ mod tests {
         let snapshot_key_id = b"snapshot-key-xyz".to_vec();
         let snapshot_bytes = {
             let mut proto = wa::SyncdSnapshot::default();
-            proto.key_id = buffa::MessageField::some({
+            proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(snapshot_key_id.clone());
                 proto
@@ -2260,13 +2757,16 @@ mod tests {
             snapshot_ref: Some({
                 let mut proto = wa::ExternalBlobReference::default();
                 proto.direct_path = Some(direct_path);
+                proto.media_key = Some(vec![0; 32]);
+                proto.file_sha256 = Some(vec![0; 32]);
+                proto.file_enc_sha256 = Some(vec![0; 32]);
                 proto
             }),
             error: None,
         };
 
         let snapshot_bytes = bytes::Bytes::from(snapshot_bytes);
-        let download = |_ext: &wa::ExternalBlobReference| -> anyhow::Result<bytes::Bytes> {
+        let download = |_ext: &wa::ExternalBlobReference| -> Result<bytes::Bytes, wacore::appstate_sync::ExternalBlobError> {
             Ok(snapshot_bytes.clone())
         };
 
@@ -2348,7 +2848,7 @@ mod tests {
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
             proto.index = Some(index.to_vec());
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncActionValue::default();
                 proto.timestamp = Some(timestamp);
                 proto
@@ -2410,7 +2910,7 @@ mod tests {
         ] {
             let mut patch = {
                 let mut proto = wa::SyncdPatch::default();
-                proto.version = buffa::MessageField::some({
+                proto.version = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdVersion::default();
                     proto.version = Some(version);
                     proto
@@ -2421,7 +2921,7 @@ mod tests {
                     &keys,
                     &key_id,
                 )];
-                proto.key_id = buffa::MessageField::some({
+                proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
                     proto.id = Some(key_id.clone());
                     proto
@@ -2508,13 +3008,13 @@ mod tests {
         snapshot_state.update_hash_from_records(std::slice::from_ref(&record));
         let snapshot = {
             let mut proto = wa::SyncdSnapshot::default();
-            proto.version = buffa::MessageField::some({
+            proto.version = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdVersion::default();
                 proto.version = Some(10);
                 proto
             });
             proto.records = vec![record];
-            proto.key_id = buffa::MessageField::some({
+            proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(key_id.clone());
                 proto
@@ -2527,13 +3027,13 @@ mod tests {
         // The trailing patch the diverged client pushed before it was reset.
         let mut trailing = {
             let mut proto = wa::SyncdPatch::default();
-            proto.version = buffa::MessageField::some({
+            proto.version = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdVersion::default();
                 proto.version = Some(11);
                 proto
             });
             proto.mutations = vec![validating_mutation(&[0x32; 32], 11_000, &keys, &key_id)];
-            proto.key_id = buffa::MessageField::some({
+            proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(key_id.clone());
                 proto
@@ -2546,7 +3046,7 @@ mod tests {
             name,
             has_more_patches: false,
             patches: vec![trailing],
-            snapshot: Some(snapshot),
+            snapshot: Some(snapshot.into()),
             snapshot_ref: None,
             error: None,
         };
@@ -2586,6 +3086,68 @@ mod tests {
             snapshot: None,
             snapshot_ref: None,
             error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_terminal_snapshot_keeps_the_label_projection_partial() {
+        use wacore::types::labels::{ChatLabel, ChatLabelsSyncState, LabelCommit, LabelMutationOp};
+
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let processor =
+            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
+        let name = WAPatchName::Regular;
+        let label = ChatLabel::new("1", "Work");
+        backend
+            .commit_snapshot_with_labels(
+                name.as_str(),
+                HashState {
+                    version: 10,
+                    hash: [10; 128],
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &[LabelMutationOp::UpsertLabel(label.clone())],
+                }),
+            )
+            .await
+            .unwrap();
+        let partial = ChatLabelsSyncState::Partial { version: 10 };
+        assert_eq!(
+            backend.read_chat_labels().await.unwrap().sync_state,
+            partial
+        );
+
+        for has_more_patches in [true, false] {
+            let mut stale = wa::SyncdSnapshot::default();
+            stale.version.get_or_insert_default().version = Some(9);
+            let (mutations, state, reply) = processor
+                .process_patch_list(
+                    PatchList {
+                        has_more_patches,
+                        snapshot: Some(stale.into()),
+                        ..tip_answer(name)
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(mutations.is_empty());
+            assert_eq!(state.version, 10);
+            assert!(!state.bootstrapped);
+            if has_more_patches {
+                assert!(reply.error.is_none());
+            } else {
+                assert!(matches!(
+                    reply.error,
+                    Some(CollectionSyncError::Retry { .. })
+                ));
+            }
+            let view = backend.read_chat_labels().await.unwrap();
+            assert_eq!(view.sync_state, partial);
+            assert_eq!(view.labels.as_slice(), std::slice::from_ref(&label));
         }
     }
 

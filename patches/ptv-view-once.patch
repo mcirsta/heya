@@ -1,19 +1,22 @@
+diff --git a/src/proto_helpers.rs b/src/proto_helpers.rs
+index b0b0c824..411ccab8 100644
 --- a/src/proto_helpers.rs
 +++ b/src/proto_helpers.rs
-@@ -389,6 +389,9 @@
+@@ -415,6 +415,9 @@ impl MessageExt for wa::Message {
+         ) || matches!(
              base.video_message.as_option().and_then(|m| m.view_once),
              Some(true)
-         ) || matches!(
++        ) || matches!(
 +            base.ptv_message.as_option().and_then(|m| m.view_once),
 +            Some(true)
-+        ) || matches!(
+         ) || matches!(
              base.audio_message.as_option().and_then(|m| m.view_once),
              Some(true)
-         ) || matches!(
-@@ -2323,6 +2326,15 @@
+@@ -2512,6 +2515,15 @@ mod tests {
+         assert!(msg.is_view_once());
      }
  
-     #[test]
++    #[test]
 +    fn is_view_once_detects_inline_ptv_flag() {
 +        let mut msg = wa::Message::default();
 +        msg.ptv_message.get_or_insert_default().view_once = Some(true);
@@ -22,7 +25,6 @@
 +        assert!(!msg.is_view_once());
 +    }
 +
-+    #[test]
+     #[test]
      fn is_view_once_detects_inline_extended_text_flag() {
          let msg = {
-             let mut proto = wa::Message::default();

@@ -1,8 +1,8 @@
 diff --git a/src/features/call_log.rs b/src/features/call_log.rs
-index 2765f79..bc29a47 100644
+index 4d054b41..93e03ee0 100644
 --- a/src/features/call_log.rs
 +++ b/src/features/call_log.rs
-@@ -137,6 +137,61 @@ fn parse_call_creator_jid(index: &[String]) -> Option<Jid> {
+@@ -154,6 +154,61 @@ fn parse_call_creator_jid(index: &[String]) -> Option<Jid> {
      }
  }
  
@@ -10,15 +10,14 @@ index 2765f79..bc29a47 100644
 +/// `["call_log", callCreatorJid, callId, fromMe ? "1" : "0"]`. The registry
 +/// declares only the literal, so [`Client::send_app_state_action`] would put
 +/// every call on the same index.
-+fn call_log_index(call_creator: &Jid, call_id: &str, from_me: bool) -> anyhow::Result<Vec<u8>> {
++fn call_log_index(
++    call_creator: &Jid,
++    call_id: &str,
++    from_me: bool,
++) -> Result<Vec<u8>, serde_json::Error> {
 +    let creator = call_creator.to_string();
 +    let direction = if from_me { "1" } else { "0" };
-+    Ok(serde_json::to_vec(&[
-+        schemas::CALL_LOG.name,
-+        creator.as_str(),
-+        call_id,
-+        direction,
-+    ])?)
++    serde_json::to_vec(&[schemas::CALL_LOG.name, creator.as_str(), call_id, direction])
 +}
 +
 +impl crate::client::Client {
@@ -42,12 +41,13 @@ index 2765f79..bc29a47 100644
 +                "call log needs a call id".into(),
 +            ));
 +        }
-+        let index = call_log_index(call_creator, call_id, from_me)?;
++        let index = call_log_index(call_creator, call_id, from_me)
++            .map_err(|error| crate::AppStateError::Internal(Box::new(error)))?;
 +        let mut value = wa::SyncActionValue::default();
 +        value.timestamp = Some(wacore::time::now_millis());
-+        value.call_log_action = buffa::MessageField::some({
++        value.call_log_action = waproto::protobuf::MessageField::some({
 +            let mut action = wa::sync_action_value::CallLogAction::default();
-+            action.call_log_record = buffa::MessageField::some(record);
++            action.call_log_record = waproto::protobuf::MessageField::some(record);
 +            action
 +        });
 +        self.send_app_state_mutation(
@@ -64,7 +64,7 @@ index 2765f79..bc29a47 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -386,4 +441,61 @@ mod tests {
+@@ -403,4 +458,61 @@ mod tests {
          assert_eq!(outcome, AppStateDispatchOutcome::Unclaimed);
          assert!(events.is_empty());
      }

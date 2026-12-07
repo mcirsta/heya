@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use wacore::appstate::patch_decode::WAPatchName;
 use wacore::runtime::BoxFuture;
-use wacore::stanza::groups::{GroupNotification, GroupNotificationAction};
+use wacore::stanza::groups::GroupNotificationAction;
 use wacore::types::events::{
     GroupUpdate, MexNotification, ReachoutTimelock, ReachoutTimelockUpdate,
 };
@@ -141,7 +141,14 @@ async fn run_server_sync_collections(
     feature = "tracing",
     tracing::instrument(name = "wa.notif.group", level = "debug", skip_all)
 )]
-pub(crate) async fn handle_group_notification(client: &Arc<Client>, node: Arc<OwnedNodeRef>) {
+pub(crate) async fn handle_group_notification(
+    client: &Arc<Client>,
+    node: Arc<OwnedNodeRef>,
+    scope: crate::client::NotificationScope<'_>,
+) -> bool {
+    if !scope.is_current(client) {
+        return false;
+    }
     // `<groups_dirty>` is the one `w:gp2` stanza the server sends about itself:
     // `from` is `s.whatsapp.net`, not a group. Parsing it as an ordinary group
     // notification would name the server as the group in every event it
@@ -152,80 +159,193 @@ pub(crate) async fn handle_group_notification(client: &Arc<Client>, node: Arc<Ow
             .core
             .event_bus
             .dispatch(Event::Notification(Arc::clone(&node)));
-        return;
+        return true;
     }
 
-    let mut notification = match GroupNotification::try_from_node_ref(node.get()) {
-        Some(n) => n,
-        None => {
+    #[cfg(feature = "generated-group-notifications")]
+    let parsed_notification = client.parse_group_notification(node.get());
+    #[cfg(not(feature = "generated-group-notifications"))]
+    let parsed_notification = Ok::<_, &'static str>(
+        wacore::stanza::groups::GroupNotification::try_from_node_ref(node.get()),
+    );
+    let mut notification = match parsed_notification {
+        Ok(Some(n)) => n,
+        Ok(None) => {
             warn!(target: "Client/Group", "w:gp2 notification missing 'from' attribute");
-            return;
+            return true;
+        }
+        Err(error) => {
+            warn!(target:"Client/Group","w:gp2 notification rejected: {error}");
+            return true;
         }
     };
 
     let timestamp = i64::try_from(notification.timestamp)
         .ok()
         .and_then(wacore::time::from_secs)
-        .unwrap_or_else(wacore::time::now_utc);
+        .unwrap_or_else(|| client.runtime.wall_time_utc());
 
     let actions = std::mem::take(&mut notification.actions);
     let action_count = actions.len();
 
     for (action_index, action) in actions.into_iter().enumerate() {
+        if !scope.is_current(client) {
+            return false;
+        }
         // Granularly patch group cache instead of invalidating — matches WA Web's
         // addParticipantInfo / removeParticipantInfo pattern and avoids a
         // group metadata IQ round-trip.
         match &action {
             GroupNotificationAction::Add { participants, .. } => {
-                let metadata = client.lock_group_metadata(&notification.group_jid).await;
-                if let Some(info) = metadata.current().await {
+                let Some(metadata) = scope
+                    .run(client, client.lock_group_metadata(&notification.group_jid))
+                    .await
+                else {
+                    return false;
+                };
+                let current = match scope.run(client, metadata.current_or_persisted()).await {
+                    Some(Ok(current)) => current,
+                    Some(Err(err)) => {
+                        warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
+                        return false;
+                    }
+                    None => return false,
+                };
+                if let Some(info) = current {
                     let mut info = Arc::unwrap_or_clone(info);
                     info.add_participants(
                         participants
                             .iter()
                             .map(|p| (&p.jid, p.phone_number.as_ref())),
                     );
-                    metadata.publish(Arc::new(info)).await;
+                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
+                        warn!(target: "Client/Group", "Failed to persist group metadata on add; ACK withheld: {err}");
+                        return false;
+                    }
                     debug!(
                         target: "Client/Group",
                         "Patched group cache for {}: added {} participants",
                         notification.group_jid.observe(), participants.len()
                     );
                 } else {
-                    // Cache expired: can't patch in place, so drop the now-stale blob.
                     debug!(
                         target: "Client/Group",
-                        "Group cache expired for {}: invalidating persisted metadata (add)",
+                        "No group metadata found for {}: skipping in-place patch (add)",
                         notification.group_jid.observe()
                     );
-                    metadata.invalidate().await;
                 }
             }
             GroupNotificationAction::Remove { participants, .. } => {
                 let users: Vec<&str> = participants.iter().map(|p| p.jid.user.as_str()).collect();
-                let metadata = client.lock_group_metadata(&notification.group_jid).await;
-                if let Some(info) = metadata.current().await {
+                let Some(metadata) = scope
+                    .run(client, client.lock_group_metadata(&notification.group_jid))
+                    .await
+                else {
+                    return false;
+                };
+                let current = match scope.run(client, metadata.current_or_persisted()).await {
+                    Some(Ok(current)) => current,
+                    Some(Err(err)) => {
+                        warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
+                        return false;
+                    }
+                    None => return false,
+                };
+                if !scope.is_current(client) {
+                    return false;
+                }
+                let mut publish_err = None;
+                if let Some(info) = current {
                     let mut info = Arc::unwrap_or_clone(info);
                     info.remove_participants(&users);
-                    metadata.publish(Arc::new(info)).await;
+                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
+                        warn!(target: "Client/Group", "Failed to persist group metadata on remove: {err}");
+                        publish_err = Some(err);
+                    }
                     debug!(
                         target: "Client/Group",
                         "Patched group cache for {}: removed {} participants",
                         notification.group_jid.observe(), participants.len()
                     );
                 } else {
-                    // Cache expired: can't patch in place, so drop the now-stale blob.
                     debug!(
                         target: "Client/Group",
-                        "Group cache expired for {}: invalidating persisted metadata (remove)",
+                        "No group metadata found for {}: skipping in-place patch (remove)",
                         notification.group_jid.observe()
                     );
-                    metadata.invalidate().await;
                 }
-                drop(metadata);
-                client
-                    .rotate_sender_key_on_participant_remove(&notification.group_jid, &users)
-                    .await;
+                if let Err(error) = metadata
+                    .rotate_sender_key_on_participant_remove(&users)
+                    .await
+                {
+                    warn!(target: "Client/Group", "Sender-key retirement failed; ACK withheld: {error}");
+                    return false;
+                }
+                if let Some(err) = publish_err {
+                    warn!(target: "Client/Group", "Failed to persist group metadata on remove; ACK withheld: {err}");
+                    return false;
+                }
+            }
+            GroupNotificationAction::Promote { participants, .. } => {
+                let Some(metadata) = scope
+                    .run(client, client.lock_group_metadata(&notification.group_jid))
+                    .await
+                else {
+                    return false;
+                };
+                let current = match scope.run(client, metadata.current_or_persisted()).await {
+                    Some(Ok(current)) => current,
+                    Some(Err(err)) => {
+                        warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
+                        return false;
+                    }
+                    None => return false,
+                };
+                if let Some(info) = current {
+                    let mut info = Arc::unwrap_or_clone(info);
+                    info.add_participants(
+                        participants
+                            .iter()
+                            .map(|p| (&p.jid, p.phone_number.as_ref())),
+                    );
+                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
+                        warn!(target: "Client/Group", "Failed to persist group metadata on promote; ACK withheld: {err}");
+                        return false;
+                    }
+                    debug!(
+                        target: "Client/Group",
+                        "Patched group cache for {}: promoted {} participants",
+                        notification.group_jid.observe(), participants.len()
+                    );
+                }
+            }
+            GroupNotificationAction::Demote { .. } => {
+                // Roles changed; participant set and routing info remain valid.
+                debug!(
+                    target: "Client/Group",
+                    "Group demote notification for {}: participant routing unchanged",
+                    notification.group_jid.observe()
+                );
+            }
+            GroupNotificationAction::MembershipApprovalMode { enabled, .. } => {
+                debug!(
+                    target: "Client/Group",
+                    "Group membership approval mode changed for {} to {enabled}: retaining cached metadata",
+                    notification.group_jid.observe()
+                );
+            }
+            GroupNotificationAction::Locked { .. }
+            | GroupNotificationAction::Unlocked
+            | GroupNotificationAction::Announce
+            | GroupNotificationAction::NotAnnounce
+            | GroupNotificationAction::Ephemeral { .. }
+            | GroupNotificationAction::MemberAddMode { .. } => {
+                debug!(
+                    target: "Client/Group",
+                    "Group setting updated ({}) for {}: retaining cached metadata",
+                    action.tag_name(),
+                    notification.group_jid.observe()
+                );
             }
             GroupNotificationAction::Modify { .. } => {
                 // A participant changed number / migrated PN<->LID. WA Web
@@ -242,16 +362,27 @@ pub(crate) async fn handle_group_notification(client: &Arc<Client>, node: Arc<Ow
                     "Group modify (number/LID migration) for {}: invalidating metadata and rotating sender key",
                     notification.group_jid.observe()
                 );
-                let metadata = client.lock_group_metadata(&notification.group_jid).await;
+                let Some(metadata) = scope
+                    .run(client, client.lock_group_metadata(&notification.group_jid))
+                    .await
+                else {
+                    return false;
+                };
+                if !scope.is_current(client) {
+                    return false;
+                }
                 metadata.invalidate().await;
-                drop(metadata);
-                client
-                    .force_rotate_own_sender_key(&notification.group_jid)
-                    .await;
+                if let Err(error) = metadata.force_rotate_own_sender_key().await {
+                    warn!(target: "Client/Group", "Sender-key retirement failed; ACK withheld: {error}");
+                    return false;
+                }
             }
             _ => {}
         }
 
+        if !scope.is_current(client) {
+            return false;
+        }
         debug!(
             target: "Client/Group",
             "Group notification: group={}, action={}",
@@ -304,10 +435,14 @@ pub(crate) async fn handle_group_notification(client: &Arc<Client>, node: Arc<Ow
     }
 
     // Also dispatch legacy generic notification for backward compatibility
+    if !scope.is_current(client) {
+        return false;
+    }
     client
         .core
         .event_bus
         .dispatch(Event::Notification(Arc::clone(&node)));
+    true
 }
 
 /// The server named these groups' cached metadata stale.
@@ -480,7 +615,7 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
         warn!(
             target: "Client/Mex",
             "mex notification missing <update> child: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };
@@ -489,7 +624,7 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
         warn!(
             target: "Client/Mex",
             "mex notification <update> missing op_name attribute: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };
@@ -511,6 +646,8 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
             return;
         }
     };
+
+    super::scheduled::dispatch(&client.core.event_bus, &op_name, &payload);
 
     let mut attrs = node.attrs();
     let from = attrs.optional_jid("from");
@@ -587,7 +724,7 @@ pub(crate) fn handle_disappearing_mode_notification(client: &Arc<Client>, node: 
     let Some(dm_node) = node.get_optional_child("disappearing_mode") else {
         warn!(
             "disappearing_mode notification missing <disappearing_mode> child: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };
@@ -608,7 +745,7 @@ pub(crate) fn handle_disappearing_mode_notification(client: &Arc<Client>, node: 
     else {
         warn!(
             "disappearing_mode notification missing or invalid 't' attribute: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };

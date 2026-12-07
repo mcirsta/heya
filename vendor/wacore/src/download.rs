@@ -2,9 +2,9 @@ use crate::libsignal::crypto::{
     DecryptionError as AesCbcDecryptionError, Error as CryptoError, aes_256_cbc_decrypt_in_place,
     hmac_sha256_two_part,
 };
-use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use base64::prelude::*;
+use core::mem::{size_of, size_of_val};
 use hmac::Hmac;
 use hmac::Mac;
 use sha2::Sha256;
@@ -16,6 +16,7 @@ use waproto::whatsapp::message::HistorySyncNotification;
 
 const MEDIA_MAC_SIZE: usize = 10;
 const AES_BLOCK_SIZE: usize = 16;
+const SHA256_BLOCK_SIZE: usize = 64;
 const STREAM_CHUNK_SIZE: usize = 8 * 1024;
 /// Bytes held back from processing while streaming: until the reader hits EOF,
 /// the last `MEDIA_MAC_SIZE + AES_BLOCK_SIZE` bytes seen might be the final
@@ -24,7 +25,7 @@ const WITHHELD: usize = MEDIA_MAC_SIZE + AES_BLOCK_SIZE;
 
 /// A local reason a media reference could not become a download request.
 /// Contains no URL, token or caller-provided text, so diagnostics can retain it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum DownloadPreparationError {
     #[error("media_key must contain 32 bytes")]
@@ -59,9 +60,18 @@ pub enum DownloadPreparationError {
     InvalidQuery,
     #[error("Invalid media download URL")]
     InvalidUrl,
+    #[error("Static media URL is outside the permitted HTTPS CDN origins")]
+    UntrustedStaticUrl,
 }
 
-#[derive(Debug, Error)]
+impl std::fmt::Debug for DownloadPreparationError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(Error)]
 #[non_exhaustive]
 pub enum MediaDecryptionError {
     #[error("downloaded file is too short to contain MAC")]
@@ -76,8 +86,46 @@ pub enum MediaDecryptionError {
     Decryption(#[source] AesCbcDecryptionError),
     #[error("HMAC initialization failed")]
     Mac(#[source] CryptoError),
-    #[error("{0}")]
-    Other(#[from] anyhow::Error),
+    #[error("HMAC provider failed")]
+    MacProvider(#[source] crate::libsignal::crypto::CryptoProviderError),
+    #[error("invalid final media size")]
+    InvalidFinalMediaSize,
+    #[error("empty plaintext after decrypt")]
+    EmptyPlaintext,
+    #[error("invalid PKCS7 padding")]
+    InvalidPkcs7Padding,
+    #[error("bad PKCS7 padding bytes")]
+    BadPkcs7PaddingBytes,
+    #[error("failed to initialize HMAC")]
+    HmacInit,
+    #[error("HKDF expand failed: {0}")]
+    HkdfExpand(String),
+    #[error("HKDF output has unexpected length for {0}")]
+    HkdfLength(&'static str),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("SHA-256 mismatch for plaintext media: expected {expected}, got {got}")]
+    PlaintextChecksumMismatch { expected: String, got: String },
+    #[error("SHA-256 mismatch for plaintext media")]
+    PlaintextHashMismatch,
+}
+
+impl std::fmt::Debug for MediaDecryptionError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum MobileMediaHttpProfileError {
+    #[error("invalid mobile media HTTP profile")]
+    InvalidProfile,
+    #[error("invalid mobile media Origin")]
+    InvalidOrigin,
+    #[error("invalid mobile media upload route")]
+    InvalidUploadRoute,
 }
 
 #[non_exhaustive]
@@ -101,6 +149,10 @@ pub enum MediaType {
     GroupHistory,
     MusicArtwork,
     NewsletterMusicArtwork,
+    /// Voice note: Audio crypto context; Web routes to audio, native profiles may select ptt.
+    Ptt,
+    /// Animated video: Video crypto context; Web routes to video, native profiles may select gif.
+    Gif,
     /// Separately encrypted high-resolution document preview.
     DocumentThumbnail,
     /// Separately encrypted video poster, distinct from video media.
@@ -111,11 +163,11 @@ impl MediaType {
     pub fn app_info(&self) -> &'static str {
         match self {
             MediaType::Image => "WhatsApp Image Keys",
-            MediaType::Video => "WhatsApp Video Keys",
-            MediaType::Audio => "WhatsApp Audio Keys",
+            MediaType::Video | MediaType::Gif => "WhatsApp Video Keys",
+            MediaType::Audio | MediaType::Ptt => "WhatsApp Audio Keys",
             MediaType::Document => "WhatsApp Document Keys",
-            MediaType::DocumentThumbnail => "WhatsApp Document Thumbnail Keys",
             MediaType::VideoThumbnail => "WhatsApp Video Thumbnail Keys",
+            MediaType::DocumentThumbnail => "WhatsApp Document Thumbnail Keys",
             MediaType::History => "WhatsApp History Keys",
             MediaType::GroupHistory => "Group History",
             MediaType::AppState => "WhatsApp App State Keys",
@@ -136,11 +188,11 @@ impl MediaType {
     pub fn mms_type(&self) -> &'static str {
         match self {
             MediaType::Image | MediaType::Sticker => "image",
-            MediaType::Video => "video",
-            MediaType::Audio => "audio",
+            MediaType::Video | MediaType::Gif => "video",
+            MediaType::Audio | MediaType::Ptt => "audio",
             MediaType::Document => "document",
-            MediaType::DocumentThumbnail => "thumbnail-document",
             MediaType::VideoThumbnail => "thumbnail-video",
+            MediaType::DocumentThumbnail => "thumbnail-document",
             MediaType::History => "md-msg-hist",
             MediaType::GroupHistory => "group-history",
             MediaType::AppState => "md-app-state",
@@ -157,11 +209,11 @@ impl MediaType {
     pub fn upload_path(&self) -> &'static str {
         match self {
             MediaType::Image | MediaType::Sticker => "/mms/image",
-            MediaType::Video => "/mms/video",
-            MediaType::Audio => "/mms/audio",
+            MediaType::Video | MediaType::Gif => "/mms/video",
+            MediaType::Audio | MediaType::Ptt => "/mms/audio",
             MediaType::Document => "/mms/document",
-            MediaType::DocumentThumbnail => "/mms/thumbnail-document",
             MediaType::VideoThumbnail => "/mms/thumbnail-video",
+            MediaType::DocumentThumbnail => "/mms/thumbnail-document",
             MediaType::History => "/mms/md-msg-hist",
             MediaType::GroupHistory => "/mms/group-history",
             MediaType::AppState => "/mms/md-app-state",
@@ -233,6 +285,19 @@ pub trait Downloadable: crate::sync_marker::MaybeSendSync {
     /// sent in newsletter/channel chats.
     fn static_url(&self) -> Option<&str> {
         None
+    }
+
+    /// Whether this download requires `file_enc_sha256` to build a CDN token
+    /// and verify the ciphertext digest.
+    ///
+    /// Normal message downloads default to `true` so incomplete metadata fails
+    /// early with [`DownloadPreparationError::MissingEncryptedHash`]. Media
+    /// re-uploads override this to `false` when the re-uploaded ciphertext hash
+    /// differs from the original message or is unavailable; authenticity and
+    /// plaintext integrity remain enforced via the media-key HMAC and
+    /// `file_sha256`.
+    fn requires_encrypted_hash(&self) -> bool {
+        true
     }
 
     /// Whether this media requires decryption.
@@ -462,6 +527,70 @@ impl MediaHost {
 /// which is what lets a test harness point downloads at itself.
 pub const DEFAULT_MEDIA_HOSTS: [&str; 2] = ["mmg.whatsapp.net", "mmg-fallback.whatsapp.net"];
 
+// WA Web 2.3000.1052559453, WAWebMediaUrlAllowlist, bundle a018f64e2c88a443...
+// bytes 810279..810903. Unlike its A/B-gated caller, this policy always applies.
+// Extra origins come from the explicit route, not the sender's media reference.
+fn validate_static_media_url(
+    url: &str,
+    hosts: &[MediaHost],
+) -> Result<(), DownloadPreparationError> {
+    use fluent_uri::{Uri, component::Host};
+    let parsed = Uri::parse(url).map_err(|_| DownloadPreparationError::UntrustedStaticUrl)?;
+    let authority = parsed
+        .authority()
+        .ok_or(DownloadPreparationError::UntrustedStaticUrl)?;
+    let port = authority
+        .port_to_u16()
+        .map_err(|_| DownloadPreparationError::UntrustedStaticUrl)?
+        .unwrap_or(443);
+    if !parsed.scheme().as_str().eq_ignore_ascii_case("https")
+        || authority.userinfo().is_some()
+        || authority.port().is_some_and(|p| p.is_empty())
+    {
+        return Err(DownloadPreparationError::UntrustedStaticUrl);
+    }
+    let host = authority.host();
+    if match authority.host_parsed() {
+        Host::RegName(name) => {
+            name.is_empty()
+                || !name
+                    .as_str()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        }
+        Host::IpvFuture { .. } => true,
+        _ => false,
+    } {
+        return Err(DownloadPreparationError::UntrustedStaticUrl);
+    }
+    let suffix = "whatsapp.net";
+    let is_default_cdn = matches!(authority.host_parsed(), Host::RegName(_))
+        && port == 443
+        && (host.eq_ignore_ascii_case(suffix)
+            || host.len() > suffix.len() + 1
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix));
+    let is_explicit_origin = hosts.iter().any(|allowed| {
+        let Ok(base) = Uri::parse(format!("https://{}/", allowed.hostname)) else {
+            return false;
+        };
+        let Some(origin) = base.authority() else {
+            return false;
+        };
+        origin.userinfo().is_none()
+            && !origin.port().is_some_and(|p| p.is_empty())
+            && base.path().as_str() == "/"
+            && base.query().is_none()
+            && base.fragment().is_none()
+            && same_media_host(host, origin.host())
+            && origin.port_to_u16().is_ok_and(|p| p.unwrap_or(443) == port)
+    });
+    if !is_default_cdn && !is_explicit_origin {
+        return Err(DownloadPreparationError::UntrustedStaticUrl);
+    }
+    Ok(())
+}
+
 /// CDN hosts to try in order. Download authorization comes from the media
 /// reference; session upload credentials are not part of a download route.
 #[derive(Debug, Clone, Default)]
@@ -511,8 +640,165 @@ pub trait DownloadWriter: std::io::Write + std::io::Seek {
 
 impl DownloadWriter for std::fs::File {
     fn truncate(&mut self, len: u64) -> std::io::Result<()> {
-        self.set_len(len)
+        match self.set_len(len) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                truncate_windows_append_file(self, len).map_err(|_| e)
+            }
+            Err(e) => Err(e),
+        }
     }
+}
+
+#[cfg(windows)]
+fn truncate_windows_append_file(file: &std::fs::File, len: u64) -> std::io::Result<()> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_SHARE_DELETE: u32 = 0x0004;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+    #[repr(C)]
+    struct ObjectBasicInformation {
+        attributes: u32,
+        granted_access: u32,
+        handle_count: u32,
+        pointer_count: u32,
+        reserved: [u32; 10],
+    }
+
+    unsafe extern "system" {
+        fn ReOpenFile(
+            hOriginalFile: *mut std::ffi::c_void,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            dwFlagsAndAttributes: u32,
+        ) -> *mut std::ffi::c_void;
+        fn SetFilePointerEx(
+            hFile: *mut std::ffi::c_void,
+            liDistanceToMove: i64,
+            lpNewFilePointer: *mut i64,
+            dwMoveMethod: u32,
+        ) -> i32;
+        fn SetEndOfFile(hFile: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        fn GetFinalPathNameByHandleW(
+            hFile: *mut std::ffi::c_void,
+            lpszFilePath: *mut u16,
+            cchFilePath: u32,
+            dwFlags: u32,
+        ) -> u32;
+        fn GetModuleHandleA(lpModuleName: *const u8) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            hModule: *mut std::ffi::c_void,
+            lpProcName: *const u8,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    let handle = file.as_raw_handle();
+
+    // 1. Verify that the handle is actually append-capable or write-capable.
+    // If the caller provided a read-only handle, do not permit destructive truncation.
+    unsafe {
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        if !ntdll.is_null() {
+            let proc = GetProcAddress(ntdll, b"NtQueryObject\0".as_ptr());
+            if !proc.is_null() {
+                type NtQueryObjectFn = unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    u32,
+                    *mut std::ffi::c_void,
+                    u32,
+                    *mut u32,
+                ) -> i32;
+                let nt_query_object: NtQueryObjectFn = std::mem::transmute(proc);
+                let mut info = std::mem::MaybeUninit::<ObjectBasicInformation>::uninit();
+                let mut ret_len = 0u32;
+                let status = nt_query_object(
+                    handle as *mut std::ffi::c_void,
+                    0, // ObjectBasicInformation
+                    info.as_mut_ptr() as *mut std::ffi::c_void,
+                    std::mem::size_of::<ObjectBasicInformation>() as u32,
+                    &mut ret_len,
+                );
+                if status >= 0 {
+                    let info = info.assume_init();
+                    if info.granted_access & (FILE_APPEND_DATA | FILE_WRITE_DATA) == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "handle is not writable or append-capable",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Try ReOpenFile to preserve file identity and prevent path-swap / race conditions.
+    unsafe {
+        let reopened = ReOpenFile(
+            handle as *mut std::ffi::c_void,
+            FILE_WRITE_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        );
+        if !reopened.is_null() && reopened != INVALID_HANDLE_VALUE {
+            let mut pos = 0i64;
+            let success = SetFilePointerEx(reopened, len as i64, &mut pos, 0 /* FILE_BEGIN */) != 0
+                && SetEndOfFile(reopened) != 0;
+            let err = if !success {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            CloseHandle(reopened);
+            if success {
+                return Ok(());
+            }
+            if let Some(err) = err {
+                return Err(err);
+            }
+        }
+    }
+
+    // 3. Fallback: resolve path by handle and truncate by reopening.
+    let mut buf = vec![0u16; 1024];
+    let mut len_copied = unsafe {
+        GetFinalPathNameByHandleW(
+            handle as *mut std::ffi::c_void,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            0,
+        )
+    };
+    if len_copied == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len_copied as usize > buf.len() {
+        buf.resize(len_copied as usize, 0);
+        len_copied = unsafe {
+            GetFinalPathNameByHandleW(
+                handle as *mut std::ffi::c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0,
+            )
+        };
+        if len_copied == 0 || len_copied as usize > buf.len() {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let os_str = OsString::from_wide(&buf[..len_copied as usize]);
+    let path = std::path::PathBuf::from(os_str);
+    let reopen = std::fs::OpenOptions::new().write(true).open(&path)?;
+    reopen.set_len(len)?;
+    Ok(())
 }
 
 /// Saturating rather than fallible: `Vec::truncate` past the end is a no-op, which
@@ -582,29 +868,276 @@ fn same_media_host(left: &str, right: &str) -> bool {
     matches!((parse(left), parse(right)), (Some(left), Some(right)) if left == right)
 }
 
+/// Incremental authenticated media decryption for callers that schedule their own I/O.
+#[doc(hidden)]
+pub struct MediaDecryptStream {
+    encrypted_hasher: Option<Sha256>,
+    plaintext_hasher: Option<Sha256>,
+    hmac: Hmac<Sha256>,
+    cbc: cbc::Decryptor<aes::Aes256>,
+    bytes_written: u64,
+    buf: [u8; STREAM_CHUNK_SIZE],
+    filled: usize,
+}
+
+impl MediaDecryptStream {
+    pub fn new(
+        media_key: &[u8],
+        app_info: MediaType,
+        check_encrypted: bool,
+        check_plaintext: bool,
+    ) -> Result<Self, MediaDecryptionError> {
+        use aes::cipher::{KeyInit, KeyIvInit};
+        use sha2::Digest;
+
+        let (iv, cipher_key, mac_key) = DownloadUtils::get_media_keys(media_key, app_info)?;
+        let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mac_key)
+            .map_err(|_| MediaDecryptionError::HmacInit)?;
+        hmac.update(&iv);
+        Ok(Self {
+            encrypted_hasher: check_encrypted.then(Sha256::new),
+            plaintext_hasher: check_plaintext.then(Sha256::new),
+            hmac,
+            cbc: cbc::Decryptor::new(&cipher_key.into(), &iv.into()),
+            bytes_written: 0,
+            buf: [0; STREAM_CHUNK_SIZE],
+            filled: 0,
+        })
+    }
+
+    fn input(&mut self) -> &mut [u8] {
+        &mut self.buf[self.filled..]
+    }
+
+    fn advance(
+        &mut self,
+        count: usize,
+        writer: &mut impl std::io::Write,
+    ) -> Result<(), MediaDecryptionError> {
+        use sha2::Digest;
+        if let Some(hasher) = &mut self.encrypted_hasher {
+            hasher.update(&self.buf[self.filled..self.filled + count]);
+        }
+        self.filled += count;
+        // The carry may contain the terminal MAC. Process only complete
+        // SHA-256 blocks, which also contain complete AES blocks.
+        let available = self.filled.saturating_sub(WITHHELD);
+        let processable = available - available % SHA256_BLOCK_SIZE;
+        if processable == 0 {
+            return Ok(());
+        }
+        let blocks = &mut self.buf[..processable];
+        self.hmac.update(blocks);
+        cbc_decrypt_blocks(&mut self.cbc, blocks);
+        if let Some(hasher) = &mut self.plaintext_hasher {
+            hasher.update(&*blocks);
+        }
+        writer.write_all(blocks)?;
+        self.bytes_written += processable as u64;
+        self.buf.copy_within(processable..self.filled, 0);
+        self.filled -= processable;
+        Ok(())
+    }
+
+    pub fn push(
+        &mut self,
+        mut ciphertext: &[u8],
+        writer: &mut impl std::io::Write,
+    ) -> Result<(), MediaDecryptionError> {
+        while !ciphertext.is_empty() {
+            let input = self.input();
+            let len = input.len().min(ciphertext.len());
+            input[..len].copy_from_slice(&ciphertext[..len]);
+            self.advance(len, writer)?;
+            ciphertext = &ciphertext[len..];
+        }
+        Ok(())
+    }
+
+    pub fn finish(
+        self,
+        expected_enc_sha256: Option<&[u8]>,
+        expected_sha256: Option<&[u8]>,
+        writer: &mut impl std::io::Write,
+    ) -> Result<u64, MediaDecryptionError> {
+        use sha2::Digest;
+        let Self {
+            encrypted_hasher,
+            mut plaintext_hasher,
+            mut hmac,
+            mut cbc,
+            mut bytes_written,
+            mut buf,
+            filled,
+        } = self;
+        let tail = &mut buf[..filled];
+        if tail.len() < WITHHELD || !(tail.len() - MEDIA_MAC_SIZE).is_multiple_of(AES_BLOCK_SIZE) {
+            return Err(MediaDecryptionError::InvalidFinalMediaSize);
+        }
+        let mac_index = tail.len() - MEDIA_MAC_SIZE;
+        let (final_ciphertext, mac_bytes) = tail.split_at_mut(mac_index);
+        hmac.update(final_ciphertext);
+        let expected_mac_full = hmac.finalize().into_bytes();
+        let expected_mac = &expected_mac_full[..MEDIA_MAC_SIZE];
+        if subtle::ConstantTimeEq::ct_eq(&*mac_bytes, expected_mac).unwrap_u8() == 0 {
+            return Err(MediaDecryptionError::InvalidMac);
+        }
+        if let Some((hasher, expected)) = encrypted_hasher.zip(expected_enc_sha256)
+            && hasher.finalize().as_slice() != expected
+        {
+            return Err(MediaDecryptionError::EncryptedSha256Mismatch);
+        }
+
+        cbc_decrypt_blocks(&mut cbc, final_ciphertext);
+        let pad_len = match final_ciphertext.last() {
+            Some(&v) => v as usize,
+            None => return Err(MediaDecryptionError::EmptyPlaintext),
+        };
+        if pad_len == 0 || pad_len > AES_BLOCK_SIZE || pad_len > final_ciphertext.len() {
+            return Err(MediaDecryptionError::InvalidPkcs7Padding);
+        }
+        if !final_ciphertext[final_ciphertext.len() - pad_len..]
+            .iter()
+            .all(|&b| b as usize == pad_len)
+        {
+            return Err(MediaDecryptionError::BadPkcs7PaddingBytes);
+        }
+        let final_plain = &final_ciphertext[..final_ciphertext.len() - pad_len];
+        if let Some(hasher) = &mut plaintext_hasher {
+            hasher.update(final_plain);
+        }
+        writer.write_all(final_plain)?;
+        bytes_written += final_plain.len() as u64;
+
+        if let Some((hasher, expected)) = plaintext_hasher.zip(expected_sha256)
+            && hasher.finalize().as_slice() != expected
+        {
+            return Err(MediaDecryptionError::PlaintextSha256Mismatch);
+        }
+
+        Ok(bytes_written)
+    }
+}
+
+#[inline(never)]
+fn build_host_download_request(
+    host: &MediaHost,
+    direct_path: &str,
+    token: Option<&str>,
+    decryption: &MediaDecryption,
+) -> Result<DownloadRequest, DownloadPreparationError> {
+    use fluent_uri::{Uri, UriRef, component::Host, pct_enc::EStr};
+
+    let base = Uri::parse(format!("https://{}/", host.hostname))
+        .map_err(|_| DownloadPreparationError::InvalidRouteHost)?;
+    let base_authority = base
+        .authority()
+        .ok_or(DownloadPreparationError::InvalidRouteHost)?;
+    // CDN authorities must be DNS names or IP literals, not arbitrary
+    // RFC reg-names that an HTTP backend might interpret differently.
+    let valid_host = match base_authority.host_parsed() {
+        Host::IpvFuture { .. } => false,
+        Host::RegName(name) => {
+            !name.is_empty()
+                && name
+                    .as_str()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        }
+        _ => true,
+    };
+    if !valid_host
+        || base_authority.userinfo().is_some()
+        || base.path().as_str() != "/"
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || base_authority.port().is_some_and(|port| port.is_empty())
+    {
+        return Err(DownloadPreparationError::InvalidRouteHost);
+    }
+    let base_port = base_authority
+        .port_to_u16()
+        .map_err(|_| DownloadPreparationError::InvalidRoutePort)?
+        .unwrap_or(443);
+    // Signed CDN references are already URI-encoded. Reject malformed
+    // escapes, raw whitespace and backslashes instead of repairing them.
+    let url = UriRef::parse(direct_path)
+        .map_err(|_| DownloadPreparationError::InvalidDirectPath)?
+        .resolve_against(&base)
+        .map_err(|_| DownloadPreparationError::InvalidDirectPath)?;
+    let authority = url
+        .authority()
+        .ok_or(DownloadPreparationError::OriginChanged)?;
+    if url.scheme() != base.scheme()
+        || !same_media_host(authority.host(), base_authority.host())
+        || authority
+            .port_to_u16()
+            .map_err(|_| DownloadPreparationError::InvalidDirectPathPort)?
+            .unwrap_or(443)
+            != base_port
+        || authority.userinfo().is_some()
+        || authority.port().is_some_and(|port| port.is_empty())
+    {
+        return Err(DownloadPreparationError::OriginChanged);
+    }
+    // Preserve the signed query byte-for-byte; only our URL-safe base64
+    // token is appended when present. The URI builder retains the fragment separately.
+    let mut query = url.query().map_or("", |q| q.as_str()).to_owned();
+    if let Some(token) = token {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str("token=");
+        query.push_str(token);
+    }
+    let query_ref = (!query.is_empty())
+        .then(|| EStr::new(&query).ok_or(DownloadPreparationError::InvalidQuery))
+        .transpose()?;
+    let url = Uri::builder()
+        .scheme(url.scheme())
+        .authority(authority)
+        .path(url.path())
+        .optional(|builder, query_ref| builder.query(query_ref), query_ref)
+        .optional(
+            |builder, fragment| builder.fragment(fragment),
+            url.fragment(),
+        )
+        .build()
+        .map_err(|_| DownloadPreparationError::InvalidUrl)?;
+    Ok(DownloadRequest {
+        url: url.into_string(),
+        decryption: decryption.clone(),
+    })
+}
+
 impl DownloadUtils {
     /// Decrypt an initial whole-block video prefix for disposable thumbnail
     /// decoding, matching WhatsApp Web's partial-media path. A prefix cannot be
     /// checked against the complete-file MAC/hash. NEVER treat this output as
     /// authenticated media, persist it as an original, or use it for playback.
     /// Complete payloads must use the authenticated download/decrypt APIs.
-    pub fn decrypt_video_preview_prefix(bytes: &mut [u8], media_key: &[u8]) -> Result<()> {
+    pub fn decrypt_video_preview_prefix(
+        bytes: &mut [u8],
+        media_key: &[u8],
+    ) -> Result<(), MediaDecryptionError> {
         use aes::cipher::KeyIvInit;
-        if media_key.len() != 32 || bytes.is_empty() || !bytes.len().is_multiple_of(AES_BLOCK_SIZE) {
-            return Err(anyhow!("invalid video preview prefix"));
+        if media_key.len() != 32 || bytes.is_empty() || !bytes.len().is_multiple_of(AES_BLOCK_SIZE)
+        {
+            return Err(MediaDecryptionError::InvalidFinalMediaSize);
         }
         let (iv, key, _) = Self::get_media_keys(media_key, MediaType::Video)?;
         let mut cbc = cbc::Decryptor::<aes::Aes256>::new(&key.into(), &iv.into());
         cbc_decrypt_blocks(&mut cbc, bytes);
         Ok(())
     }
+
     /// Checks transport metadata before acquiring a CDN route or sending HTTP.
     /// Optional hashes remain optional; present hashes must be SHA-256 digests.
     /// Raw transport keys retain their HKDF input contract. The SDK's owned
     /// parameter container separately guarantees a 32-byte media key.
     pub fn validate_download_metadata(
         downloadable: &dyn Downloadable,
-    ) -> std::result::Result<(), DownloadPreparationError> {
+    ) -> Result<(), DownloadPreparationError> {
         let encrypted = downloadable.is_encrypted();
         let media_type = downloadable.app_info();
         if encrypted && !media_type.is_encrypted() {
@@ -635,17 +1168,31 @@ impl DownloadUtils {
             if downloadable.direct_path().is_none() {
                 return Err(DownloadPreparationError::MissingDirectPath);
             }
-            if encrypted && downloadable.file_enc_sha256().is_none() {
+            if encrypted
+                && downloadable.requires_encrypted_hash()
+                && downloadable.file_enc_sha256().is_none()
+            {
                 return Err(DownloadPreparationError::MissingEncryptedHash);
             }
         }
         Ok(())
     }
 
+    #[inline]
     pub fn prepare_download_requests(
         downloadable: &dyn Downloadable,
         route: &MediaRoute,
-    ) -> Result<Vec<DownloadRequest>> {
+    ) -> Result<Vec<DownloadRequest>, DownloadPreparationError> {
+        Self::prepare_download_requests_with_hosts(downloadable, &route.hosts)
+    }
+
+    /// Prepare requests using borrowed route hosts, without a temporary owned route.
+    /// Applies the same origin and metadata validation as [`Self::prepare_download_requests`].
+    #[inline(never)]
+    pub fn prepare_download_requests_with_hosts(
+        downloadable: &dyn Downloadable,
+        hosts: &[MediaHost],
+    ) -> Result<Vec<DownloadRequest>, DownloadPreparationError> {
         Self::validate_download_metadata(downloadable)?;
         let is_encrypted = downloadable.is_encrypted();
         let media_type = downloadable.app_info();
@@ -667,9 +1214,11 @@ impl DownloadUtils {
             MediaDecryption::Plaintext { file_sha256 }
         };
 
-        // Static URL: use directly without host construction.
-        // WhatsApp Web uses staticUrl for newsletter CDN media.
+        // WA Web `WAWebMediaUrlAllowlist.isAllowedMediaUrl` checks HTTPS and
+        // whatsapp.net. Always enforce it here, independently of its A/B gate.
+        // Other CDNs require an explicit route; transport must not follow redirects.
         if let Some(static_url) = downloadable.static_url() {
+            validate_static_media_url(static_url, hosts)?;
             return Ok(vec![DownloadRequest {
                 url: static_url.to_string(),
                 decryption,
@@ -680,100 +1229,25 @@ impl DownloadUtils {
             .direct_path()
             .ok_or(DownloadPreparationError::MissingDirectPath)?;
 
-        // Encrypted media uses file_enc_sha256 as URL token,
+        // Encrypted media uses file_enc_sha256 as URL token when required/present,
         // unencrypted (newsletter) uses file_sha256 instead.
         let token = if is_encrypted {
-            let hash = downloadable
-                .file_enc_sha256()
-                .ok_or(DownloadPreparationError::MissingEncryptedHash)?;
-            BASE64_URL_SAFE_NO_PAD.encode(hash)
+            match downloadable.file_enc_sha256() {
+                Some(hash) => Some(BASE64_URL_SAFE_NO_PAD.encode(hash)),
+                None if !downloadable.requires_encrypted_hash() => None,
+                None => return Err(DownloadPreparationError::MissingEncryptedHash),
+            }
         } else {
             let hash = downloadable
                 .file_sha256()
                 .ok_or(DownloadPreparationError::MissingPlaintextHash)?;
-            BASE64_URL_SAFE_NO_PAD.encode(hash)
+            Some(BASE64_URL_SAFE_NO_PAD.encode(hash))
         };
 
-        let candidates = route.hosts.iter().map(|host| -> Result<DownloadRequest> {
-            use fluent_uri::{Uri, UriRef, component::Host, pct_enc::EStr};
-
-            let base = Uri::parse(format!("https://{}/", host.hostname))
-                .map_err(|_| DownloadPreparationError::InvalidRouteHost)?;
-            let base_authority = base
-                .authority()
-                .ok_or(DownloadPreparationError::InvalidRouteHost)?;
-            // CDN authorities must be DNS names or IP literals, not arbitrary
-            // RFC reg-names that an HTTP backend might interpret differently.
-            let valid_host = match base_authority.host_parsed() {
-                Host::IpvFuture { .. } => false,
-                Host::RegName(name) => {
-                    !name.is_empty()
-                        && name
-                            .as_str()
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-                }
-                _ => true,
-            };
-            if !valid_host
-                || base_authority.userinfo().is_some()
-                || base.path().as_str() != "/"
-                || base.query().is_some()
-                || base.fragment().is_some()
-                || base_authority.port().is_some_and(|port| port.is_empty())
-            {
-                return Err(DownloadPreparationError::InvalidRouteHost.into());
-            }
-            let base_port = base_authority
-                .port_to_u16()
-                .map_err(|_| DownloadPreparationError::InvalidRoutePort)?
-                .unwrap_or(443);
-            // Signed CDN references are already URI-encoded. Reject malformed
-            // escapes, raw whitespace and backslashes instead of repairing them.
-            let url = UriRef::parse(direct_path)
-                .map_err(|_| DownloadPreparationError::InvalidDirectPath)?
-                .resolve_against(&base)
-                .map_err(|_| DownloadPreparationError::InvalidDirectPath)?;
-            let authority = url
-                .authority()
-                .ok_or(DownloadPreparationError::OriginChanged)?;
-            if url.scheme() != base.scheme()
-                || !same_media_host(authority.host(), base_authority.host())
-                || authority
-                    .port_to_u16()
-                    .map_err(|_| DownloadPreparationError::InvalidDirectPathPort)?
-                    .unwrap_or(443)
-                    != base_port
-                || authority.userinfo().is_some()
-                || authority.port().is_some_and(|port| port.is_empty())
-            {
-                return Err(DownloadPreparationError::OriginChanged.into());
-            }
-            // Preserve the signed query byte-for-byte; only our URL-safe base64
-            // token is appended. The URI builder retains the fragment separately.
-            let mut query = url.query().map_or("", |q| q.as_str()).to_owned();
-            if !query.is_empty() {
-                query.push('&');
-            }
-            query.push_str("token=");
-            query.push_str(&token);
-            let url = Uri::builder()
-                .scheme(url.scheme())
-                .authority(authority)
-                .path(url.path())
-                .query(EStr::new(&query).ok_or(DownloadPreparationError::InvalidQuery)?)
-                .optional(
-                    |builder, fragment| builder.fragment(fragment),
-                    url.fragment(),
-                )
-                .build()
-                .map_err(|_| DownloadPreparationError::InvalidUrl)?;
-            Ok(DownloadRequest {
-                url: url.into_string(),
-                decryption: decryption.clone(),
-            })
+        let candidates = hosts.iter().map(|host| {
+            build_host_download_request(host, direct_path, token.as_deref(), &decryption)
         });
-        let mut requests = Vec::with_capacity(route.hosts.len());
+        let mut requests = Vec::with_capacity(hosts.len());
         let mut last_error = None;
         for candidate in candidates {
             match candidate {
@@ -796,15 +1270,17 @@ impl DownloadUtils {
     /// Used for newsletter/channel media which is not encrypted but
     /// still needs integrity verification (matches WhatsApp Web's
     /// `validateFilehash()` call for unencrypted downloads).
-    pub fn validate_plaintext_sha256(data: &[u8], expected_sha256: &[u8]) -> Result<()> {
+    pub fn validate_plaintext_sha256(
+        data: &[u8],
+        expected_sha256: &[u8],
+    ) -> Result<(), MediaDecryptionError> {
         use sha2::Digest;
         let actual = Sha256::digest(data);
         if actual.as_slice() != expected_sha256 {
-            return Err(anyhow!(
-                "SHA-256 mismatch for plaintext media: expected {}, got {}",
-                hex::encode(expected_sha256),
-                hex::encode(actual),
-            ));
+            return Err(MediaDecryptionError::PlaintextChecksumMismatch {
+                expected: hex::encode(expected_sha256),
+                got: hex::encode(actual),
+            });
         }
         Ok(())
     }
@@ -818,7 +1294,7 @@ impl DownloadUtils {
         mut reader: R,
         expected_sha256: &[u8],
         writer: &mut W,
-    ) -> Result<u64> {
+    ) -> Result<u64, MediaDecryptionError> {
         use sha2::Digest;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 8 * 1024];
@@ -834,7 +1310,7 @@ impl DownloadUtils {
         }
         let actual = hasher.finalize();
         if actual.as_slice() != expected_sha256 {
-            return Err(anyhow!("SHA-256 mismatch for plaintext media"));
+            return Err(MediaDecryptionError::PlaintextHashMismatch);
         }
         Ok(total)
     }
@@ -854,7 +1330,7 @@ impl DownloadUtils {
         media_key: &[u8],
         app_info: MediaType,
         writer: &mut W,
-    ) -> Result<u64> {
+    ) -> Result<u64, MediaDecryptionError> {
         Self::decrypt_stream_to_writer_with_hashes(reader, media_key, app_info, None, None, writer)
     }
 
@@ -869,118 +1345,20 @@ impl DownloadUtils {
         expected_enc_sha256: Option<&[u8]>,
         expected_sha256: Option<&[u8]>,
         writer: &mut W,
-    ) -> Result<u64> {
-        use aes::Aes256;
-        use aes::cipher::{KeyInit, KeyIvInit};
-        use sha2::Digest;
-
-        let mut encrypted_hasher = expected_enc_sha256.map(|_| Sha256::new());
-        let mut plaintext_hasher = expected_sha256.map(|_| Sha256::new());
-
-        let (iv, cipher_key, mac_key) = Self::get_media_keys(media_key, app_info)?;
-
-        let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mac_key)
-            .map_err(|_| anyhow!("Failed to init HMAC"))?;
-        hmac.update(&iv);
-
-        // Holds the AES key schedule and the CBC chaining block across refills.
-        let mut cbc = cbc::Decryptor::<Aes256>::new(&cipher_key.into(), &iv.into());
-
-        let mut bytes_written: u64 = 0;
-
-        // Single buffer: refilled from `reader` after the retained bytes, then
-        // decrypted in place so the whole batch reaches `writer` in one call.
-        // It replaces the separate read buffer and `tail`/`final_plain` vectors,
-        // and is kept to exactly `STREAM_CHUNK_SIZE` rather than that plus the
-        // carry, so the stack this holds on an embedded target is no more than
-        // the read buffer alone used to be. A refill after a carry just reads
-        // that much less; the carry is at most 41 bytes, so a whole number of
-        // blocks is always processable and the loop always advances.
-        let mut buf = [0u8; STREAM_CHUNK_SIZE];
-        let mut filled = 0usize;
-
+    ) -> Result<u64, MediaDecryptionError> {
+        let mut stream = MediaDecryptStream::new(
+            media_key,
+            app_info,
+            expected_enc_sha256.is_some(),
+            expected_sha256.is_some(),
+        )?;
         loop {
-            let n = reader.read(&mut buf[filled..])?;
+            let n = reader.read(stream.input())?;
             if n == 0 {
-                break;
+                return stream.finish(expected_enc_sha256, expected_sha256, writer);
             }
-            if let Some(hasher) = &mut encrypted_hasher {
-                // Only new bytes: the carry was hashed before it was moved.
-                hasher.update(&buf[filled..filled + n]);
-            }
-            filled += n;
-
-            // The trailing `WITHHELD` bytes can't be processed yet: until EOF we
-            // don't know whether they are ciphertext or the final MAC.
-            if filled <= WITHHELD {
-                continue;
-            }
-            let processable = (filled - WITHHELD) - ((filled - WITHHELD) % AES_BLOCK_SIZE);
-            if processable == 0 {
-                continue;
-            }
-
-            // MAC covers ciphertext, so hash before decrypting over it in place.
-            hmac.update(&buf[..processable]);
-            cbc_decrypt_blocks(&mut cbc, &mut buf[..processable]);
-            if let Some(hasher) = &mut plaintext_hasher {
-                hasher.update(&buf[..processable]);
-            }
-            writer.write_all(&buf[..processable])?;
-            bytes_written += processable as u64;
-
-            // Compact the carry to the front. It is at most 41 bytes, so this
-            // is a register-sized move rather than a shift of the whole buffer.
-            buf.copy_within(processable..filled, 0);
-            filled -= processable;
+            stream.advance(n, writer)?;
         }
-
-        let tail = &mut buf[..filled];
-        if tail.len() < WITHHELD || !(tail.len() - MEDIA_MAC_SIZE).is_multiple_of(AES_BLOCK_SIZE) {
-            return Err(anyhow!("Invalid final media size"));
-        }
-        let mac_index = tail.len() - MEDIA_MAC_SIZE;
-        let (final_ciphertext, mac_bytes) = tail.split_at_mut(mac_index);
-        hmac.update(final_ciphertext);
-        let expected_mac_full = hmac.finalize().into_bytes();
-        let expected_mac = &expected_mac_full[..MEDIA_MAC_SIZE];
-        if subtle::ConstantTimeEq::ct_eq(&*mac_bytes, expected_mac).unwrap_u8() == 0 {
-            return Err(MediaDecryptionError::InvalidMac.into());
-        }
-        if let Some((hasher, expected)) = encrypted_hasher.zip(expected_enc_sha256)
-            && hasher.finalize().as_slice() != expected
-        {
-            return Err(MediaDecryptionError::EncryptedSha256Mismatch.into());
-        }
-
-        cbc_decrypt_blocks(&mut cbc, final_ciphertext);
-        let pad_len = match final_ciphertext.last() {
-            Some(&v) => v as usize,
-            None => return Err(anyhow!("Empty plaintext after decrypt")),
-        };
-        if pad_len == 0 || pad_len > AES_BLOCK_SIZE || pad_len > final_ciphertext.len() {
-            return Err(anyhow!("Invalid PKCS7 padding"));
-        }
-        if !final_ciphertext[final_ciphertext.len() - pad_len..]
-            .iter()
-            .all(|&b| b as usize == pad_len)
-        {
-            return Err(anyhow!("Bad PKCS7 padding bytes"));
-        }
-        let final_plain = &final_ciphertext[..final_ciphertext.len() - pad_len];
-        if let Some(hasher) = &mut plaintext_hasher {
-            hasher.update(final_plain);
-        }
-        writer.write_all(final_plain)?;
-        bytes_written += final_plain.len() as u64;
-
-        if let Some((hasher, expected)) = plaintext_hasher.zip(expected_sha256)
-            && hasher.finalize().as_slice() != expected
-        {
-            return Err(MediaDecryptionError::PlaintextSha256Mismatch.into());
-        }
-
-        Ok(bytes_written)
     }
 
     /// Decrypt a media stream, returning the plaintext as a `Vec<u8>`.
@@ -991,16 +1369,17 @@ impl DownloadUtils {
         reader: R,
         media_key: &[u8],
         app_info: MediaType,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, MediaDecryptionError> {
         let mut buf = Vec::new();
         Self::decrypt_stream_to_writer(reader, media_key, app_info, &mut buf)?;
         Ok(buf)
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn get_media_keys(
         media_key: &[u8],
         app_info: MediaType,
-    ) -> Result<([u8; 16], [u8; 32], [u8; 32])> {
+    ) -> Result<([u8; 16], [u8; 32], [u8; 32]), MediaDecryptionError> {
         let mut expanded = [0u8; 112];
         crate::crypto::hkdf_sha256_into(
             media_key,
@@ -1008,16 +1387,16 @@ impl DownloadUtils {
             app_info.app_info().as_bytes(),
             &mut expanded,
         )
-        .map_err(|e| anyhow!("HKDF expand failed: {e}"))?;
+        .map_err(|e| MediaDecryptionError::HkdfExpand(e.to_string()))?;
         let iv: [u8; 16] = expanded[0..16]
             .try_into()
-            .map_err(|_| anyhow!("HKDF output has unexpected length for IV"))?;
+            .map_err(|_| MediaDecryptionError::HkdfLength("IV"))?;
         let cipher_key: [u8; 32] = expanded[16..48]
             .try_into()
-            .map_err(|_| anyhow!("HKDF output has unexpected length for cipher key"))?;
+            .map_err(|_| MediaDecryptionError::HkdfLength("cipher key"))?;
         let mac_key: [u8; 32] = expanded[48..80]
             .try_into()
-            .map_err(|_| anyhow!("HKDF output has unexpected length for MAC key"))?;
+            .map_err(|_| MediaDecryptionError::HkdfLength("MAC key"))?;
         Ok((iv, cipher_key, mac_key))
     }
 
@@ -1025,7 +1404,7 @@ impl DownloadUtils {
         encrypted_payload: &[u8],
         media_key: &[u8],
         media_type: MediaType,
-    ) -> std::result::Result<Vec<u8>, MediaDecryptionError> {
+    ) -> Result<Vec<u8>, MediaDecryptionError> {
         let mut output = encrypted_payload.to_vec();
         Self::verify_and_decrypt_in_place(&mut output, media_key, media_type)?;
         Ok(output)
@@ -1044,7 +1423,59 @@ impl DownloadUtils {
         encrypted_payload: &mut Vec<u8>,
         media_key: &[u8],
         media_type: MediaType,
-    ) -> std::result::Result<(), MediaDecryptionError> {
+    ) -> Result<(), MediaDecryptionError> {
+        Self::verify_and_decrypt_using(
+            encrypted_payload,
+            media_key,
+            media_type,
+            |key, iv, ciphertext| Ok(hmac_sha256_two_part(key, iv, ciphertext)),
+            |buffer, key, iv| aes_256_cbc_decrypt_in_place(buffer, key, iv),
+        )
+    }
+
+    /// Authenticate media and decrypt through the caller's symmetric backend.
+    /// CBC decryption is called only after the media MAC authenticates and the
+    /// ciphertext has a valid block length.
+    pub fn verify_and_decrypt_in_place_with_provider(
+        provider: &dyn crate::libsignal::crypto::SymmetricCryptoProvider,
+        encrypted_payload: &mut Vec<u8>,
+        media_key: &[u8],
+        media_type: MediaType,
+    ) -> Result<(), MediaDecryptionError> {
+        Self::verify_and_decrypt_using(
+            encrypted_payload,
+            media_key,
+            media_type,
+            |key, iv, ciphertext| provider.hmac_sha256(key, &[iv, ciphertext]),
+            |buffer, key, iv| {
+                let ciphertext_len = buffer.len();
+                provider
+                    .aes_256_cbc_decrypt_in_place(key, iv, buffer)
+                    .map_err(AesCbcDecryptionError::Provider)?;
+                if !ciphertext_len
+                    .checked_sub(buffer.len())
+                    .is_some_and(|padding| (1..=AES_BLOCK_SIZE).contains(&padding))
+                {
+                    return Err(AesCbcDecryptionError::Provider(
+                        crate::libsignal::crypto::CryptoProviderError::BackendFailed,
+                    ));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn verify_and_decrypt_using(
+        encrypted_payload: &mut Vec<u8>,
+        media_key: &[u8],
+        media_type: MediaType,
+        mac: impl FnOnce(
+            &[u8; 32],
+            &[u8; 16],
+            &[u8],
+        ) -> Result<[u8; 32], crate::libsignal::crypto::CryptoProviderError>,
+        decrypt: impl FnOnce(&mut Vec<u8>, &[u8; 32], &[u8; 16]) -> Result<(), AesCbcDecryptionError>,
+    ) -> Result<(), MediaDecryptionError> {
         if encrypted_payload.len() <= MEDIA_MAC_SIZE {
             return Err(MediaDecryptionError::PayloadTooShort);
         }
@@ -1055,8 +1486,8 @@ impl DownloadUtils {
             .map_err(|_| MediaDecryptionError::PayloadTooShort)?;
         let (iv, cipher_key, mac_key) = Self::get_media_keys(media_key, media_type)?;
 
-        let computed_mac_full =
-            hmac_sha256_two_part(&mac_key, &iv, &encrypted_payload[..ciphertext_len]);
+        let computed_mac_full = mac(&mac_key, &iv, &encrypted_payload[..ciphertext_len])
+            .map_err(MediaDecryptionError::MacProvider)?;
         if subtle::ConstantTimeEq::ct_eq(&computed_mac_full[..MEDIA_MAC_SIZE], &received_mac)
             .unwrap_u8()
             == 0
@@ -1070,8 +1501,7 @@ impl DownloadUtils {
         }
 
         encrypted_payload.truncate(ciphertext_len);
-        aes_256_cbc_decrypt_in_place(encrypted_payload, &cipher_key, &iv)
-            .map_err(MediaDecryptionError::Decryption)
+        decrypt(encrypted_payload, &cipher_key, &iv).map_err(MediaDecryptionError::Decryption)
     }
 
     /// Authenticate and decrypt in the same allocation, then verify the declared
@@ -1084,10 +1514,44 @@ impl DownloadUtils {
         media_type: MediaType,
         expected_enc_sha256: Option<&[u8]>,
         expected_sha256: Option<&[u8]>,
-    ) -> std::result::Result<(), MediaDecryptionError> {
+    ) -> Result<(), MediaDecryptionError> {
+        Self::verify_and_decrypt_with_hashes_using(
+            encrypted_payload,
+            expected_enc_sha256,
+            expected_sha256,
+            |payload| Self::verify_and_decrypt_in_place(payload, media_key, media_type),
+        )
+    }
+
+    pub fn verify_and_decrypt_in_place_with_hashes_and_provider(
+        provider: &dyn crate::libsignal::crypto::SymmetricCryptoProvider,
+        encrypted_payload: &mut Vec<u8>,
+        media_key: &[u8],
+        media_type: MediaType,
+        expected_enc_sha256: Option<&[u8]>,
+        expected_sha256: Option<&[u8]>,
+    ) -> Result<(), MediaDecryptionError> {
+        Self::verify_and_decrypt_with_hashes_using(
+            encrypted_payload,
+            expected_enc_sha256,
+            expected_sha256,
+            |payload| {
+                Self::verify_and_decrypt_in_place_with_provider(
+                    provider, payload, media_key, media_type,
+                )
+            },
+        )
+    }
+
+    fn verify_and_decrypt_with_hashes_using(
+        encrypted_payload: &mut Vec<u8>,
+        expected_enc_sha256: Option<&[u8]>,
+        expected_sha256: Option<&[u8]>,
+        decrypt: impl FnOnce(&mut Vec<u8>) -> Result<(), MediaDecryptionError>,
+    ) -> Result<(), MediaDecryptionError> {
         use sha2::Digest;
         let encrypted_digest = expected_enc_sha256.map(|_| Sha256::digest(&*encrypted_payload));
-        Self::verify_and_decrypt_in_place(encrypted_payload, media_key, media_type)?;
+        decrypt(encrypted_payload)?;
         if let Some((actual, expected)) = encrypted_digest.zip(expected_enc_sha256)
             && actual.as_slice() != expected
         {
@@ -1435,10 +1899,13 @@ mod tests {
             }
         }
 
-        for len in [0, 1, 15, 16, 17, 8191, 8192, 8193, 32781] {
+        for len in [
+            0, 1, 15, 16, 17, 25, 26, 27, 63, 64, 65, 79, 80, 81, 89, 90, 91, 127, 128, 129, 8127,
+            8128, 8129, 8191, 8192, 8193, 32781,
+        ] {
             let plaintext = vec![0x59; len];
             let enc = crate::upload::encrypt_media(&plaintext, MediaType::Image).unwrap();
-            for chunk in [1, 7, 10, 16, 31, 8192] {
+            for chunk in [1, 7, 10, 16, 31, 63, 64, 65, 89, 90, 127, 128, 129, 8192] {
                 let mut output = Cursor::new(Vec::new());
                 let written = DownloadUtils::decrypt_stream_to_writer_with_hashes(
                     ShortReads {
@@ -1525,6 +1992,59 @@ mod tests {
     }
 
     #[test]
+    fn streamed_batches_still_require_complete_authenticated_input() {
+        let plaintext = vec![0x59; 20_000];
+        let enc = crate::upload::encrypt_media(&plaintext, MediaType::Image).unwrap();
+        let decode = |data: &[u8], encrypted_hash: &[u8], plaintext_hash: &[u8]| {
+            let mut output = Vec::new();
+            let result = DownloadUtils::decrypt_stream_to_writer_with_hashes(
+                data,
+                &enc.media_key,
+                MediaType::Image,
+                Some(encrypted_hash),
+                Some(plaintext_hash),
+                &mut output,
+            );
+            (result, output)
+        };
+        for removed in 1..=128 {
+            let (result, _) = decode(
+                &enc.data_to_upload[..enc.data_to_upload.len() - removed],
+                &enc.file_enc_sha256,
+                &enc.file_sha256,
+            );
+            assert!(result.is_err(), "accepted a prefix missing {removed} bytes");
+        }
+        let mut corrupt = enc.data_to_upload.clone();
+        corrupt[8192] ^= 1;
+        let (result, output) = decode(&corrupt, &enc.file_enc_sha256, &enc.file_sha256);
+        assert!(!output.is_empty(), "fixture must exercise emitted batches");
+        assert!(matches!(
+            result.unwrap_err(),
+            MediaDecryptionError::InvalidMac
+        ));
+        for (encrypted, plaintext_hash, expected) in [
+            (
+                &[0; 32],
+                &enc.file_sha256,
+                MediaDecryptionError::EncryptedSha256Mismatch,
+            ),
+            (
+                &enc.file_enc_sha256,
+                &[0; 32],
+                MediaDecryptionError::PlaintextSha256Mismatch,
+            ),
+        ] {
+            let (result, _) = decode(&enc.data_to_upload, encrypted, plaintext_hash);
+            let actual = result.unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected)
+            );
+        }
+    }
+
+    #[test]
     fn hash_checked_decryption_distinguishes_absent_and_incorrect_hashes() {
         let plaintext = b"independent hash checks";
         let enc = crate::upload::encrypt_media(plaintext, MediaType::Image).unwrap();
@@ -1569,8 +2089,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(matches!(
-                error.downcast_ref::<MediaDecryptionError>(),
-                Some(MediaDecryptionError::PlaintextSha256Mismatch)
+                error,
+                MediaDecryptionError::PlaintextSha256Mismatch
             ));
             let error = DownloadUtils::verify_and_decrypt_in_place_with_hashes(
                 &mut enc.data_to_upload.clone(),
@@ -1659,7 +2179,7 @@ mod tests {
     /// Every variant. The exhaustive match in
     /// `every_media_type_builds_download_urls` is what forces a new
     /// one to be named here instead of silently skipping the URL assertions.
-    const ALL_MEDIA_TYPES: [MediaType; 16] = [
+    const ALL_MEDIA_TYPES: [MediaType; 18] = [
         MediaType::Image,
         MediaType::Video,
         MediaType::Audio,
@@ -1674,6 +2194,8 @@ mod tests {
         MediaType::ProductCatalogImage,
         MediaType::MusicArtwork,
         MediaType::NewsletterMusicArtwork,
+        MediaType::Ptt,
+        MediaType::Gif,
         MediaType::DocumentThumbnail,
         MediaType::VideoThumbnail,
     ];
@@ -1760,6 +2282,32 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn incremental_decrypt_checks_complete_authenticated_input() {
+        let plaintext = vec![0x59; 20_000];
+        let encrypted = crate::upload::encrypt_media(&plaintext, MediaType::Image).unwrap();
+        let decode = |ciphertext: &[u8]| {
+            let mut output = Vec::new();
+            let mut stream =
+                MediaDecryptStream::new(&encrypted.media_key, MediaType::Image, true, true)
+                    .unwrap();
+            for chunk in ciphertext.chunks(5003) {
+                stream.push(chunk, &mut output).unwrap();
+            }
+            let result = stream.finish(
+                Some(&encrypted.file_enc_sha256),
+                Some(&encrypted.file_sha256),
+                &mut output,
+            );
+            (result, output)
+        };
+        let (result, output) = decode(&encrypted.data_to_upload);
+        assert_eq!(result.unwrap(), plaintext.len() as u64);
+        assert_eq!(output, plaintext);
+        let (result, _) = decode(&encrypted.data_to_upload[..encrypted.data_to_upload.len() - 1]);
+        assert!(result.is_err());
     }
 
     #[test]
@@ -2104,7 +2652,7 @@ mod tests {
     fn transport_validation_preserves_optional_metadata_and_raw_keys() {
         let mut media = MockDownloadable {
             direct_path: None,
-            static_url: Some("https://cdn.example/static?signature=unchanged#fragment".into()),
+            static_url: Some("https://mmg.whatsapp.net/static?signature=unchanged#fragment".into()),
             media_key: Some(vec![1; 16]),
             file_sha256: None,
             file_enc_sha256: None,
@@ -2246,6 +2794,8 @@ mod tests {
                 | MediaType::ProductCatalogImage
                 | MediaType::MusicArtwork
                 | MediaType::NewsletterMusicArtwork
+                | MediaType::Ptt
+                | MediaType::Gif
                 | MediaType::DocumentThumbnail
                 | MediaType::VideoThumbnail => {}
             }
@@ -2312,10 +2862,47 @@ mod tests {
     }
 
     #[test]
+    fn static_media_origins_fail_closed_and_allow_explicit_tls_fixtures() {
+        let default_route = MediaRoute::default_hosts();
+        for url in [
+            "http://mmg.whatsapp.net/file",
+            "https://127.0.0.1/file",
+            "https://[::1]/file",
+            "https://localhost/file",
+            "https://mmg.whatsapp.net.evil.example/file",
+            "https://mmg.whatsapp.net@localhost/file",
+            "https://mmg.whatsapp.net:8443/file",
+            "file:///etc/passwd",
+            "https://mmg.whatsapp.net:/file",
+            "https://%6dmg.whatsapp.net/file",
+        ] {
+            assert!(
+                validate_static_media_url(url, &default_route.hosts).is_err(),
+                "{url}"
+            );
+        }
+        assert!(
+            validate_static_media_url("https://mmg.whatsapp.net/file", &default_route.hosts)
+                .is_ok()
+        );
+        assert!(
+            validate_static_media_url(
+                "https://scontent.example.fbcdn.net/file",
+                &default_route.hosts
+            )
+            .is_err()
+        );
+        let local = MediaRoute::new(vec![MediaHost::new("127.0.0.1:8443")]);
+        assert!(validate_static_media_url("https://127.0.0.1:8443/file", &local.hosts).is_ok());
+        assert!(validate_static_media_url("https://127.0.0.1:8444/file", &local.hosts).is_err());
+        assert!(validate_static_media_url("http://127.0.0.1:8443/file", &local.hosts).is_err());
+    }
+
+    #[test]
     fn prepare_requests_static_url() {
         let d = MockDownloadable {
             direct_path: Some("/unused".into()),
-            static_url: Some("https://static.cdn.example.com/media/abc123".into()),
+            static_url: Some("https://static.whatsapp.net/media/abc123".into()),
             media_key: None,
             file_sha256: Some(vec![5; 32]),
             file_enc_sha256: None,
@@ -2324,7 +2911,7 @@ mod tests {
         let reqs = DownloadUtils::prepare_download_requests(&d, &mock_route()).unwrap();
         // Static URL bypasses host construction → single request
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].url, "https://static.cdn.example.com/media/abc123");
+        assert_eq!(reqs[0].url, "https://static.whatsapp.net/media/abc123");
         assert!(matches!(
             &reqs[0].decryption,
             MediaDecryption::Plaintext { .. }
@@ -2335,7 +2922,7 @@ mod tests {
     fn prepare_requests_static_url_needs_no_hosts() {
         let d = MockDownloadable {
             direct_path: Some("/unused".into()),
-            static_url: Some("https://static.cdn.example.com/media/abc123".into()),
+            static_url: Some("https://static.whatsapp.net/media/abc123".into()),
             media_key: None,
             file_sha256: Some(vec![5; 32]),
             file_enc_sha256: None,
@@ -2344,7 +2931,7 @@ mod tests {
         let reqs =
             DownloadUtils::prepare_download_requests(&d, &MediaRoute::new(Vec::new())).unwrap();
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].url, "https://static.cdn.example.com/media/abc123");
+        assert_eq!(reqs[0].url, "https://static.whatsapp.net/media/abc123");
     }
 
     #[test]
@@ -2420,6 +3007,41 @@ mod tests {
     }
 
     #[test]
+    fn media_mac_provider_failure_is_named_without_running_cbc_or_mutating_input() {
+        use crate::libsignal::crypto::{CryptoProviderError, SymmetricCryptoProvider};
+        struct Unavailable;
+        impl SymmetricCryptoProvider for Unavailable {
+            fn hmac_sha256(&self, _: &[u8], _: &[&[u8]]) -> Result<[u8; 32], CryptoProviderError> {
+                Err(CryptoProviderError::BackendFailed)
+            }
+            fn aes_256_cbc_decrypt_in_place(
+                &self,
+                _: &[u8; 32],
+                _: &[u8; 16],
+                _: &mut Vec<u8>,
+            ) -> Result<(), CryptoProviderError> {
+                panic!("CBC must not run after MAC provider failure")
+            }
+        }
+        let mut input = vec![7; 26];
+        let error = DownloadUtils::verify_and_decrypt_in_place_with_provider(
+            &Unavailable,
+            &mut input,
+            &[3; 32],
+            MediaType::Image,
+        )
+        .unwrap_err();
+        assert_eq!(input, vec![7; 26]);
+        assert!(error.to_string().contains("MAC"));
+        assert!(!error.to_string().contains("AES-CBC"));
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<CryptoProviderError>(),
+            Some(CryptoProviderError::BackendFailed)
+        ));
+    }
+    #[test]
     fn media_decryption_mac_preserves_crypto_error_source() {
         let inner = CryptoError::UnknownAlgorithm("MAC", "BogusAlg".into());
         let mde = MediaDecryptionError::Mac(inner);
@@ -2428,5 +3050,302 @@ mod tests {
             .downcast_ref::<CryptoError>()
             .expect("downcasts to CryptoError");
         assert!(matches!(ce, CryptoError::UnknownAlgorithm("MAC", _)));
+    }
+
+    #[test]
+    fn optional_encrypted_hash_omits_token_and_preserves_signed_query() {
+        struct ReuploadRef<'a> {
+            direct_path: &'a str,
+            media_key: &'a [u8],
+            file_sha256: &'a [u8],
+        }
+        impl Downloadable for ReuploadRef<'_> {
+            fn direct_path(&self) -> Option<&str> {
+                Some(self.direct_path)
+            }
+            fn media_key(&self) -> Option<&[u8]> {
+                Some(self.media_key)
+            }
+            fn file_enc_sha256(&self) -> Option<&[u8]> {
+                None
+            }
+            fn file_sha256(&self) -> Option<&[u8]> {
+                Some(self.file_sha256)
+            }
+            fn file_length(&self) -> Option<u64> {
+                None
+            }
+            fn app_info(&self) -> MediaType {
+                MediaType::Video
+            }
+            fn requires_encrypted_hash(&self) -> bool {
+                false
+            }
+        }
+
+        let key = [7u8; 32];
+        let plaintext = b"re-uploaded video payload";
+        let enc =
+            crate::upload::encrypt_media_with_key(plaintext, MediaType::Video, Some(&key)).unwrap();
+        let with_query = ReuploadRef {
+            direct_path: "/v/t62.7118-24/retried.enc?ccb=11-4&oh=01_abc&oe=65BCEDEA",
+            media_key: &key,
+            file_sha256: &enc.file_sha256,
+        };
+        let requests =
+            DownloadUtils::prepare_download_requests(&with_query, &mock_route()).unwrap();
+        assert_eq!(
+            requests[0].url,
+            "https://cdn1.example.com/v/t62.7118-24/retried.enc?ccb=11-4&oh=01_abc&oe=65BCEDEA"
+        );
+
+        let without_query = ReuploadRef {
+            direct_path: "/v/t62.7118-24/retried.enc",
+            media_key: &key,
+            file_sha256: &enc.file_sha256,
+        };
+        let requests =
+            DownloadUtils::prepare_download_requests(&without_query, &mock_route()).unwrap();
+        assert_eq!(
+            requests[0].url,
+            "https://cdn1.example.com/v/t62.7118-24/retried.enc"
+        );
+    }
+}
+
+/// Immutable host-selected mobile CDN profile. Values are artifact/profile inputs,
+/// never a discovered current version. Origin is absent unless the host explicitly selects a validated adapted profile.
+/// Native routes follow pinned Zapo constants.ts and whalibmob MediaService.js;
+/// these references are not official APK qualification.
+///
+/// Source pins: Zapo `bceb268c846763a2cd0b494da830a54aacdc3818`,
+/// `src/media/constants.ts`; whalibmob `8f50db4c586534dc0af4d13b26bdd09ef42660c0`,
+/// `lib/MediaService.js` (`mediaHeaders`, `mediaPathFor`). Cobalt
+/// `cb9fbf172507626948fbc3611d0a6fb00bb3a0f1` uses an adapted Web Origin in
+/// `LiveMediaConnectionService.tryUpload`; select that Origin explicitly via
+/// [`Self::new`] rather than inheriting it into the native profile.
+#[derive(Clone)]
+pub struct MobileMediaHttpProfile {
+    user_agent: std::sync::Arc<str>,
+    origin: Option<std::sync::Arc<str>>,
+    upload_routes: std::sync::Arc<[(MediaType, String)]>,
+}
+
+impl crate::stats::HeapSize for MobileMediaHttpProfile {
+    fn heap_bytes(&self) -> usize {
+        let arc_header = 2 * size_of::<usize>();
+        arc_header
+            + self.user_agent.len()
+            + self
+                .origin
+                .as_ref()
+                .map_or(0, |value| arc_header + value.len())
+            + arc_header
+            + size_of_val(self.upload_routes.as_ref())
+            + self
+                .upload_routes
+                .iter()
+                .map(|(_, path)| path.capacity())
+                .sum::<usize>()
+    }
+}
+impl MobileMediaHttpProfile {
+    pub fn new(
+        user_agent: String,
+        origin: Option<String>,
+        upload_routes: Vec<(MediaType, String)>,
+    ) -> Result<Self, MobileMediaHttpProfileError> {
+        if user_agent.trim().is_empty()
+            || user_agent.len() > 1024
+            || !user_agent.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            || upload_routes.len() > 64
+        {
+            return Err(MobileMediaHttpProfileError::InvalidProfile);
+        }
+        if let Some(value) = &origin {
+            if value.len() > 512 {
+                return Err(MobileMediaHttpProfileError::InvalidOrigin);
+            }
+            use fluent_uri::{Uri, component::Host};
+            let parsed = Uri::parse(value.as_str())
+                .map_err(|_| MobileMediaHttpProfileError::InvalidOrigin)?;
+            let authority = parsed
+                .authority()
+                .ok_or(MobileMediaHttpProfileError::InvalidOrigin)?;
+            let host_valid = match authority.host_parsed() {
+                Host::IpvFuture { .. } => false,
+                Host::RegName(name) => {
+                    !name.is_empty()
+                        && name
+                            .as_str()
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                }
+                _ => true,
+            };
+            if parsed.scheme().as_str() != "https"
+                || !host_valid
+                || authority.userinfo().is_some()
+                || !parsed.path().is_empty()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || authority.port().is_some_and(|p| p.is_empty())
+                || authority.port_to_u16().is_err()
+            {
+                return Err(MobileMediaHttpProfileError::InvalidOrigin);
+            }
+        }
+        for (index, (kind, path)) in upload_routes.iter().enumerate() {
+            if upload_routes[..index].iter().any(|(old, _)| old == kind)
+                || path.len() > 128
+                || !path.starts_with('/')
+                || path.ends_with('/')
+                || path.contains("..")
+                || path.contains("//")
+                || !path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
+            {
+                return Err(MobileMediaHttpProfileError::InvalidUploadRoute);
+            }
+        }
+        Ok(Self {
+            user_agent: user_agent.into(),
+            origin: origin.map(Into::into),
+            upload_routes: upload_routes.into(),
+        })
+    }
+    /// Explicit native routing profile; the caller supplies the exact versioned UA.
+    pub fn native_mms(user_agent: String) -> Result<Self, MobileMediaHttpProfileError> {
+        Self::new(
+            user_agent,
+            None,
+            vec![
+                (MediaType::Sticker, "/mms/sticker".into()),
+                (MediaType::Ptt, "/mms/ptt".into()),
+                (MediaType::Gif, "/mms/gif".into()),
+            ],
+        )
+    }
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+    pub fn upload_path(&self, kind: MediaType) -> &str {
+        self.upload_routes
+            .iter()
+            .find(|(candidate, _)| *candidate == kind)
+            .map(|(_, path)| path.as_str())
+            .unwrap_or_else(|| kind.upload_path())
+    }
+    pub fn apply(&self, mut request: crate::net::HttpRequest) -> crate::net::HttpRequest {
+        request.headers.retain(|name, _| {
+            !name.eq_ignore_ascii_case("origin") && !name.eq_ignore_ascii_case("user-agent")
+        });
+        request = request.with_header("User-Agent", self.user_agent());
+        if let Some(origin) = self.origin() {
+            request = request.with_header("Origin", origin);
+        }
+        request
+    }
+}
+
+#[cfg(test)]
+mod mobile_media_profile_tests {
+    use super::*;
+    #[test]
+    fn native_routes_keep_web_routes_and_hkdf_contexts_separate() {
+        let profile = MobileMediaHttpProfile::native_mms("WhatsApp/synthetic A".into()).unwrap();
+        for (kind, web, native, context) in [
+            (
+                MediaType::Ptt,
+                "/mms/audio",
+                "/mms/ptt",
+                "WhatsApp Audio Keys",
+            ),
+            (
+                MediaType::Gif,
+                "/mms/video",
+                "/mms/gif",
+                "WhatsApp Video Keys",
+            ),
+            (
+                MediaType::Sticker,
+                "/mms/image",
+                "/mms/sticker",
+                "WhatsApp Image Keys",
+            ),
+        ] {
+            assert_eq!(kind.upload_path(), web);
+            assert_eq!(profile.upload_path(kind), native);
+            assert_eq!(kind.app_info(), context);
+        }
+    }
+    #[test]
+    fn native_voice_and_gif_routes_do_not_change_encrypted_bytes() {
+        for (native, shared) in [
+            (MediaType::Ptt, MediaType::Audio),
+            (MediaType::Gif, MediaType::Video),
+        ] {
+            let key = [41; 32];
+            let bytes = b"same plaintext, key and crypto context";
+            let actual = crate::upload::encrypt_media_with_key(bytes, native, Some(&key)).unwrap();
+            let expected =
+                crate::upload::encrypt_media_with_key(bytes, shared, Some(&key)).unwrap();
+            assert_eq!(actual.data_to_upload, expected.data_to_upload);
+            assert_eq!(actual.file_enc_sha256, expected.file_enc_sha256);
+            assert_eq!(actual.streaming_sidecar, expected.streaming_sidecar);
+        }
+    }
+
+    #[test]
+    fn profile_rejects_header_injection_ambiguous_origin_and_routes() {
+        for ua in ["", "test\r\nOrigin: injected"] {
+            assert!(MobileMediaHttpProfile::native_mms(ua.into()).is_err());
+        }
+        for origin in [
+            "http://example.com",
+            "https://user@example.com",
+            "https://example.com/path",
+            "https://example.com/",
+            "https://example.com?x=1",
+        ] {
+            assert!(
+                MobileMediaHttpProfile::new("test".into(), Some(origin.into()), vec![]).is_err()
+            );
+        }
+        for path in [
+            "//host/path",
+            "/mms/../image",
+            "/mms/image?x=1",
+            "/mms/%2fimage",
+        ] {
+            assert!(
+                MobileMediaHttpProfile::new(
+                    "test".into(),
+                    None,
+                    vec![(MediaType::Image, path.into())]
+                )
+                .is_err()
+            );
+        }
+        let profile = MobileMediaHttpProfile::new(
+            "test".into(),
+            Some("https://adapted.invalid".into()),
+            vec![],
+        )
+        .unwrap();
+        let request = profile.apply(
+            crate::net::HttpRequest::get("https://cdn.invalid/path")
+                .with_header("origin", "https://web.whatsapp.com")
+                .with_header("user-agent", "old"),
+        );
+        assert_eq!(request.headers.len(), 2);
+        assert_eq!(
+            request.headers.get("Origin").map(String::as_str),
+            Some("https://adapted.invalid")
+        );
     }
 }

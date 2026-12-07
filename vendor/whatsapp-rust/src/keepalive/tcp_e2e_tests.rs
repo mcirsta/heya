@@ -40,7 +40,7 @@ struct LoopbackTcpTransport {
 
 #[async_trait]
 impl Transport for LoopbackTcpTransport {
-    async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+    async fn send(&self, data: Bytes) -> Result<(), crate::transport::TransportError> {
         self.writer.lock().await.write_all(&data).await?;
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.write_notify.notify_one();
@@ -56,7 +56,10 @@ impl Transport for LoopbackTcpTransport {
 impl TransportFactory for LoopbackTcpFactory {
     async fn create_transport(
         &self,
-    ) -> anyhow::Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>)> {
+    ) -> Result<
+        (Arc<dyn Transport>, async_channel::Receiver<TransportEvent>),
+        crate::transport::TransportError,
+    > {
         let stream = TcpStream::connect(self.address).await?;
         let (mut reader, writer) = stream.into_split();
         let (events_tx, events_rx) = async_channel::unbounded();
@@ -231,18 +234,10 @@ async fn serve_noise_handshake(
         .map_err(|_| anyhow::anyhow!("invalid client ephemeral length"))?;
 
     let server_static = KeyPair::generate(&mut rand::rng());
-    let server_static_pub: [u8; 32] = server_static
-        .public_key
-        .public_key_bytes()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid server static key length"))?;
+    let server_static_pub = *server_static.public_key.public_key_bytes();
     let cert_chain = build_cert_chain_bytes(&server_static_pub);
     let server_eph = KeyPair::generate(&mut rand::rng());
-    let server_eph_pub: [u8; 32] = server_eph
-        .public_key
-        .public_key_bytes()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid server ephemeral length"))?;
+    let server_eph_pub = *server_eph.public_key.public_key_bytes();
 
     let mut noise = NoiseHandshake::new(NOISE_PATTERN_XX, &WA_CONN_HEADER)?;
     noise.authenticate(&client_eph);
@@ -253,7 +248,7 @@ async fn serve_noise_handshake(
     let encrypted_payload = noise.encrypt(&cert_chain)?;
     let server_hello = {
         let mut proto = wa::HandshakeMessage::default();
-        proto.server_hello = buffa::MessageField::some({
+        proto.server_hello = waproto::protobuf::MessageField::some({
             let mut proto = wa::handshake_message::ServerHello::default();
             proto.ephemeral = Some(server_eph_pub.to_vec());
             proto.r#static = Some(encrypted_static);
@@ -630,7 +625,7 @@ async fn wait_for_writes(writes: &AtomicUsize, write_notify: &tokio::sync::Notif
 
 async fn await_connected(client: &Client) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !client.is_socket_connected() || !client.is_running.load(Ordering::Acquire) {
+        while !client.is_socket_connected() || !client.driver_running(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
     })
@@ -706,7 +701,7 @@ async fn loopback_tcp_ignored_iq_survives_until_timeout_when_noise_ping_is_answe
         unrelated.await.unwrap().is_ok(),
         "the controlled peer answers the unrelated IQ"
     );
-    client.shutdown().await;
+    let _ = client.shutdown().await;
     assert!(reader.await.unwrap().is_none());
     peer.await.unwrap().unwrap();
 }
@@ -830,7 +825,7 @@ async fn loopback_tcp_keepalive_pings_after_login() {
         "a logged-in idle connection must be pinged; keepalive logs: {:?}",
         logs.records_for("Client/Keepalive")
     );
-    client.shutdown().await;
+    let _ = client.shutdown().await;
     assert!(reader.await.unwrap().is_none());
     peer.await.unwrap().unwrap();
 }

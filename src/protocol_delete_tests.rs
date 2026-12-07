@@ -2,7 +2,8 @@
 use super::*;
 use crate::archive::tests::{KEY, LID, PN, fixture};
 use whatsapp_rust::{
-    prelude::MessageBuilderExt, wacore::types::message::MessageInfo, waproto::buffa::MessageField,
+    prelude::MessageBuilderExt, wacore::types::message::MessageInfo,
+    waproto::protobuf::MessageField,
 };
 const OWNER: &str = "15550000009@s.whatsapp.net";
 const GROUP: &str = "15550000001-123456789@g.us";
@@ -33,7 +34,7 @@ fn incoming(
     info.source.is_group = chat == GROUP;
     info.id = id.into();
     info.push_name = "Synthetic sender".into();
-    info.timestamp = chrono::DateTime::from_timestamp(1_700_000_000 + stamp, 0).unwrap();
+    info.timestamp = whatsapp_rust::Timestamp::from_secs(1_700_000_000 + stamp).unwrap();
     InboundMessage::builder()
         .message(Arc::new(message))
         .info(Arc::new(info))

@@ -20,8 +20,8 @@ use wacore::voip::engine::{CallEngine, CodecDecisionSource};
 use wacore::voip::media_session::ResidentMediaSession;
 use wacore::voip::transport::RelayEndpointParams;
 use wacore::voip_control::{
-    CallDirection, MediaCommand, MediaEvent, MediaSessionSpec, MediaSetupError, VoipMediaBackend,
-    VoipMediaSession,
+    CallDirection, MediaCommand, MediaEvent, MediaSessionSpec, MediaSetupError, VideoTeardownHook,
+    VoipMediaBackend, VoipMediaSession,
 };
 
 /// Three 60 ms frames absorb scheduling jitter without building a long capture delay.
@@ -241,6 +241,9 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         };
 
         let stats = resident.install_fresh_stats_cell();
+        if let Some(hook) = ctx.on_media_connected.take() {
+            stats.on_media_connected(hook);
+        }
         // The session has owned the public event stream since reservation, and the `CallHandle`
         // already reads it through `subscribe`: signaling events published before media attaches
         // and the drive loop's media events share that one ordered stream with no install here.
@@ -308,7 +311,7 @@ fn adopt_video_state(
     registry: &wacore::voip_control::registry::CallRegistry,
     key: &wacore::voip_control::MediaSessionKey,
     session: &ResidentMediaSession,
-    teardown: Option<Box<dyn Fn() + Send + Sync>>,
+    teardown: Option<VideoTeardownHook>,
     orientations: Vec<(Option<wacore_binary::Jid>, u8)>,
 ) {
     for (participant, orientation) in orientations {
@@ -627,16 +630,22 @@ mod tests {
         // Item 3: a foreign backend cannot open a group call without the group inputs, so they ride
         // the spec rather than a separate `open` parameter. The roster carries a relay and the local
         // participant is connected, so `configure_group` accepts it and the engine reports a group.
-        let group = MediaGroupSpec::builder()
-            .call_creator(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
-            .self_jid(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
-            .initial_update(group_update())
-            .build();
-        let mut spec = spec();
-        spec.enable_media = true;
-        spec.group = Some(group);
-        let engine = build_engine(spec, tx_ids()).expect("a group spec builds a group engine");
-        assert!(engine.is_group());
+        for io in [MediaAudioIo::Encoded]
+            .into_iter()
+            .chain(cfg!(feature = "voip-mlow").then_some(MediaAudioIo::Pcm))
+        {
+            let group = MediaGroupSpec::builder()
+                .call_creator(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
+                .self_jid(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
+                .initial_update(group_update())
+                .build();
+            let mut spec = spec();
+            spec.enable_media = true;
+            spec.audio.io = io;
+            spec.group = Some(group);
+            let engine = build_engine(spec, tx_ids()).expect("a group spec builds a group engine");
+            assert!(engine.is_group());
+        }
     }
 
     fn group_update() -> wacore::types::group_call::GroupCallUpdate {

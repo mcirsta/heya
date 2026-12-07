@@ -12,7 +12,7 @@ use whatsapp_rust::{
 };
 
 fn event(setting: Setting, value: Option<i64>, stamp: Option<i64>) -> Event {
-    let time = chrono::DateTime::from_timestamp_millis(stamp.unwrap_or(0)).unwrap();
+    let time = whatsapp_rust::Timestamp::from_millis(stamp.unwrap_or(0)).unwrap();
     match setting {
         Setting::Mute => {
             let mut action = wa::sync_action_value::MuteAction::default();

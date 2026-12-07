@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 use whatsapp_rust::{
-    Client,
+    Client, ErrorChainExt,
     download::{
         ClientDownloadError, DownloadParams, DownloadWriter, Downloadable, MediaDecryptionError,
     },
@@ -212,7 +212,7 @@ fn error(error: ClientDownloadError) -> Error {
             Error::Unavailable
         }
         ClientDownloadError::WriterIo(e) => {
-            if e.chain()
+            if e.sources()
                 .filter_map(|e| e.downcast_ref::<io::Error>())
                 .any(|e| e.kind() == io::ErrorKind::FileTooLarge)
             {
@@ -222,7 +222,7 @@ fn error(error: ClientDownloadError) -> Error {
             }
         }
         ClientDownloadError::HostsUnreachable(e)
-            if e.chain().any(|e| e.is::<MediaDecryptionError>()) =>
+            if e.sources().any(|e| e.is::<MediaDecryptionError>()) =>
         {
             Error::Integrity
         }
@@ -245,6 +245,7 @@ impl Source for Downloads {
                     sink,
                     _permit: permit,
                 },
+                Default::default(),
             )
             .await
             .map(|w| w.sink)

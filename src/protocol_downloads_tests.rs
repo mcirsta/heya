@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use whatsapp_rust::{
     download::{MediaDownloader, MediaHost, MediaRoute, MediaType},
     wacore::{
-        net::{HttpClient, HttpRequest, HttpResponse, StreamingHttpResponse},
+        net::{HttpClient, HttpError, HttpRequest, HttpResponse, StreamingHttpResponse},
         upload::encrypt_media_with_key,
     },
     waproto::{
-        buffa::MessageField,
+        protobuf::MessageField,
         whatsapp::{Message, message::*},
     },
 };
@@ -134,13 +134,13 @@ struct Http {
 }
 #[async_trait::async_trait]
 impl HttpClient for Http {
-    async fn execute(&self, _: HttpRequest) -> anyhow::Result<HttpResponse> {
+    async fn execute(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
         panic!("file download must stream")
     }
     fn supports_streaming(&self) -> bool {
         true
     }
-    fn execute_streaming(&self, _: HttpRequest) -> anyhow::Result<StreamingHttpResponse> {
+    fn execute_streaming(&self, _: HttpRequest) -> Result<StreamingHttpResponse, HttpError> {
         let bytes = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             self.bad.clone()
         } else {
@@ -198,7 +198,7 @@ async fn sdk_streaming_authenticates_before_publish_and_truncates_failed_host_ou
         _permit: DOWNLOAD.acquire().await.unwrap(),
     };
     let writer = downloader
-        .download_to_writer(&params, writer)
+        .download_to_writer(&params, writer, Default::default())
         .await
         .unwrap();
     assert_eq!(http.calls.load(Ordering::SeqCst), 2);
@@ -241,6 +241,7 @@ async fn sdk_streaming_authenticates_before_publish_and_truncates_failed_host_ou
                 sink,
                 _permit: DOWNLOAD.acquire().await.unwrap(),
             },
+            Default::default(),
         )
         .await;
     assert!(result.is_err());

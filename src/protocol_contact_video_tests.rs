@@ -1,7 +1,7 @@
 //! Synthetic received contacts/PTV through the real adapter and archive.
 use super::*;
 use crate::archive::tests::{PN, fixture};
-use whatsapp_rust::waproto::buffa::MessageField;
+use whatsapp_rust::waproto::protobuf::MessageField;
 const VCARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Sample;Alex;;;\r\nFN:Alex Sample\r\nTEL;TYPE=CELL;waid=15550000001:+1 555 000 0001\r\nEMAIL:alex@example.invalid\r\nADR:;;42 Example\\; Lane;Sample Town;;;\r\nNOTE:First line\\nSecond 👩🏽‍💻\r\nEND:VCARD";
 fn contact() -> wa::Message {
     let mut m = wa::Message::default();

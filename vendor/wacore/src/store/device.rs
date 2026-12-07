@@ -15,7 +15,9 @@ pub mod account_serde {
         waproto::codec::adv_signed_device_identity_to_vec(account)
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<wa::ADVSignedDeviceIdentity, buffa::DecodeError> {
+    pub fn from_bytes(
+        bytes: &[u8],
+    ) -> Result<wa::ADVSignedDeviceIdentity, waproto::protobuf::DecodeError> {
         waproto::codec::adv_signed_device_identity_decode(bytes)
     }
 
@@ -53,7 +55,7 @@ pub mod status_privacy_serde {
     #[non_exhaustive]
     pub enum DecodeError {
         #[error("{0}")]
-        Protobuf(#[from] buffa::DecodeError),
+        Protobuf(#[from] waproto::protobuf::DecodeError),
         #[error("status privacy action has no mode")]
         MissingMode,
     }
@@ -136,11 +138,11 @@ fn build_base_client_payload(
     // rotating device fingerprint and silently invalidated the session.
     {
         let mut proto = wa::ClientPayload::default();
-        proto.user_agent = buffa::MessageField::some({
+        proto.user_agent = waproto::protobuf::MessageField::some({
             let mut proto = wa::client_payload::UserAgent::default();
             proto.platform = Some(profile.user_agent_platform);
             proto.release_channel = Some(wa::client_payload::user_agent::ReleaseChannel::RELEASE);
-            proto.app_version = buffa::MessageField::some(app_version);
+            proto.app_version = waproto::protobuf::MessageField::some(app_version);
             proto.mcc = Some("000".to_string());
             proto.mnc = Some("000".to_string());
             proto.os_version = Some(profile.os_version.clone());
@@ -153,14 +155,13 @@ fn build_base_client_payload(
             proto
         });
         proto.web_info = if profile.include_web_info {
-            buffa::MessageField::some({
+            waproto::protobuf::MessageField::some({
                 let mut proto = wa::client_payload::WebInfo::default();
-                proto.web_sub_platform =
-                    Some(wa::client_payload::web_info::WebSubPlatform::WEB_BROWSER);
+                proto.web_sub_platform = Some(profile.web_sub_platform);
                 proto
             })
         } else {
-            buffa::MessageField::default()
+            waproto::protobuf::MessageField::default()
         };
         proto.connect_type = Some(wa::client_payload::ConnectType::WIFI_UNKNOWN);
         proto.connect_reason = Some(wa::client_payload::ConnectReason::USER_ACTIVATED);
@@ -300,10 +301,22 @@ pub fn default_history_sync_config() -> wa::device_props::HistorySyncConfig {
 /// [`DevicePropsOverride`]. Pairing a real identity with the sync row that
 /// belongs to it is the embedder's call; the table is what makes the pairs
 /// legible.
-pub static DEVICE_PROPS: LazyLock<wa::DeviceProps> = LazyLock::new(|| {
+pub static DEVICE_PROPS: LazyLock<wa::DeviceProps> = LazyLock::new(build_default_device_props);
+
+// Client construction must not initialize the legacy owned template as well
+// as this shared default, retaining a duplicate set of nested allocations.
+static SHARED_DEVICE_PROPS: LazyLock<Arc<wa::DeviceProps>> =
+    LazyLock::new(|| Arc::new(build_default_device_props()));
+
+/// Shared default properties. Per-device overrides detach through `Arc::make_mut`.
+pub fn default_device_props() -> Arc<wa::DeviceProps> {
+    Arc::clone(&SHARED_DEVICE_PROPS)
+}
+
+fn build_default_device_props() -> wa::DeviceProps {
     let mut proto = wa::DeviceProps::default();
     proto.os = Some("rust".to_string());
-    proto.version = buffa::MessageField::some({
+    proto.version = waproto::protobuf::MessageField::some({
         let mut proto = wa::device_props::AppVersion::default();
         proto.primary = Some(0);
         proto.secondary = Some(1);
@@ -312,12 +325,15 @@ pub static DEVICE_PROPS: LazyLock<wa::DeviceProps> = LazyLock::new(|| {
     });
     proto.platform_type = Some(wa::device_props::PlatformType::UNKNOWN);
     proto.require_full_sync = Some(false);
-    proto.history_sync_config = buffa::MessageField::some(default_history_sync_config());
+    proto.history_sync_config =
+        waproto::protobuf::MessageField::some(default_history_sync_config());
     proto
-});
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Device {
+    #[serde(default)]
+    pub mobile_session: Option<Arc<super::MobileSessionBinding>>,
     pub pn: Option<Jid>,
     pub lid: Option<Jid>,
     pub registration_id: u32,
@@ -573,6 +589,14 @@ impl Default for Device {
 
 impl Device {
     pub fn new() -> Self {
+        Self::new_with_time(crate::time::now_millis)
+    }
+
+    pub fn new_with_clock(clock: &dyn crate::time::Clock) -> Self {
+        Self::new_with_time(|| clock.wall_time_millis())
+    }
+
+    fn new_with_time(now: impl FnOnce() -> i64) -> Self {
         use rand::{Rng, RngExt};
 
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
@@ -595,6 +619,7 @@ impl Device {
         rng.fill_bytes(&mut adv_secret_key);
 
         Self {
+            mobile_session: None,
             pn: None,
             lid: None,
             registration_id: rng.random_range(1..=2147483647),
@@ -613,7 +638,7 @@ impl Device {
             app_version_secondary: crate::version::WA_WEB_VERSION.1,
             app_version_tertiary: crate::version::WA_WEB_VERSION.2,
             app_version_last_fetched_ms: 0,
-            device_props: Arc::new(DEVICE_PROPS.clone()),
+            device_props: default_device_props(),
             client_profile: ClientProfile::web(),
             edge_routing_info: None,
             props_hash: None,
@@ -627,9 +652,179 @@ impl Device {
             login_counter: 0,
             lid_migrated: false,
             server_client_expiration: None,
-            last_signed_pre_key_rotation_ms: crate::time::now_millis(),
+            last_signed_pre_key_rotation_ms: now(),
             read_receipts_disabled: false,
         }
+    }
+
+    pub fn mobile_identity_hash(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"whatsapp-rust/mobile-registration-identity/v1");
+        hash.update(self.identity_key.public_key.public_key_bytes());
+        hash.update(self.noise_key.public_key.public_key_bytes());
+        hash.finalize().into()
+    }
+
+    /// Validate imported mobile key material and identity binding.
+    pub fn validate_mobile_session(&self) -> super::error::Result<()> {
+        let binding = self
+            .mobile_session
+            .as_deref()
+            .ok_or_else(|| super::error::StoreError::Validation("missing mobile binding".into()))?;
+        self.validate_mobile_session_update(binding, self.pn.as_ref(), self.lid.as_ref())
+    }
+
+    /// Validate a prospective mobile binding and identity without cloning or publishing state.
+    pub fn validate_mobile_session_update(
+        &self,
+        binding: &super::MobileSessionBinding,
+        pn: Option<&Jid>,
+        lid: Option<&Jid>,
+    ) -> super::error::Result<()> {
+        Self::validate_mobile_keys(
+            binding,
+            self.registration_id,
+            &self.noise_key,
+            &self.identity_key,
+            &self.signed_pre_key,
+            self.signed_pre_key_id,
+            &self.signed_pre_key_signature,
+        )?;
+        if binding.companion_bootstrap_complete && pn.is_none() {
+            return Err(super::error::StoreError::Validation(
+                "unpaired companion cannot have completed bootstrap".into(),
+            ));
+        }
+        if let Some(pn) = pn {
+            match binding.role {
+                super::StoredMobileRole::Primary => super::validate_mobile_primary_pn(pn)?,
+                super::StoredMobileRole::Companion => super::validate_mobile_companion_pn(pn)?,
+            }
+        }
+        if lid.is_some_and(|v| {
+            v.server != wacore_binary::Server::Lid
+                || match binding.role {
+                    super::StoredMobileRole::Primary => v.device != 0,
+                    super::StoredMobileRole::Companion => pn.is_none_or(|pn| pn.device != v.device),
+                }
+                || v.agent != 0
+                || v.integrator != 0
+                || v.user.is_empty()
+                || !v.user.bytes().all(|c| c.is_ascii_digit())
+        }) {
+            return Err(super::error::StoreError::Validation(
+                "invalid mobile LID identity".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_mobile_keys(
+        binding: &super::MobileSessionBinding,
+        registration_id: u32,
+        noise_key: &KeyPair,
+        identity_key: &KeyPair,
+        signed_pre_key: &KeyPair,
+        signed_pre_key_id: u32,
+        signed_pre_key_signature: &[u8; 64],
+    ) -> super::error::Result<()> {
+        binding.validate()?;
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"whatsapp-rust/mobile-registration-identity/v1");
+        hash.update(identity_key.public_key.public_key_bytes());
+        hash.update(noise_key.public_key.public_key_bytes());
+        let identity_hash: [u8; 32] = hash.finalize().into();
+        if binding.identity_hash != identity_hash {
+            return Err(super::error::StoreError::Validation(
+                "mobile identity binding mismatch".into(),
+            ));
+        }
+        if registration_id == 0 || registration_id > i32::MAX as u32 || signed_pre_key_id > 0xffffff
+        {
+            return Err(super::error::StoreError::Validation(
+                "invalid mobile key identifiers".into(),
+            ));
+        }
+        for key in [noise_key, identity_key, signed_pre_key] {
+            if key.private_key.public_key().map_err(|_| {
+                super::error::StoreError::Validation("invalid mobile private key".into())
+            })? != key.public_key
+            {
+                return Err(super::error::StoreError::Validation(
+                    "mobile keypair mismatch".into(),
+                ));
+            }
+        }
+        if !identity_key.public_key.verify_signature(
+            &signed_pre_key.public_key.serialize(),
+            signed_pre_key_signature,
+        ) {
+            return Err(super::error::StoreError::Validation(
+                "invalid mobile signed prekey signature".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Construct dedicated mobile state from supplied, validated key material without entropy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_mobile_keys(
+        binding: super::MobileSessionBinding,
+        registration_id: u32,
+        noise_key: KeyPair,
+        identity_key: KeyPair,
+        signed_pre_key: KeyPair,
+        signed_pre_key_id: u32,
+        signed_pre_key_signature: [u8; 64],
+        adv_secret_key: [u8; 32],
+    ) -> super::error::Result<Self> {
+        Self::validate_mobile_keys(
+            &binding,
+            registration_id,
+            &noise_key,
+            &identity_key,
+            &signed_pre_key,
+            signed_pre_key_id,
+            &signed_pre_key_signature,
+        )?;
+        Ok(Self {
+            mobile_session: Some(Arc::new(binding)),
+            pn: None,
+            lid: None,
+            registration_id,
+            noise_key,
+            identity_key,
+            signed_pre_key,
+            signed_pre_key_id,
+            signed_pre_key_signature,
+            adv_secret_key,
+            account: None,
+            push_name: String::new(),
+            // Mobile handshake versions come from the explicitly bound login profile.
+            app_version_primary: 0,
+            app_version_secondary: 0,
+            app_version_tertiary: 0,
+            app_version_last_fetched_ms: 0,
+            device_props: default_device_props(),
+            client_profile: ClientProfile::web(),
+            edge_routing_info: None,
+            props_hash: None,
+            next_pre_key_id: 1,
+            first_unupload_pre_key_id: 0,
+            server_has_prekeys: false,
+            nct_salt: None,
+            nct_salt_sync_seen: false,
+            status_privacy: None,
+            server_cert_chain: None,
+            login_counter: 0,
+            lid_migrated: false,
+            server_client_expiration: None,
+            last_signed_pre_key_rotation_ms: 0,
+            read_receipts_disabled: false,
+        })
     }
 
     /// Returns the default OS string used for device props
@@ -660,7 +855,7 @@ impl Device {
             props.os = Some(os);
         }
         if let Some(version) = o.version {
-            props.version = buffa::MessageField::some(version);
+            props.version = waproto::protobuf::MessageField::some(version);
         }
         if let Some(platform_type) = o.platform_type {
             props.platform_type = Some(platform_type);
@@ -669,7 +864,7 @@ impl Device {
             props.require_full_sync = Some(require_full_sync);
         }
         if let Some(history_sync_config) = o.history_sync_config {
-            props.history_sync_config = buffa::MessageField::some(history_sync_config);
+            props.history_sync_config = waproto::protobuf::MessageField::some(history_sync_config);
         }
     }
 
@@ -727,20 +922,9 @@ impl Device {
         );
         let build_hash = crate::crypto::md5_digest(version_str.as_bytes());
 
-        let reg_data = {
-            let mut proto = wa::client_payload::DevicePairingRegistrationData::default();
-            proto.e_regid = Some(self.registration_id.to_be_bytes().to_vec());
-            proto.e_keytype = Some(vec![5]);
-            proto.e_ident = Some(self.identity_key.public_key.public_key_bytes().to_vec());
-            proto.e_skey_id = Some(self.signed_pre_key_id.to_be_bytes()[1..].to_vec());
-            proto.e_skey_val = Some(self.signed_pre_key.public_key.public_key_bytes().to_vec());
-            proto.e_skey_sig = Some(self.signed_pre_key_signature.to_vec());
-            proto.build_hash = Some(build_hash.to_vec());
-            proto.device_props = Some(device_props_bytes);
-            proto
-        };
+        let reg_data = self.companion_registration_data(&build_hash, device_props_bytes);
 
-        payload.device_pairing_data = buffa::MessageField::some(reg_data);
+        payload.device_pairing_data = waproto::protobuf::MessageField::some(reg_data);
         payload.passive = Some(false);
         payload.pull = Some(false);
 
@@ -751,13 +935,40 @@ impl Device {
 
         payload
     }
+
+    pub(crate) fn companion_registration_data(
+        &self,
+        build_hash: &[u8; 16],
+        device_props: Vec<u8>,
+    ) -> wa::client_payload::DevicePairingRegistrationData {
+        let mut data = wa::client_payload::DevicePairingRegistrationData::default();
+        data.e_regid = Some(self.registration_id.to_be_bytes().to_vec());
+        data.e_keytype = Some(vec![5]);
+        data.e_ident = Some(self.identity_key.public_key.public_key_bytes().to_vec());
+        data.e_skey_id = Some(self.signed_pre_key_id.to_be_bytes()[1..].to_vec());
+        data.e_skey_val = Some(self.signed_pre_key.public_key.public_key_bytes().to_vec());
+        data.e_skey_sig = Some(self.signed_pre_key_signature.to_vec());
+        data.build_hash = Some(build_hash.to_vec());
+        data.device_props = Some(device_props);
+        data
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    #[test]
+    fn fresh_devices_share_default_props() {
+        let first = Device::new();
+        let second = Device::new();
+        assert!(Arc::ptr_eq(&first.device_props, &second.device_props));
+        assert_eq!(first.device_props.os.as_deref(), Some("rust"));
+        let third = Device::new();
+        assert!(Arc::ptr_eq(&first.device_props, &third.device_props));
+        assert_eq!(first.device_props.as_ref(), &*DEVICE_PROPS);
+    }
     use super::*;
-    use buffa::Message;
+    use waproto::protobuf::Message;
 
     #[test]
     fn test_registration_id_range() {
@@ -1049,6 +1260,84 @@ mod tests {
             web_info.web_sub_platform,
             Some(wa::client_payload::web_info::WebSubPlatform::WEB_BROWSER)
         );
+    }
+
+    fn encoded_client_payload(device: &Device) -> wa::ClientPayload {
+        let bytes = device.get_client_payload().encode_to_vec();
+        wa::ClientPayload::decode_from_slice(bytes.as_slice()).expect("decode ClientPayload")
+    }
+
+    fn device_with_profile(profile: ClientProfile, id: Option<&str>) -> Device {
+        futures::executor::block_on(async {
+            use crate::store::PersistenceManager;
+            use crate::store::commands::DeviceCommand;
+            use crate::store::in_memory::InMemoryBackend;
+
+            let manager = PersistenceManager::new(Arc::new(InMemoryBackend::new()))
+                .await
+                .expect("persistence manager");
+            manager
+                .process_command(DeviceCommand::SetClientProfile(profile))
+                .await;
+            if let Some(id) = id {
+                manager
+                    .process_command(DeviceCommand::SetId(Some(id.parse().expect("device id"))))
+                    .await;
+            }
+            manager.get_device_snapshot().await
+        })
+    }
+
+    #[test]
+    fn desktop_web_sub_platform_reaches_encoded_registration_payload() {
+        let device = device_with_profile(
+            ClientProfile::web_with_sub_platform(
+                wa::client_payload::web_info::WebSubPlatform::WIN_HYBRID,
+            ),
+            None,
+        );
+
+        let payload = encoded_client_payload(&device);
+        assert_eq!(
+            payload.user_agent.as_option().expect("user_agent").platform,
+            Some(wa::client_payload::user_agent::Platform::WEB),
+            "desktop web profile must not switch to the native Windows user agent"
+        );
+        assert_eq!(
+            payload
+                .web_info
+                .as_option()
+                .expect("web_info")
+                .web_sub_platform,
+            Some(wa::client_payload::web_info::WebSubPlatform::WIN_HYBRID)
+        );
+        assert!(payload.device_pairing_data.is_set());
+    }
+
+    #[test]
+    fn desktop_web_sub_platform_reaches_encoded_login_payload() {
+        let device = device_with_profile(
+            ClientProfile::web_with_sub_platform(
+                wa::client_payload::web_info::WebSubPlatform::WIN_HYBRID,
+            ),
+            Some("12345:0@s.whatsapp.net"),
+        );
+
+        let payload = encoded_client_payload(&device);
+        assert_eq!(
+            payload.user_agent.as_option().expect("user_agent").platform,
+            Some(wa::client_payload::user_agent::Platform::WEB),
+            "desktop web profile must not switch to the native Windows user agent"
+        );
+        assert_eq!(
+            payload
+                .web_info
+                .as_option()
+                .expect("web_info")
+                .web_sub_platform,
+            Some(wa::client_payload::web_info::WebSubPlatform::WIN_HYBRID)
+        );
+        assert!(payload.device_pairing_data.is_unset());
     }
 
     #[test]

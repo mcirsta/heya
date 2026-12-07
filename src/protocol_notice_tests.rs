@@ -4,7 +4,7 @@ use crate::{
     archive::tests::{PN, fixture},
     message_content::{Content, Notice},
 };
-use whatsapp_rust::{prelude::MessageBuilderExt, waproto::buffa::MessageField};
+use whatsapp_rust::{prelude::MessageBuilderExt, waproto::protobuf::MessageField};
 
 fn pin(kind: wa::message::pin_in_chat_message::Type) -> wa::Message {
     let mut key = wa::MessageKey::default();
@@ -85,7 +85,7 @@ async fn live_and_history_pin_notices_agree_and_cannot_be_sent_as_messages() {
         },
         id: "live-pin".into(),
         push_name: "Synthetic Sender".into(),
-        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        timestamp: whatsapp_rust::Timestamp::from_secs(1_700_000_000).unwrap(),
         ..Default::default()
     };
     let inbound = InboundMessage::builder()

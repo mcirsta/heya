@@ -2,6 +2,7 @@ use crate::store::Device;
 use async_lock::Mutex;
 use async_trait::async_trait;
 use rand::RngExt;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use wacore::libsignal::protocol::error::Result as SignalResult;
 use wacore::libsignal::protocol::{
@@ -15,7 +16,25 @@ use waproto::whatsapp::{PreKeyRecordStructure, SignedPreKeyRecordStructure};
 
 type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
+// Fail closed when an adapter cannot fulfill a public store operation.
+fn unsupported_device_store_operation(operation: &'static str) -> StoreError {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("Device adapter does not implement {operation}"),
+    ))
+}
+
 type DirectStoreIncarnation = [u8; 16];
+
+// Device clones can share a backend without sharing their outer wrapper lock.
+// Fixed stripes bound coordination memory and cover the whole read/write pair.
+fn identity_write_lock(device: &Device, address: &ProtocolAddress) -> &'static Mutex<()> {
+    static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (Arc::as_ptr(&device.backend) as *const ()).hash(&mut hash);
+    address.as_str().hash(&mut hash);
+    &LOCKS[hash.finish() as usize % LOCKS.len()]
+}
 
 // Synchronous direct writes make process restart the only unsafe reload boundary.
 fn direct_store_incarnation() -> &'static DirectStoreIncarnation {
@@ -221,24 +240,23 @@ impl IdentityKeyStore for Device {
         address: &ProtocolAddress,
         identity_key: &IdentityKey,
     ) -> SignalResult<IdentityChange> {
+        let _guard = identity_write_lock(self, address).lock().await;
         let address_str = address.as_str();
         let key_bytes = identity_key.public_key().public_key_bytes();
         let existing_identity_opt = self.get_identity(address).await?;
 
         self.backend
-            .put_identity(
-                address_str,
-                key_bytes.try_into().map_err(|_| {
-                    SignalProtocolError::InvalidArgument("Invalid key length".into())
-                })?,
-            )
+            .put_identity(address_str, *key_bytes)
             .await
             .map_err(|e| SignalProtocolError::BackendError("backend put_identity", Box::new(e)))?;
 
         match existing_identity_opt {
             None => Ok(IdentityChange::NewOrUnchanged),
             Some(existing) if &existing == identity_key => Ok(IdentityChange::NewOrUnchanged),
-            Some(_) => Ok(IdentityChange::ReplacedExisting),
+            Some(previous) => Ok(IdentityChange::ReplacedExistingWithKeys {
+                previous,
+                current: *identity_key,
+            }),
         }
     }
 
@@ -346,8 +364,18 @@ impl SignedPreKeyStore for Device {
                 self.signed_pre_key_id,
                 &self.signed_pre_key,
                 self.signed_pre_key_signature,
-                wacore::time::now_utc(),
-            );
+                self.backend.instance_clock().map_or_else(
+                    || wacore::time::now_utc().as_secs(),
+                    |clock| {
+                        clock
+                            .reading()
+                            .expect("clock implementation returned an invalid calendar time")
+                            .wall_time_utc()
+                            .as_secs()
+                    },
+                ),
+            )
+            .map_err(|error| Box::new(error) as StoreError)?;
             return Ok(Some(record));
         }
         // Rotated-out key: a prekey message minted against a previous signed
@@ -368,22 +396,15 @@ impl SignedPreKeyStore for Device {
     }
 
     async fn load_signed_prekeys(&self) -> Result<Vec<SignedPreKeyRecordStructure>, StoreError> {
-        log::warn!(
-            "Device: load_signed_prekeys() - returning empty list. Only the device's own signed pre-key should be accessed via load_signed_prekey()."
-        );
-        Ok(Vec::new())
+        Err(unsupported_device_store_operation("load_signed_prekeys"))
     }
 
     async fn store_signed_prekey(
         &self,
-        signed_prekey_id: u32,
+        _signed_prekey_id: u32,
         _record: SignedPreKeyRecordStructure,
     ) -> Result<(), StoreError> {
-        log::warn!(
-            "Device: store_signed_prekey({}) - no-op. Signed pre-keys should only be set once during device creation/pairing and managed via PersistenceManager.",
-            signed_prekey_id
-        );
-        Ok(())
+        Err(unsupported_device_store_operation("store_signed_prekey"))
     }
 
     async fn contains_signed_prekey(&self, signed_prekey_id: u32) -> Result<bool, StoreError> {
@@ -402,11 +423,8 @@ impl SignedPreKeyStore for Device {
     }
 
     async fn remove_signed_prekey(&self, signed_prekey_id: u32) -> Result<(), StoreError> {
-        log::warn!(
-            "Device: remove_signed_prekey({}) - no-op. Signed pre-keys are managed via PersistenceManager and should not be removed individually.",
-            signed_prekey_id
-        );
-        Ok(())
+        let _ = signed_prekey_id;
+        Err(unsupported_device_store_operation("remove_signed_prekey"))
     }
 }
 
@@ -427,7 +445,9 @@ impl SessionStore for Device {
 
     async fn get_sub_device_sessions(&self, name: &str) -> Result<Vec<u32>, StoreError> {
         let _ = name;
-        Ok(Vec::new())
+        Err(unsupported_device_store_operation(
+            "get_sub_device_sessions",
+        ))
     }
 
     async fn store_session(
@@ -463,7 +483,7 @@ impl SessionStore for Device {
 
     async fn delete_all_sessions(&self, name: &str) -> Result<(), StoreError> {
         let _ = name;
-        Ok(())
+        Err(unsupported_device_store_operation("delete_all_sessions"))
     }
 }
 
@@ -544,6 +564,38 @@ impl SenderKeyStore for Device {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unsupported_device_operations_fail_instead_of_claiming_persistence() {
+        let device = Device::new(crate::test_utils::create_test_backend().await);
+        let errors = [
+            SignedPreKeyStore::load_signed_prekeys(&device)
+                .await
+                .unwrap_err(),
+            SignedPreKeyStore::store_signed_prekey(
+                &device,
+                42,
+                SignedPreKeyRecordStructure::default(),
+            )
+            .await
+            .unwrap_err(),
+            SignedPreKeyStore::remove_signed_prekey(&device, 42)
+                .await
+                .unwrap_err(),
+            SessionStore::get_sub_device_sessions(&device, "15550001001")
+                .await
+                .unwrap_err(),
+            SessionStore::delete_all_sessions(&device, "15550001001")
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::Unsupported,
+            );
+        }
+    }
 
     fn leased_session() -> SessionRecord {
         use wacore::libsignal::protocol::{ChainKey, KeyPair, RootKey, SessionState};
@@ -664,7 +716,7 @@ mod tests {
     // backend table so delayed prekey messages naming the old id still decrypt.
     #[tokio::test]
     async fn load_signed_prekey_falls_back_to_backend_for_rotated_out_id() {
-        use buffa::Message;
+        use waproto::protobuf::Message;
 
         let backend = crate::test_utils::create_test_backend().await;
         let device = Device::new(backend.clone());
@@ -679,8 +731,9 @@ mod tests {
             old_id,
             &kp,
             [9u8; 64],
-            wacore::time::now_utc(),
-        );
+            wacore::time::now_utc().as_secs(),
+        )
+        .unwrap();
         backend
             .store_signed_prekey(old_id, &record.encode_to_vec())
             .await
@@ -693,7 +746,7 @@ mod tests {
         assert_eq!(loaded.id, Some(old_id));
         assert_eq!(
             loaded.public_key.as_deref(),
-            Some(kp.public_key.public_key_bytes())
+            Some(kp.public_key.public_key_bytes().as_slice())
         );
 
         // A truly-unknown id still returns None.

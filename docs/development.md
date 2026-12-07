@@ -1903,7 +1903,7 @@ as origin:
 
 | Directory | Revision | Purpose |
 | --- | --- | --- |
-| `.references/whatsapp-rust` | `0dc38af07632f48f0cf6c66df285f1643fc22b95` | Inspect the public protocol APIs; use upstream unchanged where possible |
+| `.references/whatsapp-rust` | `c163ae29bb80c3e063564aa8864852ced2d66196` | Inspect the public protocol APIs; use upstream unchanged where possible |
 | `.references/zapfast` | `c73ce57522d28eff4da1a5cc9e3b6de0f27b0de0` | Visual reference only |
 
 Heya uses the pinned upstream Git URL plus its committed vendored patches, not a
@@ -1913,7 +1913,7 @@ fresh workspace, use:
 ```sh
 mkdir -p .references
 git clone --filter=blob:none --no-checkout https://github.com/oxidezap/whatsapp-rust .references/whatsapp-rust
-git -C .references/whatsapp-rust checkout --detach 0dc38af07632f48f0cf6c66df285f1643fc22b95
+git -C .references/whatsapp-rust checkout --detach c163ae29bb80c3e063564aa8864852ced2d66196
 git clone --filter=blob:none --no-checkout https://github.com/crmne/zapfast .references/zapfast
 git -C .references/zapfast checkout --detach c73ce57522d28eff4da1a5cc9e3b6de0f27b0de0
 ```

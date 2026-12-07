@@ -1,7 +1,7 @@
 //! 1:1 (DM) stanza preparation and DM retry stanzas.
 
 use super::*;
-use anyhow::Context as _;
+use std::future::Future;
 
 fn is_exact_dm_sender_device(device_jid: &Jid, own_jid: &Jid, own_lid: Option<&Jid>) -> bool {
     (device_jid.is_same_user_as(own_jid) && device_jid.device == own_jid.device)
@@ -90,12 +90,25 @@ pub enum NoRecipientDeviceError {
     EncryptionFailed {
         attempted: usize,
         #[source]
-        source: anyhow::Error,
+        source: crate::error::BoxedErrorSource<DeviceEncryptionError>,
     },
     /// The fan-out held no device for the recipient to begin with. Distinct
     /// from the above: nothing was attempted, so there is no per-device cause.
     #[error("no device resolved for the recipient")]
     Unresolved,
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum DmStanzaError {
+    #[error("{0}")]
+    DeviceIdentity(#[from] DeviceIdentityError),
+    #[error("{0}")]
+    SessionSetup(#[from] SessionSetupError),
+    #[error("{0}")]
+    NoRecipient(#[from] NoRecipientDeviceError),
+    #[error("encryption failed for all {0} own device(s)")]
+    NoOwnDevice(usize),
 }
 
 /// The server named a device 0 as gone while the send was establishing
@@ -121,13 +134,15 @@ impl PrimaryDeviceRejected {
 }
 
 impl NoRecipientDeviceError {
-    fn encryption_failed(attempted: usize, source: Option<anyhow::Error>) -> Self {
+    fn encryption_failed(attempted: usize, source: Option<Box<DeviceEncryptionError>>) -> Self {
         Self::EncryptionFailed {
             attempted,
             // A device can also drop out without an error (an encrypt that
             // produced an unsupported ciphertext type), so the source is
             // synthesised rather than left absent.
-            source: source.unwrap_or_else(|| anyhow!("no recipient device produced a ciphertext")),
+            source: source
+                .unwrap_or_else(|| Box::new(DeviceEncryptionError::NoCiphertext))
+                .into(),
         }
     }
 }
@@ -199,6 +214,11 @@ pub struct DmStanzaRequest<'a> {
     pub own_lid: Option<&'a Jid>,
     pub account: Option<&'a wa::ADVSignedDeviceIdentity>,
     pub to: &'a Jid,
+    /// The peer's phone number, written as `peer_recipient_pn` on a
+    /// LID-addressed stanza. The server relays it on our own companions' copy,
+    /// which is how they learn the number behind a new LID chat; without it
+    /// they show the peer as an unknown user. `None` leaves the attribute off.
+    pub peer_recipient_pn: Option<&'a Jid>,
     pub message: &'a wa::Message,
     pub message_id: &'a str,
     pub edit: Option<&'a crate::types::message::EditAttribute>,
@@ -210,21 +230,46 @@ pub struct DmStanzaRequest<'a> {
     pub pre_encoded: Option<&'a [u8]>,
 }
 
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(name = "wa.send.dm_prepare", level = "debug", skip_all, err(Debug))
-)]
-pub async fn prepare_dm_stanza(
+pub fn prepare_dm_stanza(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
-) -> Result<PreparedDmStanza> {
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, false)
+}
+
+/// Prepare a device-list resend to an existing chat, including a delta
+/// containing only the sender's linked devices.
+#[doc(hidden)]
+pub fn prepare_dm_resend_stanza(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, true)
+}
+
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "wa.send.dm_prepare", level = "debug", skip_all, err(Debug))
+)]
+async fn prepare_dm_stanza_inner(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+    allow_own_only: bool,
+) -> Result<PreparedDmStanza, DmStanzaError> {
+    let sender_role = resolver.sender_identity_role();
+    sender_role.validate()?;
     let DmStanzaRequest {
         own_jid,
         own_lid,
         account,
         to: to_jid,
+        peer_recipient_pn,
         message,
         message_id: request_id,
         edit,
@@ -357,10 +402,9 @@ pub async fn prepare_dm_stanza(
             )
             .into());
         }
-    } else if !to_jid.matches_user_or_lid(own_jid, own_lid) {
-        // No recipient half at all. For a self-chat that is the normal shape
-        // (every resolved device is ours, and the own-devices copy IS the
-        // message); for anyone else the fan-out lost them.
+    } else if !to_jid.matches_user_or_lid(own_jid, own_lid)
+        && (!allow_own_only || own_other_devices.is_empty())
+    {
         return Err(NoRecipientDeviceError::Unresolved.into());
     }
 
@@ -381,14 +425,10 @@ pub async fn prepare_dm_stanza(
         unreached_devices.extend(summary.dropped_devices);
     }
 
-    // Only reachable for a self-chat now (the recipient half returns above):
-    // every own device failed, and an empty <participants> would silently drop
-    // the message. WA Web's encryptAndSendUserMsg rejects an empty success set
-    // too, though it does not distinguish the two halves.
+    // An own-device-only fan-out still needs a ciphertext before publishing
+    // the stanza. WA Web's encryptAndSendUserMsg also rejects an empty success set.
     if participant_nodes.is_empty() && total_devices > 0 {
-        return Err(anyhow!(
-            "encryption failed for all {total_devices} own device(s)"
-        ));
+        return Err(DmStanzaError::NoOwnDevice(total_devices));
     }
 
     // Sized for everything that can follow `<participants>`: the optional
@@ -398,15 +438,16 @@ pub async fn prepare_dm_stanza(
     let mut message_content_nodes = Vec::with_capacity(3 + extra_stanza_nodes.len());
     message_content_nodes.push(
         NodeBuilder::new("participants")
-            .children(participant_nodes)
+            .children_vec(participant_nodes)
             .build(),
     );
 
     // DM stays lenient when pkmsg lacks an account (no pre-flight here): map the
     // helper's error back to omission so the wire shape is unchanged.
-    if let Some(device_identity_bytes) = needs_device_identity(includes_prekey_message, account)
-        .ok()
-        .flatten()
+    if let Some(device_identity_bytes) =
+        needs_device_identity_for_role(includes_prekey_message, account, sender_role)
+            .ok()
+            .flatten()
     {
         message_content_nodes.push(
             NodeBuilder::new("device-identity")
@@ -430,13 +471,17 @@ pub async fn prepare_dm_stanza(
         .attr("id", request_id)
         .attr("type", stanza_type);
 
+    if let Some(pn) = peer_recipient_pn {
+        stanza_builder = stanza_builder.attr("peer_recipient_pn", pn);
+    }
+
     if let Some(edit_attr) = edit
         && *edit_attr != crate::types::message::EditAttribute::Empty
     {
         stanza_builder = stanza_builder.attr("edit", edit_attr.to_string_val());
     }
 
-    let stanza = stanza_builder.children(message_content_nodes).build();
+    let stanza = stanza_builder.children_vec(message_content_nodes).build();
 
     Ok(PreparedDmStanza {
         node: stanza,
@@ -445,6 +490,15 @@ pub async fn prepare_dm_stanza(
         phash,
         message_secret: reporting_result.map(|r| r.message_secret),
     })
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionPreflightError {
+    #[error("{0}")]
+    Load(#[source] crate::libsignal::protocol::SignalProtocolError),
+    #[error("restoring checked-out session after pairwise retry pre-flight")]
+    Restore(#[source] crate::libsignal::protocol::SignalProtocolError),
 }
 
 /// Returns true if `message_encrypt` on `signal_address` would produce
@@ -460,12 +514,13 @@ pub async fn prepare_dm_stanza(
 pub async fn pkmsg_would_be_emitted<S>(
     session_store: &mut S,
     signal_address: &ProtocolAddress,
-) -> Result<bool>
+) -> Result<bool, SessionPreflightError>
 where
     S: crate::libsignal::protocol::SessionStore,
 {
-    let loaded =
-        crate::libsignal::protocol::SessionCheckout::load(session_store, signal_address).await?;
+    let loaded = crate::libsignal::protocol::SessionCheckout::load(session_store, signal_address)
+        .await
+        .map_err(SessionPreflightError::Load)?;
     // Conservative read: treat any failure to interrogate the session as
     // "would be pkmsg" so the caller bails. Silently treating Err as false
     // would let message_encrypt run with a corrupt session and potentially
@@ -482,7 +537,7 @@ where
         session
             .commit()
             .await
-            .context("restoring checked-out session after pairwise retry pre-flight")?;
+            .map_err(SessionPreflightError::Restore)?;
     }
     Ok(needs_pkmsg)
 }
@@ -518,6 +573,44 @@ pub struct PairwiseRetryRequest<'a> {
     pub pre_encoded: Option<&'a [u8]>,
 }
 
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum PairwiseRetryError {
+    #[error("pairwise retry encryption target must be a user device JID")]
+    InvalidEncryptionTarget,
+    #[error("direct retry destination must be a user JID")]
+    InvalidDirectDestination,
+    #[error("direct retry recipient must be a user JID")]
+    InvalidDirectRecipient,
+    #[error("participant retry target must be a user device JID")]
+    InvalidParticipant,
+    #[error("group retry requires an addressing mode")]
+    MissingAddressingMode,
+    #[error("broadcast retry must not carry a group addressing mode")]
+    UnexpectedAddressingMode,
+    #[error("participant retry destination must be a group or broadcast list")]
+    InvalidParticipantDestination,
+    #[error("retry message ID must not be empty")]
+    MissingMessageId,
+    #[error(
+        "retry count {0} must be in 1..{max}",
+        max = crate::protocol::retry::MAX_RETRY_COUNT
+    )]
+    InvalidRetryCount(u8),
+    #[error(
+        "pairwise retry pkmsg requires <device-identity> (account is None); refusing before message_encrypt to avoid advancing the sender chain"
+    )]
+    MissingDeviceIdentity,
+    #[error("Unexpected encryption message type for pairwise retry")]
+    UnexpectedCiphertext,
+    #[error("{0}")]
+    DeviceIdentity(#[from] DeviceIdentityError),
+    #[error("{0}")]
+    Preflight(#[from] SessionPreflightError),
+    #[error("{0}")]
+    Signal(#[from] crate::libsignal::protocol::SignalProtocolError),
+}
+
 #[inline]
 fn is_pairwise_user(jid: &Jid) -> bool {
     !jid.is_empty()
@@ -534,18 +627,18 @@ fn is_pairwise_user(jid: &Jid) -> bool {
 fn validate_pairwise_retry_route(
     destination: &PairwiseRetryDestination,
     encryption_jid: &Jid,
-) -> Result<()> {
+) -> Result<(), PairwiseRetryError> {
     if !is_pairwise_user(encryption_jid) {
-        bail!("pairwise retry encryption target must be a user device JID");
+        return Err(PairwiseRetryError::InvalidEncryptionTarget);
     }
 
     match destination {
         PairwiseRetryDestination::Direct { to, recipient } => {
             if !is_pairwise_user(to) {
-                bail!("direct retry destination must be a user JID");
+                return Err(PairwiseRetryError::InvalidDirectDestination);
             }
             if recipient.as_ref().is_some_and(|jid| !is_pairwise_user(jid)) {
-                bail!("direct retry recipient must be a user JID");
+                return Err(PairwiseRetryError::InvalidDirectRecipient);
             }
         }
         PairwiseRetryDestination::Participant {
@@ -554,18 +647,18 @@ fn validate_pairwise_retry_route(
             addressing_mode,
         } => {
             if !is_pairwise_user(participant) {
-                bail!("participant retry target must be a user device JID");
+                return Err(PairwiseRetryError::InvalidParticipant);
             }
             if to.is_group() {
                 if addressing_mode.is_none() {
-                    bail!("group retry requires an addressing mode");
+                    return Err(PairwiseRetryError::MissingAddressingMode);
                 }
             } else if to.is_broadcast_list() {
                 if addressing_mode.is_some() {
-                    bail!("broadcast retry must not carry a group addressing mode");
+                    return Err(PairwiseRetryError::UnexpectedAddressingMode);
                 }
             } else {
-                bail!("participant retry destination must be a group or broadcast list");
+                return Err(PairwiseRetryError::InvalidParticipantDestination);
             }
         }
     }
@@ -583,11 +676,31 @@ pub async fn prepare_pairwise_retry_stanza<S, I>(
     session_store: &mut S,
     identity_store: &mut I,
     request: PairwiseRetryRequest<'_>,
-) -> Result<Node>
+) -> Result<Node, PairwiseRetryError>
 where
     S: crate::libsignal::protocol::SessionStore,
     I: crate::libsignal::protocol::IdentityKeyStore,
 {
+    prepare_pairwise_retry_stanza_for_role(
+        session_store,
+        identity_store,
+        request,
+        SenderIdentityRole::Companion,
+    )
+    .await
+}
+
+pub async fn prepare_pairwise_retry_stanza_for_role<S, I>(
+    session_store: &mut S,
+    identity_store: &mut I,
+    request: PairwiseRetryRequest<'_>,
+    role: SenderIdentityRole,
+) -> Result<Node, PairwiseRetryError>
+where
+    S: crate::libsignal::protocol::SessionStore,
+    I: crate::libsignal::protocol::IdentityKeyStore,
+{
+    role.validate()?;
     let PairwiseRetryRequest {
         destination,
         encryption_jid,
@@ -599,13 +712,10 @@ where
         pre_encoded,
     } = request;
     if message_id.is_empty() {
-        bail!("retry message ID must not be empty");
+        return Err(PairwiseRetryError::MissingMessageId);
     }
     if !(1..crate::protocol::retry::MAX_RETRY_COUNT).contains(&retry_count) {
-        bail!(
-            "retry count {retry_count} must be in 1..{}",
-            crate::protocol::retry::MAX_RETRY_COUNT
-        );
+        return Err(PairwiseRetryError::InvalidRetryCount(retry_count));
     }
     validate_pairwise_retry_route(&destination, &encryption_jid)?;
 
@@ -615,18 +725,23 @@ where
     };
     let signal_address = encryption_jid.to_protocol_address();
 
-    if account.is_none() && pkmsg_would_be_emitted(session_store, &signal_address).await? {
-        bail!(
-            "pairwise retry pkmsg requires <device-identity> (account is None); \
-             refusing before message_encrypt to avoid advancing the sender chain"
-        );
+    if role.requires_account()
+        && account.is_none()
+        && pkmsg_would_be_emitted(session_store, &signal_address).await?
+    {
+        return Err(PairwiseRetryError::MissingDeviceIdentity);
     }
 
-    let encrypted =
-        message_encrypt(&plaintext, &signal_address, session_store, identity_store).await?;
+    let encrypted = crate::libsignal::protocol::message_encrypt_serialized(
+        &plaintext,
+        &signal_address,
+        session_store,
+        identity_store,
+    )
+    .await?;
 
-    let (enc_type, is_prekey, serialized) = extract_ciphertext(encrypted)
-        .ok_or_else(|| anyhow!("Unexpected encryption message type for pairwise retry"))?;
+    let (enc_type, is_prekey, serialized) =
+        extract_serialized_ciphertext(encrypted).ok_or(PairwiseRetryError::UnexpectedCiphertext)?;
 
     let hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit.as_ref(), message);
     let mut enc_builder = NodeBuilder::new("enc")
@@ -646,7 +761,7 @@ where
     children.push(enc_node);
     // Defense in depth: pre-flight should have caught a no-account pkmsg, but a
     // corrupt session that triggers a fresh pkmsg mid-call would slip past.
-    if let Some(device_identity_bytes) = needs_device_identity(is_prekey, account)? {
+    if let Some(device_identity_bytes) = needs_device_identity_for_role(is_prekey, account, role)? {
         children.push(
             NodeBuilder::new("device-identity")
                 .bytes(device_identity_bytes)

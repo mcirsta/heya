@@ -4,6 +4,7 @@
 use crate::{
     archive::{self, Archive, Contact, ReadUpdate},
     protocol_messages::{address, verify_identity},
+    protocol_rebuild::{Progress, Rebuild, Remote},
 };
 use std::{
     collections::BTreeMap,
@@ -12,7 +13,7 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 use whatsapp_rust::{
-    AppStateError, AppStateResyncMode, AppStateResyncReport, Client, IqError, WAPatchName,
+    AppStateError, AppStateResyncReport, Client, ErrorChainExt, IqError,
     prelude::{Event, EventHandler, EventInterest, EventKind},
     wacore::{self, appstate_sync::AppStateSyncError, store::error::StoreError},
     wacore_binary::{Jid, JidExt},
@@ -118,7 +119,7 @@ impl EventHandler for AppState {
                 wire: update.message_id.clone(),
                 starred: Some(starred),
                 pinned_until: None,
-                stamp: update.action_timestamp.map(|t| t.timestamp_millis()),
+                stamp: update.action_timestamp.map(|t| t.as_millis()),
             };
             let mut pending = self.0.pending.lock().expect("app-state mailbox poisoned");
             if pending.failed {
@@ -146,7 +147,7 @@ impl EventHandler for AppState {
             return;
         }
         if let Event::CallLogSync(call) = event.as_ref() {
-            use whatsapp_rust::waproto::buffa::Message as _;
+            use whatsapp_rust::waproto::protobuf::Message as _;
             let mut pending = self.0.pending.lock().expect("app-state mailbox poisoned");
             let key = (address(&call.call_creator_jid), call.call_id.clone());
             let size = call.record.encoded_len() as usize + key.0.len() + key.1.len();
@@ -228,7 +229,7 @@ impl EventHandler for AppState {
                 jid: address(&update.jid),
                 through,
                 marked: !read,
-                version: update.action_timestamp.map(|t| t.timestamp_millis()),
+                version: update.action_timestamp.map(|t| t.as_millis()),
             };
             let mut pending = self.0.pending.lock().expect("app-state mailbox poisoned");
             if pending.failed {
@@ -306,7 +307,7 @@ impl EventHandler for AppState {
         let next = Contact {
             jid: address(jid),
             name: name.to_owned(),
-            timestamp: timestamp.map(|t| t.timestamp_millis()),
+            timestamp: timestamp.map(|t| t.as_millis()),
         };
         if pending
             .names
@@ -358,7 +359,7 @@ fn chat_update(event: &Event) -> Option<crate::chat_management::Update> {
         jid: address(jid),
         setting,
         value,
-        stamp: stamp.map(|t| t.timestamp_millis()),
+        stamp: stamp.map(|t| t.as_millis()),
     })
 }
 
@@ -369,7 +370,7 @@ mod chat_settings_tests;
 #[path = "protocol_mark_tests.rs"]
 mod mark_tests;
 
-/// Why a snapshot request was incomplete, as fixed names and numbers. SDK error
+/// Why a request was incomplete, as fixed names and numbers. SDK error
 /// text can contain account identifiers, so only known kinds are described.
 fn unsynced(result: &Result<AppStateResyncReport, AppStateError>) -> String {
     let error = match result {
@@ -393,10 +394,10 @@ fn unsynced(result: &Result<AppStateResyncReport, AppStateError>) -> String {
         }
         Err(AppStateError::NotConnected) => return "not connected".into(),
         Err(AppStateError::InvalidRequest(_)) => return "invalid request".into(),
-        Err(AppStateError::Internal(error)) => error,
+        Err(error @ AppStateError::Internal(_)) => error,
         Err(_) => return "unknown error".into(),
     };
-    for cause in error.chain() {
+    for cause in error.sources() {
         if let Some(error) = cause.downcast_ref::<wacore::appstate::AppStateError>() {
             return error.to_string();
         }
@@ -414,6 +415,12 @@ fn unsynced(result: &Result<AppStateResyncReport, AppStateError>) -> String {
         if cause.downcast_ref::<StoreError>().is_some() {
             return "session storage error".into();
         }
+        if cause
+            .downcast_ref::<wacore::appstate::validation::ValidationError>()
+            .is_some()
+        {
+            return "malformed server data".into();
+        }
     }
     "unclassified error".into()
 }
@@ -424,11 +431,10 @@ pub async fn run(
     contacts: AppState,
     mut online: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
-    mut rebuild: bool,
+    rebuild: bool,
 ) -> archive::Result<bool> {
     let mut verified = false;
-    let mut fatal = false;
-    let mut next_attempt = tokio::time::Instant::now();
+    let mut rebuild = rebuild.then(Rebuild::new);
     let mut retry = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
@@ -437,7 +443,7 @@ pub async fn run(
                 if verified {
                     contacts.flush(&archive, false).await?;
                 }
-                return Ok(verified && !rebuild);
+                return Ok(verified && rebuild.is_none());
             }
             result = online.changed() => { if result.is_err() { return Ok(false); } },
             _ = contacts.0.changed.notified() => {},
@@ -458,42 +464,49 @@ pub async fn run(
                 }
                 archive.ingest(batch).await?;
             }
-            rebuild |= archive.needs_call_snapshot().await?;
-            rebuild |= archive.needs_message_marks_snapshot().await?;
+            if archive.needs_call_snapshot().await?
+                || archive.needs_message_marks_snapshot().await?
+            {
+                rebuild.get_or_insert_with(Rebuild::new);
+            }
         }
         contacts.flush(&archive, false).await?;
-        if rebuild && !fatal && tokio::time::Instant::now() >= next_attempt {
+        let Some(parts) = &mut rebuild else { continue };
+        while *online.borrow()
+            && let Some(request) = parts.due(&client).await
+        {
             // with_event_handler is synchronous: a successful report means all
-            // replayed contact events have reached this mailbox. Keep their
-            // names staged until success, then replace atomically, including
-            // removal of contacts absent from the snapshot. Incremental events
-            // interleaved with replay are folded by mutation timestamp.
+            // replayed events have reached this mailbox. Names stay staged
+            // during the request, then replace the saved ones atomically,
+            // including removal of contacts absent from the snapshot. Changes
+            // interleaved with the replay are folded by mutation timestamp.
             let result = tokio::select! {
                 biased;
                 _ = stop.changed() => return Ok(false), // dirty mark survives cancellation
-                result = client.resync_app_state([WAPatchName::CriticalUnblockLow, WAPatchName::RegularLow, WAPatchName::RegularHigh, WAPatchName::Regular], AppStateResyncMode::Snapshot) => result,
+                result = client.request(request.name, request.mode) => result,
             };
-            let complete = result.as_ref().is_ok_and(|r| {
-                r.synced.contains(&WAPatchName::CriticalUnblockLow)
-                    && r.synced.contains(&WAPatchName::RegularLow)
-                    && r.synced.contains(&WAPatchName::RegularHigh)
-                    && r.synced.contains(&WAPatchName::Regular)
-                    && r.all_synced()
-            });
-            fatal = result.as_ref().is_ok_and(|r| !r.fatal.is_empty());
-            contacts.flush(&archive, complete).await?;
-            rebuild = !complete;
-            next_attempt = tokio::time::Instant::now() + Duration::from_secs(30);
-            if complete {
-                archive.finish_call_snapshot().await?;
-                archive.finish_message_marks_snapshot().await?;
-                eprintln!("Heya: contacts, calls and read state synchronized");
-            } else {
-                eprintln!(
-                    "Heya: app-state sync incomplete ({}); saved state retained",
-                    unsynced(&result)
-                );
+            let progress = parts.record(&client, request, &result).await;
+            let replace = progress == Progress::Synced { replace: true };
+            contacts.flush(&archive, replace).await?;
+            let name = request.name.as_str();
+            match progress {
+                Progress::Synced { .. } => {}
+                Progress::Refused => eprintln!(
+                    "Heya: app-state {name} was refused by the server; saved state retained"
+                ),
+                Progress::Waiting { phone, pause } => eprintln!(
+                    "Heya: app-state {name} incomplete ({}); saved state retained, {}next request in {} s",
+                    unsynced(&result),
+                    if phone { "waiting for the phone, " } else { "" },
+                    pause.as_secs()
+                ),
             }
+        }
+        if parts.complete() {
+            archive.finish_call_snapshot().await?;
+            archive.finish_message_marks_snapshot().await?;
+            eprintln!("Heya: contacts, calls and read state synchronized");
+            rebuild = None;
         }
     }
 }
@@ -506,6 +519,7 @@ mod tests {
         tests::{LID, PN, fixture, record},
     };
     use whatsapp_rust::{
+        WAPatchName,
         prelude::wa,
         wacore::types::events::{ContactRemoved, ContactUpdate},
     };
@@ -515,7 +529,7 @@ mod tests {
         action.full_name = Some(name.into());
         action.first_name = Some("Synthetic first name".into());
         action.pn_jid = pn.map(str::to_owned);
-        let stamp = chrono::DateTime::from_timestamp_millis(stamp).unwrap();
+        let stamp = whatsapp_rust::Timestamp::from_millis(stamp).unwrap();
         Arc::new(Event::ContactUpdate(
             ContactUpdate::builder()
                 .jid(jid.parse().unwrap())
@@ -547,23 +561,39 @@ mod tests {
             unsynced(&Ok(report)),
             "refused: regular_high; not yet synced: regular_low, critical_unblock_low"
         );
-        let internal = |error: anyhow::Error| unsynced(&Err(AppStateError::Internal(error)));
+        // As the SDK does: the concrete error is boxed, at any depth.
+        #[derive(Debug)]
+        struct Outer(IqError);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("private 15550000001")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let internal = |error: Box<dyn std::error::Error + Send + Sync>| {
+            unsynced(&Err(AppStateError::Internal(error)))
+        };
         assert_eq!(
-            internal(wacore::appstate::AppStateError::SnapshotMACMismatch.into()),
+            internal(Box::new(
+                wacore::appstate::AppStateError::SnapshotMACMismatch
+            )),
             "snapshot MAC mismatch"
         );
         assert_eq!(
-            internal(anyhow::Error::from(IqError::Timeout).context("private 15550000001")),
+            internal(Box::new(Outer(IqError::Timeout))),
             "request timed out"
         );
         assert_eq!(
-            internal(AppStateSyncError::KeyNotFound("private key".into()).into()),
+            internal(Box::new(AppStateSyncError::KeyNotFound(
+                "private key".into()
+            ))),
             "missing decryption key"
         );
-        assert_eq!(
-            internal(anyhow::anyhow!("private 15550000001")),
-            "unclassified error"
-        );
+        assert_eq!(internal("private 15550000001".into()), "unclassified error");
         assert_eq!(unsynced(&Err(AppStateError::NotConnected)), "not connected");
     }
 
@@ -596,10 +626,10 @@ mod tests {
         .unwrap();
         let mut action = wa::sync_action_value::MarkChatAsReadAction::default();
         action.read = Some(true);
-        action.message_range = whatsapp_rust::waproto::buffa::MessageField::some(
+        action.message_range = whatsapp_rust::waproto::protobuf::MessageField::some(
             whatsapp_rust::message_range(200, None, [(reference, 200)]),
         );
-        let stamp = chrono::Utc::now();
+        let stamp = whatsapp_rust::time::now_utc();
         let state = AppState::default();
         state.handle_event(Arc::new(Event::MarkChatAsReadUpdate(
             MarkChatAsReadUpdate::builder()
@@ -624,11 +654,11 @@ mod tests {
     #[tokio::test]
     async fn read_snapshot_bursts_coalesce_and_never_create_phantom_sidebar_chats() {
         use whatsapp_rust::wacore::types::events::MarkChatAsReadUpdate;
-        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::protobuf::MessageField;
         let (_temp, archive) = fixture();
         let state = AppState::default();
         for i in 0..2048 {
-            let stamp = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+            let stamp = whatsapp_rust::Timestamp::from_secs(1_700_000_000).unwrap();
             let mut action = wa::sync_action_value::MarkChatAsReadAction::default();
             action.read = Some(true);
             action.message_range = MessageField::some(whatsapp_rust::message_range(
@@ -759,7 +789,7 @@ mod tests {
         contacts.handle_event(update(PN, "Stale replay", 10, None));
         contacts.flush(&archive, false).await.unwrap();
         assert_eq!(title(&archive, chat).await, "Renamed contact");
-        let stamp = chrono::DateTime::from_timestamp_millis(40).unwrap();
+        let stamp = whatsapp_rust::Timestamp::from_millis(40).unwrap();
         contacts.handle_event(Arc::new(Event::ContactRemoved(
             ContactRemoved::builder()
                 .jid(PN.parse().unwrap())

@@ -1,4 +1,4 @@
-//! Auto-generated protocol enums (WhatsApp 2.3000.1047483476). DO NOT EDIT.
+//! Auto-generated protocol enums (WhatsApp 2.3000.1054751086). DO NOT EDIT.
 //!
 //! Protocol enums generated from the whatspec enum catalog.
 //!
@@ -16,6 +16,9 @@
 /// bytes of a value it does not model.
 ///
 /// Generated from `STANZA_MSG_TYPES` in `WAWebHandleMsgCommon`.
+///
+/// Keep a wildcard when matching: future wire values can gain named variants.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, crate::WireEnum)]
 pub enum StanzaMessageType {
     #[wire = "text"]
@@ -65,10 +68,15 @@ pub enum PollType {
 /// claim and nothing checks it against the decrypted message.
 ///
 /// Generated from `EncMediaType` in `WAWebBackendJobs.flow`.
+///
+/// Keep a wildcard when matching: future wire values can gain named variants.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, crate::WireEnum)]
 pub enum EncMediaType {
     #[wire = "image"]
     Image,
+    #[wire = "instant_image"]
+    InstantImage,
     #[wire = "video"]
     Video,
     #[wire = "ptv"]
@@ -129,6 +137,8 @@ pub enum EncMediaType {
     GroupHistory,
     #[wire = "music"]
     Music,
+    #[wire = "collection"]
+    Collection,
     /// A value this build does not model, kept verbatim.
     #[wire_fallback]
     Unknown(String),

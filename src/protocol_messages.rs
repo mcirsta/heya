@@ -55,7 +55,7 @@ use whatsapp_rust::{
         types::presence::ReceiptType,
     },
     wacore_binary::{Jid, JidExt},
-    waproto::{buffa::Message as _, codec},
+    waproto::{codec, protobuf::Message as _},
 };
 
 pub fn address(jid: &Jid) -> String {
@@ -77,6 +77,9 @@ pub async fn verify_identity(client: &Client, archive: &Archive) -> archive::Res
     Ok(())
 }
 
+/// What the SDK's durability hooks return.
+type HookError = Box<dyn std::error::Error + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Ingest {
     pub archive: Archive,
@@ -84,7 +87,7 @@ pub struct Ingest {
     pub startup: Arc<crate::protocol_timing::Startup>,
 }
 impl Ingest {
-    fn report(&self, result: archive::Result<()>) -> anyhow::Result<()> {
+    fn report(&self, result: archive::Result<()>) -> Result<(), HookError> {
         if let Err(error) = result {
             self.failure.send_replace(Some(error));
             return Err(error.into());
@@ -98,7 +101,7 @@ impl InboundDurabilityHook for Ingest {
         &self,
         client: Arc<Client>,
         messages: &[InboundMessage],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), HookError> {
         let started = tokio::time::Instant::now();
         let result = ingest_messages(&client, &self.archive, messages).await;
         self.startup.saved(started.elapsed());
@@ -113,7 +116,7 @@ impl HistorySyncCaptureHook for Ingest {
         _id: &str,
         _: Option<wa::message::HistorySyncType>,
         compressed: &[u8],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), HookError> {
         let started = tokio::time::Instant::now();
         let result = async {
             verify_identity(&client, &self.archive).await?;
@@ -212,7 +215,7 @@ fn live_batch(messages: &[InboundMessage]) -> Batch {
             &source.chat,
             &source.sender,
             info.id.to_string(),
-            info.timestamp.timestamp(),
+            info.timestamp.as_secs(),
             source.is_from_me,
             info.push_name.to_string(),
             &inbound.message,
@@ -520,7 +523,7 @@ pub async fn event(archive: &Archive, client: &Client, event: Arc<Event>) -> arc
                 .invalidate_avatar(
                     address(&update.jid),
                     update.removed,
-                    update.timestamp.timestamp(),
+                    update.timestamp.as_secs(),
                 )
                 .await?;
         }
@@ -561,7 +564,7 @@ pub async fn event(archive: &Archive, client: &Client, event: Arc<Event>) -> arc
                         } else {
                             "accepted"
                         },
-                        ack.timestamp.map(|t| t.timestamp()),
+                        ack.timestamp.map(|t| t.as_secs()),
                     )
                     .await?;
             }
@@ -670,7 +673,7 @@ async fn save_receipts(
             let recipient = kind.map(|kind| {
                 let sender = address(&source.sender);
                 people.insert(sender.clone(), &source.sender);
-                (sender, kind, receipt.timestamp.timestamp())
+                (sender, kind, receipt.timestamp.as_secs())
             });
             updates.push(ReceiptUpdate::Sent {
                 jid: jid.clone(),
@@ -938,7 +941,7 @@ mod tests {
     use super::*;
     use crate::archive::tests::{PN, fixture};
     use whatsapp_rust::prelude::MessageBuilderExt;
-    use whatsapp_rust::waproto::buffa::MessageField;
+    use whatsapp_rust::waproto::protobuf::MessageField;
 
     pub(super) fn mapped(message: &wa::Message, outgoing: bool) -> Record {
         let jid: Jid = PN.parse().unwrap();

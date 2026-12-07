@@ -1,9 +1,12 @@
+diff --git a/src/send/mod.rs b/src/send/mod.rs
+index 18082688..f117ae78 100644
 --- a/src/send/mod.rs
 +++ b/src/send/mod.rs
-@@ -1523,6 +1523,19 @@
+@@ -1758,6 +1758,19 @@ impl Client {
+         &self,
          to: &Jid,
          message: wa::Message,
-     ) -> Result<(SendResult, Jid), SendError> {
++    ) -> Result<(SendResult, Jid), SendError> {
 +        self.send_creation_with_options(to, message, SendOptions::default())
 +            .await
 +    }
@@ -16,12 +19,11 @@
 +        to: &Jid,
 +        message: wa::Message,
 +        options: SendOptions,
-+    ) -> Result<(SendResult, Jid), SendError> {
+     ) -> Result<(SendResult, Jid), SendError> {
          // These references address E2E creations. Raw newsletter publication
          // remains available through send_message and the newsletter facade.
-         if to.is_newsletter() || to.is_broadcast_list() || to.is_status_broadcast() {
-@@ -1534,7 +1547,7 @@
-         let result = Box::pin(self.send_message_with_options_inner(
+@@ -1770,7 +1783,7 @@ impl Client {
+         let result = Box::pin(self.send_encrypted_message_inner(
              to.clone(),
              std::sync::Arc::new(message),
 -            SendOptions::default(),
@@ -29,9 +31,11 @@
              Some(&mut creator),
          ))
          .await?;
+diff --git a/src/send/tests/creation_tests.rs b/src/send/tests/creation_tests.rs
+index b1fdc23d..2cb216eb 100644
 --- a/src/send/tests/creation_tests.rs
 +++ b/src/send/tests/creation_tests.rs
-@@ -578,3 +578,32 @@
+@@ -578,3 +578,32 @@ async fn malformed_raw_inputs_fail_before_wire_and_debug_has_negative_controls()
      assert_redacted(&poll, "CreatedPoll");
      assert_redacted(&event, "CreatedEvent");
  }

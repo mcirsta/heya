@@ -19,7 +19,7 @@ async fn remote_star_events_are_coalesced_and_do_not_create_visible_chats() {
     let send = |wire: &str, stamp: i64, starred: bool| {
         let mut action = wa::sync_action_value::StarAction::default();
         action.starred = Some(starred);
-        let stamp = chrono::DateTime::from_timestamp_millis(stamp).unwrap();
+        let stamp = whatsapp_rust::Timestamp::from_millis(stamp).unwrap();
         state.handle_event(Arc::new(Event::StarUpdate(
             StarUpdate::builder()
                 .chat_jid(PN.parse().unwrap())
@@ -64,7 +64,7 @@ async fn remote_star_events_are_coalesced_and_do_not_create_visible_chats() {
             .chat_jid("15550000099@s.whatsapp.net".parse().unwrap())
             .message_id("missing".into())
             .from_me(false)
-            .timestamp(chrono::Utc::now())
+            .timestamp(whatsapp_rust::time::now_utc())
             .action(Box::new(unknown))
             .from_full_sync(true)
             .build(),

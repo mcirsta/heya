@@ -59,7 +59,7 @@ impl EventHandler for Events {
             last_seen: (!online)
                 .then_some(event.last_seen)
                 .flatten()
-                .map(|t| t.timestamp()),
+                .map(|t| t.as_secs()),
         };
         // Unknown/hidden last-seen clears the old value; never infer it from
         // a message or from the local clock when an offline event arrives.

@@ -1,11 +1,10 @@
 //! Full send/receive pipeline benchmarks using real `prepare_*_stanza` functions.
 
-// Tests/benches exercise the raw buffa API.
 #![allow(clippy::disallowed_methods)]
 
 use async_trait::async_trait;
-use buffa::Message as ProtoMessage;
 use std::collections::HashMap;
+use waproto::protobuf::Message as ProtoMessage;
 
 /// SipHash with fixed keys: the default RandomState seeds per process, so
 /// bucket layout (and thus cache behavior) differed between benchmark runs.
@@ -26,13 +25,12 @@ use wacore_binary::jid::Jid;
 use wacore_binary::marshal::marshal;
 use wacore_binary::node::{Node, NodeContent};
 use wacore_libsignal::protocol::{
-    CiphertextMessage, Direction, GenericSignedPreKey, IdentityChange, IdentityKey,
-    IdentityKeyPair, IdentityKeyStore, KeyPair, PreKeyBundle, PreKeyId, PreKeyRecord,
-    PreKeySignalMessage, PreKeyStore, ProtocolAddress, SenderKeyRecord, SenderKeyStore,
-    SessionRecord, SessionStore, SignalMessage, SignedPreKeyId, SignedPreKeyRecord,
-    SignedPreKeyStore, Timestamp, UsePQRatchet, create_sender_key_distribution_message,
-    group_decrypt, message_decrypt, message_encrypt, process_prekey_bundle,
-    process_sender_key_distribution_message,
+    CiphertextMessage, Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore,
+    KeyPair, PreKeyBundle, PreKeyId, PreKeyRecord, PreKeySignalMessage, PreKeyStore,
+    ProtocolAddress, SenderKeyRecord, SenderKeyStore, SessionRecord, SessionStore, SignalMessage,
+    SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore, Timestamp, UsePQRatchet,
+    create_sender_key_distribution_message, group_decrypt, message_decrypt, message_encrypt,
+    process_prekey_bundle, process_sender_key_distribution_message,
 };
 use wacore_libsignal::store::sender_key_name::SenderKeyName;
 use waproto::whatsapp as wa;
@@ -311,7 +309,8 @@ impl User {
             .calculate_signature(&spk_pair.public_key.serialize(), &mut rng)
             .unwrap();
         let spk_record =
-            SignedPreKeyRecord::new(spk_id, Timestamp::from_epoch_millis(0), &spk_pair, &spk_sig);
+            SignedPreKeyRecord::new(spk_id, Timestamp::from_epoch_millis(0), &spk_pair, &spk_sig)
+                .expect("valid synthetic signed prekey");
 
         let mut prekeys = MemPreKeyStore(DetHashMap::default());
         let mut signed_prekeys = MemSignedPreKeyStore(DetHashMap::default());
@@ -441,22 +440,34 @@ struct MockResolver(Vec<Jid>);
 
 #[async_trait]
 impl SendContextResolver for MockResolver {
-    async fn resolve_devices(&self, _: &[Jid]) -> Result<Vec<Jid>, anyhow::Error> {
+    async fn lock_device_sessions(&self, _: &[Jid]) -> wacore::client::context::SessionLockGuard {
+        // This fixture runs pairwise session operations sequentially.
+        wacore::client::context::SessionLockGuard::none()
+    }
+
+    async fn resolve_devices(
+        &self,
+        _: &[Jid],
+    ) -> Result<Vec<Jid>, wacore::client::context::SendContextError> {
         Ok(self.0.clone())
     }
-    async fn fetch_prekeys(&self, _: &[Jid]) -> Result<HashMap<Jid, PreKeyBundle>, anyhow::Error> {
+    async fn fetch_prekeys(
+        &self,
+        _: &[Jid],
+    ) -> Result<HashMap<Jid, PreKeyBundle>, wacore::client::context::SendContextError> {
         Ok(HashMap::new())
     }
     async fn fetch_prekeys_for_identity_check(
         &self,
         _: &[Jid],
-    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, anyhow::Error> {
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, wacore::client::context::SendContextError>
+    {
         Ok(wacore::prekeys::PreKeyFetchOutcome::default())
     }
     async fn resolve_group_routing_info(
         &self,
         _: &Jid,
-    ) -> Result<std::sync::Arc<GroupRoutingInfo>, anyhow::Error> {
+    ) -> Result<std::sync::Arc<GroupRoutingInfo>, wacore::client::context::SendContextError> {
         Ok(std::sync::Arc::new(GroupRoutingInfo::new(
             self.0.clone(),
             AddressingMode::Pn,
@@ -954,6 +965,7 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             own_lid: None,
             account: Some(&d.account),
             to: &d.to_jid,
+            peer_recipient_pn: None,
             message: &d.msg,
             message_id: "b-dm",
             edit: None,
