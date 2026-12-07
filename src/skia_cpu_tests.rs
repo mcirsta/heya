@@ -102,6 +102,93 @@ fn app_renders_and_resizes_on_skia_cpu_without_a_gpu() {
     ui.hide().unwrap();
 }
 
+/// Selecting message text must paint the highlight, not only move the offsets.
+/// A fully transparent TextInput draws nothing at all, highlight included, so
+/// linked messages (whose glyphs come from a StyledText) are the case to watch.
+#[test]
+fn selected_message_text_is_highlighted_with_and_without_links() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::PointerEventButton;
+
+    let (adapter, pixels) = platform();
+    let ui = crate::AppWindow::new().unwrap();
+    ui.set_demo_mode(true);
+    ui.set_show_conversation(true);
+    let mut demo = crate::fixtures::demo();
+    demo.select(1);
+    let mut view = demo.conversation();
+    let first = view.messages[0].clone();
+    let mut id = first.id;
+    ui.show().unwrap();
+    ui.window().dispatch_event(WindowEvent::Resized {
+        size: slint::LogicalSize::new(1200., 800.),
+    });
+    let roles = "• 12-1 Synthetic role – Știință – Remote\n".repeat(60);
+    for dark in [false, true] {
+        ui.global::<crate::Theme>().set_dark(dark);
+        let accent = ui.global::<crate::Theme>().get_accent();
+        let accent = [accent.blue(), accent.green(), accent.red(), 255];
+        for text in [
+            "Plain synthetic text to select".to_owned(),
+            "Synthetic text https://example.invalid/one to select".to_owned(),
+            format!("💡 *Heading*\n{roles}"),
+            format!("💡 *Heading*\n{roles}https://example.invalid/more"),
+        ] {
+            let mut message = first.clone();
+            id += 1; // A new row, without the previous selection.
+            message.id = id;
+            message.text = text.as_str().into();
+            message.content = Default::default();
+            view.messages = std::sync::Arc::from([message]);
+            crate::presentation::conversation(&ui, &view, true);
+            ui.invoke_layout_timeline();
+            let body = ElementHandle::find_by_element_id(&ui, "MessageBubble::body")
+                .next()
+                .unwrap();
+            let p = body.absolute_position();
+            // Tall messages start above the window; press where they show.
+            let y = if body.size().height > 400. {
+                400.
+            } else {
+                p.y + body.size().height / 2.
+            };
+            let from = slint::LogicalPosition::new(p.x + 2., y);
+            let to = slint::LogicalPosition::new(p.x + 150., y);
+            // Accent pixels in the strip the drag covers.
+            let highlighted = || {
+                slint::platform::update_timers_and_animations();
+                let _ = adapter.renderer.render().unwrap();
+                let pixels = pixels.borrow();
+                let (colors, _) = pixels.as_chunks::<4>();
+                (y as usize - 5..y as usize + 5)
+                    .flat_map(|row| {
+                        &colors[row * 1200 + from.x as usize..row * 1200 + to.x as usize]
+                    })
+                    .filter(|pixel| **pixel == accent)
+                    .count()
+            };
+            assert_eq!(highlighted(), 0, "dark={dark} before selecting {text:.40?}");
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: from });
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: from,
+                button: PointerEventButton::Left,
+            });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: to });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: to,
+                button: PointerEventButton::Left,
+            });
+            let count = highlighted();
+            let selected = ui.get_message_text_selection();
+            assert_ne!(selected.anchor, selected.cursor);
+            assert!(count > 500, "dark={dark} {count} pixels for {text:.40?}");
+        }
+    }
+    ui.hide().unwrap();
+}
+
 slint::slint! {
     export component OpacityScene inherits Window {
         width: 400px; height: 200px; background: white;

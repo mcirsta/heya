@@ -35,6 +35,9 @@ copy the selected substring. Both actions use the existing toolkit clipboard.
 The menu uses Slint's popup focus handling, so the original text selection stays
 highlighted while navigating the menu. Escape and Copy restore text focus;
 clicking elsewhere clears the selection normally.
+Messages with links draw their glyphs with `StyledText` under the editor, which
+then paints only the selection. Slint draws nothing for a fully transparent
+editor, so it takes a 1/255 alpha text color while something is selected.
 
 The separate edit field preserves the composer draft. Saving checks ownership,
 message age, current text and eligible text envelope again on the archive worker.
