@@ -72,6 +72,7 @@ have explicit display rules. See [message events](docs/message-events.md).
 
 macOS startup diagnostics are saved automatically under `~/Library/Logs/Heya`;
 Windows uses `%LOCALAPPDATA%\heya\Heya\logs`.
+Settings → About → Export logs saves them as a ZIP file on both.
 If the process appears in the Dock without a window, retain the newest logs and
 try `--software-rendering --demo` after closing it. See
 [GUI startup diagnostics](docs/macos.md#gui-startup-diagnostics) for checkpoints,

@@ -52,6 +52,7 @@ mod live_presentation;
 mod local_worker;
 mod location_maps;
 mod locations;
+mod log_export;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

@@ -9,13 +9,24 @@ use slint::ComponentHandle;
 use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
 use tokio::sync::{mpsc, watch};
 pub enum Command {
-    Devices { demo: bool },
-    Folder { parent: String, current: PathBuf },
+    Devices {
+        demo: bool,
+    },
+    Folder {
+        parent: String,
+        current: PathBuf,
+    },
     DefaultFolder,
+    /// Save the startup logs as a ZIP file.
+    Logs {
+        parent: String,
+        picker: crate::downloads_picker::NativePicker,
+    },
 }
 enum Completed {
     Devices(Result<Vec<audio_devices::Device>, voice_recorder::Error>),
     Folder(Result<Option<PathBuf>, Error>),
+    Logs(Result<String, Error>),
 }
 type Job = Pin<Box<dyn Future<Output = Completed> + Send>>;
 pub fn attach(
@@ -77,6 +88,10 @@ async fn execute(command: Command, cancel: Control) -> Completed {
                 .map(Some)
                 .map_err(|_| Error::Destination),
         ),
+        Command::Logs { parent, picker } => {
+            let directory = crate::startup::log_directory();
+            Completed::Logs(crate::log_export::export(directory, &picker, &parent, &cancel).await)
+        }
     }
 }
 async fn discover(cancel: Control) -> Result<Vec<audio_devices::Device>, voice_recorder::Error> {
@@ -123,6 +138,20 @@ fn publish(ui: &AppWindow, result: Completed) {
         Completed::Folder(Err(_)) => ui.set_settings_status(
             "Could not choose the download folder. Your previous folder is unchanged.".into(),
         ),
+        Completed::Logs(Ok(name)) => {
+            ui.set_settings_status(format!("Saved the logs as {name}.").into())
+        }
+        Completed::Logs(Err(Error::Cancelled)) => {}
+        Completed::Logs(Err(Error::Unavailable)) => {
+            ui.set_settings_status("There are no logs to export.".into())
+        }
+        Completed::Logs(Err(error)) => {
+            eprintln!("Heya: the logs could not be exported.");
+            ui.set_settings_status(match error {
+                Error::Picker => error.label(),
+                _ => "The logs could not be saved. Choose another folder and try again.",
+            }.into())
+        }
     }
     ui.invoke_audio_devices_ready();
 }

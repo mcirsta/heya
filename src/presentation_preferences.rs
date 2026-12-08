@@ -163,6 +163,7 @@ pub fn attach(
                 "download_folder",
                 "default_download_folder",
                 "refresh_audio",
+                "export_logs",
             ]
             .contains(&key.as_str())
             {
@@ -177,6 +178,10 @@ pub fn attach(
                     "default_download_folder" => {
                         crate::presentation_settings_io::Command::DefaultFolder
                     }
+                    "export_logs" => crate::presentation_settings_io::Command::Logs {
+                        parent: crate::presentation_downloads::parent(&ui),
+                        picker: crate::downloads_picker::NativePicker(tx.subscribe()),
+                    },
                     _ => crate::presentation_settings_io::Command::Devices {
                         demo: ui.get_demo_mode(),
                     },
@@ -834,6 +839,22 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
             ],
         ),
     ];
+    if crate::log_export::available()
+        && let Some((_, rows)) = sections.iter_mut().find(|(title, _)| *title == "About")
+    {
+        rows.insert(
+            1,
+            SettingRow {
+                action: "Export…".into(),
+                ..row(
+                    "export_logs",
+                    "Export logs",
+                    "Save Heya's startup logs as a ZIP file to send with a problem report. They contain no messages or account details.",
+                    4,
+                )
+            },
+        );
+    }
     #[cfg(target_os = "macos")]
     if !ui.get_demo_mode()
         && let Some((_, rows)) = sections.iter_mut().find(|(title, _)| *title == "System")

@@ -198,7 +198,7 @@ void heya_panel_begin(uint64_t identifier, uint32_t kind, const char *name,
         NSSavePanel *panel;
         if (kind == 0) {
             panel = [NSSavePanel savePanel];
-            panel.title = @"Save attachment";
+            panel.title = @"Save";
             panel.nameFieldStringValue = [NSString stringWithUTF8String:name] ?: @"Attachment";
         } else {
             NSOpenPanel *open = [NSOpenPanel openPanel];
@@ -235,9 +235,12 @@ void heya_panel_begin(uint64_t identifier, uint32_t kind, const char *name,
             [panels removeObjectForKey:@(identifier)];
         };
         NSWindow *parent = NSApp.mainWindow;
-        if (parent && ![parent isKindOfClass:[NSPanel class]]) {
+        // A sheet would be lost on a window that Slint still keeps transparent.
+        if (parent.visible && parent.alphaValue > 0 && ![parent isKindOfClass:[NSPanel class]]) {
             [panel beginSheetModalForWindow:parent completionHandler:completion];
         } else {
+            // The menu bar icon does not make Heya the active application.
+            [NSApp activateIgnoringOtherApps:YES];
             [panel beginWithCompletionHandler:completion];
         }
     }

@@ -142,7 +142,7 @@ holds the shared states, drawing, menu and commands.
 
 - With Settings → System → **Keep running when the window closes** on, Heya's
   icon is in the menu bar, with the unread-chat count and grey while not
-  connected. Its menu has **Open Heya** and **Quit Heya**. It is on by default,
+  connected. Its menu has **Open Heya**, **Export logs…** and **Quit Heya**. It is on by default,
   but a settings file saved by an earlier macOS version keeps it off.
 - Closing the window then hides it. Heya stays connected and in the Dock, so
   there is no first-time notice. The Dock icon, the menu, opening Heya again, a
@@ -170,7 +170,11 @@ screen, the icon's look and menu, and a real login item are not yet checked.
 Normal macOS launches now write a small `startup-<timestamp>-<pid>.log` under
 `~/Library/Logs/Heya`, including launches from Finder. In Finder use **Go → Go to
 Folder** and enter that directory. Keep both logs if startup made a software
-retry. The five newest startup logs are retained, at most 64 KiB each. No log
+retry. The five newest startup logs are retained, at most 64 KiB each.
+Settings → About → **Export logs** (also on Windows) asks where to save them as one
+ZIP file. **Export logs…** in the menu bar icon's menu does the same if the window
+does not appear; it needs "Keep running when the window closes" on. The ZIP holds
+only these logs, not macOS crash reports. No log
 writer, watchdog or monitoring thread is created.
 
 The checkpoints include app version, executable architecture, macOS version,

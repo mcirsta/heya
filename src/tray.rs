@@ -190,6 +190,7 @@ pub enum Command {
     NotificationsOff = 4,
     Resume = 5,
     Quit = 6,
+    ExportLogs = 7,
 }
 
 impl Command {
@@ -201,6 +202,7 @@ impl Command {
             Self::NotificationsOff,
             Self::Resume,
             Self::Quit,
+            Self::ExportLogs,
         ]
         .into_iter()
         .find(|command| *command as usize == id)
@@ -222,6 +224,11 @@ pub fn menu(notifications: bool, paused: Option<i64>) -> Vec<Entry> {
     let mut entries = vec![Entry::Item(Command::Open, "Open Heya"), Entry::Separator];
     if crate::notifications::SUPPORTED {
         entries.extend(notification_entries(notifications, paused));
+        entries.push(Entry::Separator);
+    }
+    // Within reach if Heya's window does not appear.
+    if cfg!(target_os = "macos") {
+        entries.push(Entry::Item(Command::ExportLogs, "Export logs…"));
         entries.push(Entry::Separator);
     }
     entries.push(Entry::Item(Command::Quit, "Quit Heya"));
@@ -269,6 +276,7 @@ pub fn act(ui: &slint::Weak<AppWindow>, command: Command) {
             let on = i32::from(command == Command::Resume);
             ui.invoke_preference_changed("notifications".into(), on);
         }
+        Command::ExportLogs => ui.invoke_preference_changed("export_logs".into(), 0),
         Command::Quit => {
             let _ = slint::quit_event_loop();
         }

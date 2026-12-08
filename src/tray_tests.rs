@@ -76,6 +76,8 @@ fn the_menu_opens_quits_and_offers_what_notifications_allow() {
     let plain = menu(true, None);
     assert_eq!(plain[0], Entry::Item(Command::Open, "Open Heya"));
     assert_eq!(plain.last(), Some(&Entry::Item(Command::Quit, "Quit Heya")));
+    let exports = plain.contains(&Entry::Item(Command::ExportLogs, "Export logs…"));
+    assert_eq!(exports, cfg!(target_os = "macos"));
     let pauses = plain.iter().any(|e| matches!(e, Entry::Submenu(..)));
     assert_eq!(pauses, crate::notifications::SUPPORTED);
     // Each state of the notification entries, also where none are shown yet.
@@ -105,9 +107,10 @@ fn menu_numbers_name_their_commands() {
         Command::NotificationsOff,
         Command::Resume,
         Command::Quit,
+        Command::ExportLogs,
     ] {
         assert_eq!(Command::from_id(command as usize), Some(command));
     }
     assert_eq!(Command::from_id(0), None);
-    assert_eq!(Command::from_id(7), None);
+    assert_eq!(Command::from_id(8), None);
 }

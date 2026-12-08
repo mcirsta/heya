@@ -1,4 +1,4 @@
-//! Minimal stored (uncompressed) ZIP writer for saving photo groups.
+//! Minimal stored (uncompressed) ZIP writer for saving photo groups and logs.
 //! Photos are already compressed, so entries are stored as-is. Sizes stay
 //! within the 2 GiB download limit, so no ZIP64 records are needed. Nothing is
 //! written on drop: an abandoned archive is discarded with its staging file.

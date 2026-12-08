@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const LOG_LIMIT: u64 = 64 * 1024;
+pub const LOG_LIMIT: u64 = 64 * 1024;
 const RETAINED_LOGS: usize = 5;
 
 struct Sink {
@@ -148,7 +148,7 @@ fn open_log(path: &Path) -> io::Result<Sink> {
 
 /// macOS uses ~/Library/Logs/Heya; Windows uses `logs` beside Heya's local
 /// data, because release builds have no console. Linux logs on request only.
-fn log_directory() -> Option<PathBuf> {
+pub fn log_directory() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         Some(
             directories::BaseDirs::new()?
@@ -181,7 +181,7 @@ fn default_log_path() -> Option<PathBuf> {
     Some(directory.join(format!("startup-{stamp:020}-{}.log", std::process::id())))
 }
 
-fn is_startup_log(path: &Path) -> bool {
+pub fn is_startup_log(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("startup-"))
