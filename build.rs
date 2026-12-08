@@ -53,6 +53,7 @@ fn cc_macos() {
         "CoreServices",
         "CoreText",
         "ImageIO",
+        "Metal",
         "ServiceManagement",
         "Foundation",
         "UniformTypeIdentifiers",

@@ -37,6 +37,12 @@ def check(binary, directory, software):
         assert checkpoint in text, f"{mode}: missing {checkpoint!r}; inspect {log}"
     assert "stage=panic " not in text
     if "os=macos " in text:
+        reports = [line for line in text.splitlines() if "stage=window_report " in line]
+        assert reports, f"{mode}: missing window report; inspect {log}"
+        print(f"{mode}: {reports[-1]}")
+        assert "alpha=1.00 " in reports[-1], f"{mode}: the window is still transparent"
+        if software:
+            assert "renderer=cpu " in reports[-1]
         assert text.index("stage=window_show ok") < text.index("stage=presentation_attach begin")
     assert "mode=demo" in text
     assert log.stat().st_size <= 64 * 1024

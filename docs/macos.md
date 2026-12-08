@@ -180,7 +180,14 @@ attachment and entry into the native event loop. Slint's Skia surface fallback
 errors are captured during startup; general toolkit debug output is excluded.
 Native-window size/scale and
 the first redraw's request/return are recorded separately. A Dock icon alone
-does not establish any of these later steps. The log excludes account data,
+does not establish any of these later steps. `window_report`
+lines, 200 ms after that return and 1 and 5 s after startup, record what AppKit
+then reports: `renderer=gpu-metal` with the GPU's name or `renderer=cpu`, the
+window's alpha and occlusion, whether it is visible, minimized or on another
+space, and the screen. Slint keeps a new window at alpha 0 until its first GPU
+frame, and wgpu draws none while AppKit reports the window occluded. A last report
+with `alpha=0.00` therefore means a running Heya with an invisible window; this is
+suspected, not confirmed, on an M4 Mac that showed only the Dock icon. The log excludes account data,
 message content, QR payloads, arbitrary command-line arguments and panic payloads.
 GUI initialization errors include their platform error; panics record the last
 stage and source line/column. Rust panics still use the ordinary stderr hook,

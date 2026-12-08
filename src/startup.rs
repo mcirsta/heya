@@ -400,6 +400,10 @@ impl CustomApplicationHandler for StartupEvents {
                     |context| context.set_log_message_handler(None),
                 );
             }
+            #[cfg(target_os = "macos")]
+            if let Some(ui) = self.window_state.ui() {
+                report_window(ui, trace, 200);
+            }
             if self.check {
                 slint::Timer::single_shot(Duration::from_millis(250), || {
                     let _ = slint::quit_event_loop();
@@ -410,9 +414,41 @@ impl CustomApplicationHandler for StartupEvents {
     }
 }
 
+/// Records what AppKit reports for the window after `delay` ms: the first redraw
+/// can return without a frame, which the other checkpoints do not show.
+#[cfg(target_os = "macos")]
+fn report_window(ui: slint::Weak<crate::AppWindow>, trace: Trace, delay: u64) {
+    use slint::winit_031::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    slint::Timer::single_shot(Duration::from_millis(delay), move || {
+        let Some(ui) = ui.upgrade() else { return };
+        // Started at login without its window, or already closed.
+        if !ui.window().is_visible() {
+            return;
+        }
+        let report =
+            ui.window()
+                .with_winit_window(|window| match window.window_handle().ok()?.as_raw() {
+                    RawWindowHandle::AppKit(handle) => {
+                        Some(crate::macos::window_report(handle.ns_view))
+                    }
+                    _ => None,
+                });
+        let report = report.flatten();
+        trace.record(
+            "window_report",
+            report.as_deref().unwrap_or("no_native_window"),
+        );
+    });
+}
+
 pub fn observe_window(ui: &crate::AppWindow, trace: &Trace) {
     if !trace.enabled() {
         return;
+    }
+    // Also if the first redraw never comes.
+    #[cfg(target_os = "macos")]
+    for delay in [1000, 5000] {
+        report_window(ui.as_weak(), trace.clone(), delay);
     }
     // Finite main-loop callbacks, no watchdog and no thread kept alive. A stuck
     // native call cannot be interrupted here; its last checkpoint remains on disk.
@@ -424,6 +460,10 @@ pub fn observe_window(ui: &crate::AppWindow, trace: &Trace) {
                 return;
             }
             let Some(ui) = weak.upgrade() else { return };
+            // Started at login without its window, or already closed.
+            if !ui.window().is_visible() {
+                return;
+            }
             trace.record("event_loop_responsive", &format!("window_check={attempt}"));
             let found = ui
                 .window()

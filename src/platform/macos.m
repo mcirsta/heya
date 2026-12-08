@@ -5,6 +5,8 @@
 #import <CoreServices/CoreServices.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -110,6 +112,38 @@ void heya_startup_system_info(char *output, size_t capacity) {
         snprintf(output, capacity, "macos=%ld.%ld.%ld model=%s cpu=%s main_thread=%s",
                  (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion,
                  model, cpu, NSThread.isMainThread ? "yes" : "no");
+    }
+}
+
+static CAMetalLayer *metalLayer(CALayer *layer) {
+    if ([layer isKindOfClass:CAMetalLayer.class]) return (CAMetalLayer *)layer;
+    for (CALayer *child in layer.sublayers) {
+        CAMetalLayer *found = metalLayer(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// What draws the window and whether it can be seen. Slint's GPU renderer draws
+// into a CAMetalLayer, its CPU renderer into a plain one. Slint keeps a window at
+// alpha 0 until its first GPU frame, which wgpu refuses while AppKit reports the
+// window occluded. Excludes titles and other applications.
+void heya_window_report(void *view, char *output, size_t capacity) {
+    NSCAssert(NSThread.isMainThread, @"AppKit requires the main thread");
+    @autoreleasepool {
+        NSView *content = (__bridge NSView *)view;
+        NSWindow *window = content.window;
+        CAMetalLayer *metal = metalLayer(content.layer);
+        NSSize screen = window.screen.frame.size;
+        snprintf(output, capacity,
+                 "renderer=%s gpu=\"%s\" drawable=%.0fx%.0f alpha=%.2f occlusion_visible=%d "
+                 "visible=%d minimized=%d active_space=%d app_active=%d app_hidden=%d "
+                 "screen=%.0fx%.0f screen_scale=%.1f",
+                 metal ? "gpu-metal" : "cpu", metal.device.name.UTF8String ?: "none",
+                 metal.drawableSize.width, metal.drawableSize.height, window.alphaValue,
+                 (window.occlusionState & NSWindowOcclusionStateVisible) != 0, window.visible,
+                 window.miniaturized, window.onActiveSpace, NSApp.active, NSApp.hidden,
+                 screen.width, screen.height, window.screen.backingScaleFactor);
     }
 }
 
