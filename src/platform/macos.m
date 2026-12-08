@@ -2,6 +2,7 @@
 // Quartz PDF rendering runs in a disposable helper process, without account data.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreServices/CoreServices.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -19,6 +20,8 @@ typedef void (*HeyaOpenURL)(const char *);
 
 @interface HeyaURLDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, assign) HeyaOpenURL openURL;
+@property (nonatomic, assign) void (*reopen)(void);
+@property (nonatomic, assign) void (*quit)(void);
 @end
 
 @implementation HeyaURLDelegate
@@ -30,20 +33,43 @@ typedef void (*HeyaOpenURL)(const char *);
         if (value) self.openURL(value);
     }
 }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)application hasVisibleWindows:(BOOL)visible {
+    (void)application;
+    if (visible || !self.reopen) return YES;
+    self.reopen();
+    return NO;
+}
+// AppKit's own termination ends the process without Heya's shutdown. Leave the
+// event loop instead, except when logging out: refusing would cancel that.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)application {
+    (void)application;
+    NSAppleEventDescriptor *event =
+        NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    if (!self.quit || [event attributeDescriptorForKeyword:kAEQuitReason]) return NSTerminateNow;
+    self.quit();
+    return NSTerminateCancel;
+}
 @end
+
+static HeyaURLDelegate *delegate;
 
 int heya_whatsapp_links_install(HeyaOpenURL openURL) {
     NSCAssert([NSThread isMainThread], @"AppKit requires the main thread");
     @autoreleasepool {
         // Winit 0.31 uses lifecycle notifications and leaves the delegate available.
         // Keep our delegate alive and leave any existing delegate in place.
-        static HeyaURLDelegate *delegate;
         if (!NSApp || NSApp.delegate) return 0;
         delegate = [HeyaURLDelegate new];
         delegate.openURL = openURL;
         NSApp.delegate = delegate;
         return 1;
     }
+}
+
+// After heya_whatsapp_links_install, on the main thread.
+void heya_application_events(void (*reopen)(void), void (*quit)(void)) {
+    delegate.reopen = reopen;
+    delegate.quit = quit;
 }
 
 typedef void (*HeyaDefaultURLResult)(void *, int);

@@ -212,7 +212,10 @@ impl State {
         drop(state);
         if ready {
             self.capture();
-        } else if let Some(ui) = ui {
+        } else if let Some(ui) = ui
+            // A hidden start on macOS creates the window; `reveal` restores it.
+            && (cfg!(not(target_os = "macos")) || ui.window().is_visible())
+        {
             // Native handles can appear only after the event loop starts.
             self.shown(&ui);
         }
@@ -230,7 +233,7 @@ impl State {
             return;
         };
         // A window closed into the tray keeps what it had when it closed.
-        if cfg!(target_os = "linux") && !ui.window().is_visible() {
+        if cfg!(any(target_os = "linux", target_os = "macos")) && !ui.window().is_visible() {
             return;
         }
         // Slint already processed the resize and queried native mode flags. Do

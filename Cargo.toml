@@ -81,6 +81,8 @@ rusqlite = { version = "0.40", features = ["bundled-sqlcipher"] }
 keyring = { version = "3.6", features = ["apple-native"] }
 security-framework = "=3.7.0"
 ogg = "0.9"
+# The menu bar icon's drawing; the version Slint's Skia renderer already locks.
+skia-safe = { version = "0.153.3", default-features = false }
 # Skia's platform renderer uses Metal on macOS.
 slint = { git = "https://github.com/slint-ui/slint", rev = "a5a124bf80961966e875dc91d8d04271ec5885d8", default-features = false, features = ["renderer-skia"] }
 

@@ -94,6 +94,8 @@ jobs:
             --log-dir target/gui-startup-check
           python3 scripts/check-macos-whatsapp-links.py "$heya_mount/Heya.app" \
             --log-dir target/gui-startup-check/whatsapp-links
+          python3 scripts/check-macos-tray.py "$heya_mount/Heya.app" \
+            --log-dir target/gui-startup-check/tray
       - name: Keep synthetic GUI startup diagnostics
         if: always() && !cancelled()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

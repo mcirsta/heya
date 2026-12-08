@@ -1,7 +1,7 @@
 # System tray on Linux
 
 Heya keeps running in the system tray after its window closes, as it does on
-Windows. `src/tray.rs` holds what both share: the connection states, unread
+Windows. `src/tray.rs` holds what the platforms share: the connection states, unread
 count, drawing, status text, menu and commands, and the Start at login loop.
 `src/linux_tray.rs` puts the icon on the desktop; `src/windows_tray.rs` does so
 on Windows ([details](windows.md)).

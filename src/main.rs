@@ -61,6 +61,8 @@ mod macos_call_audio;
 #[cfg(target_os = "macos")]
 mod macos_call_video;
 #[cfg(target_os = "macos")]
+mod macos_tray;
+#[cfg(target_os = "macos")]
 mod macos_video;
 mod media_process;
 mod message_actions;
@@ -164,7 +166,7 @@ mod storage;
 mod taskbar_badge;
 #[cfg(unix)]
 mod termination;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod tray;
 mod video;
 mod video_process;
@@ -490,6 +492,8 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
         }
     };
     let window_state = presentation_window_state::State::new(options.demo);
+    #[cfg(target_os = "macos")]
+    macos_tray::watch_login_launch();
     startup::select_backend(
         trace,
         options.software_rendering,
@@ -652,7 +656,10 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     #[cfg(target_os = "linux")]
     let start_hidden =
         options.background && !options.demo && current_preferences.borrow().keep_running;
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    let start_hidden =
+        options.background && !options.demo && current_preferences.borrow().keep_running;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let start_hidden = options.background;
     // Automated runs never put an icon on a desktop.
     #[cfg(target_os = "linux")]
@@ -666,7 +673,14 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
             linux_tray::attach_window(window_state.clone());
             runtime.spawn(linux_tray::run(ui.as_weak()))
         });
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(target_os = "macos")]
+    if options.screenshot.is_none() && !options.ui_benchmark && !options.startup_check {
+        if options.demo {
+            tray::set_connection(tray::Connection::Connected);
+        }
+        macos_tray::attach(&ui, window_state.clone());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         if !options.demo {
             runtime.spawn(tray::keep_login_item(
@@ -678,6 +692,13 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
         // the event loop, which runs until told to quit, ends.
         let weak = ui.as_weak();
         ui.window().on_close_requested(move || {
+            #[cfg(target_os = "macos")]
+            if weak
+                .upgrade()
+                .is_some_and(|ui| macos_tray::leaves_full_screen(&ui))
+            {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             if !weak.upgrade().is_some_and(|ui| tray::window_closed(&ui)) {
                 let _ = slint::quit_event_loop();
             }
@@ -692,6 +713,9 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
         }
         #[cfg(target_os = "linux")]
         linux_tray::start_hidden();
+        // Shown above, but not created before the event loop runs.
+        #[cfg(target_os = "macos")]
+        macos_tray::hide(&ui);
     } else {
         #[cfg(not(target_os = "macos"))]
         startup::gui_step(trace, "window_show", options.software_rendering, || {
@@ -761,14 +785,14 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     trace.record("event_loop", "enter");
     let result = if termination.load(std::sync::atomic::Ordering::SeqCst) {
         Ok(())
-    } else if cfg!(any(target_os = "linux", windows)) {
+    } else if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         // A hidden window does not end the loop: the close handler or the
         // tray icon's Quit does.
         slint::run_event_loop_until_quit()
     } else {
         slint::run_event_loop()
     };
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     tray::remove();
     #[cfg(any(target_os = "linux", windows))]
     if let Some(task) = link_task {

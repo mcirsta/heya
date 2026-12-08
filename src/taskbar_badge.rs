@@ -25,11 +25,15 @@ pub async fn run(ui: slint::Weak<AppWindow>, snapshots: watch::Receiver<Snapshot
                 let count = u64::from(view.unread_chats);
                 if shown.swap(count, Ordering::Relaxed) != count {
                     crate::macos::set_dock_badge(view.unread_chats);
+                    crate::tray::set_unread(view.unread_chats);
                 }
             }
         })
         .await;
-        let _ = ui.upgrade_in_event_loop(|_| crate::macos::set_dock_badge(0));
+        let _ = ui.upgrade_in_event_loop(|_| {
+            crate::macos::set_dock_badge(0);
+            crate::tray::set_unread(0);
+        });
     }
     #[cfg(windows)]
     {

@@ -104,6 +104,8 @@ keyring entries are left untouched and are not migrated or accessed.
 | Audio playback | Core Audio output queues, including Ogg/Opus from memory |
 | Voice recording | Core Audio input queues and AudioToolbox Opus encoding |
 | Video playback | Pending |
+| Running without a window | NSStatusItem menu bar icon, Dock reopening |
+| Start at login | Login Items through SMAppService |
 
 GStreamer dependencies and their implementations are gated to Linux, including
 when the default feature is enabled on macOS. No Mac GStreamer installation is
@@ -131,6 +133,37 @@ rasterization and resizing; the automatic fallback order and macOS bitmap
 presentation are checked against the pinned Slint/softbuffer sources. It does
 not simulate a physical driver failure or prove recovery from a GPU failure
 after startup. Linux's existing renderer features are unchanged.
+
+### Menu bar icon and Start at login
+
+`src/macos_tray.rs` and `src/platform/macos_tray.m` provide what the
+[Linux](linux-tray.md) and [Windows](windows.md) tray icons do; `src/tray.rs`
+holds the shared states, drawing, menu and commands.
+
+- With Settings → System → **Keep running when the window closes** on, Heya's
+  icon is in the menu bar, with the unread-chat count and grey while not
+  connected. Its menu has **Open Heya** and **Quit Heya**. It is on by default,
+  but a settings file saved by an earlier macOS version keeps it off.
+- Closing the window then hides it. Heya stays connected and in the Dock, so
+  there is no first-time notice. The Dock icon, the menu, opening Heya again, a
+  WhatsApp link or an incoming call brings the window back. App Nap is held off
+  while the window is hidden; the Mac can still sleep.
+- Hiding a full-screen window would leave its empty space behind, so it leaves
+  full screen first and returns at its normal size.
+- ⌘Q and Quit in the Dock end the event loop and run Heya's bounded shutdown.
+  Previously AppKit ended the process without it. Logging out, restarting and
+  shutting down still do, because refusing would cancel them.
+- **Start at login** is off by default, unavailable in the demo and needs macOS
+  13 and the app bundle. It adds Heya to System Settings → General → Login Items.
+  If the item is turned off there it stays off, and Settings says so. Heya
+  removes it only when the switch is turned off. At login Heya starts without
+  its window if it keeps running. macOS passes no arguments to a login item; the
+  launch event identifies it, and Heya reads that before winit creates the window.
+
+`scripts/check-macos-tray.py` starts the packaged demo with that event, opens it
+again and quits it; the macOS workflow runs it. It registers no login item.
+It passed on Intel macOS 15.8.3 with a debug bundle. Closing the window, full
+screen, the icon's look and menu, and a real login item are not yet checked.
 
 ### GUI startup diagnostics
 

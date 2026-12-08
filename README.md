@@ -573,10 +573,11 @@ Quitting Heya takes the same steps however it is asked: queued drafts/settings a
 cancelled, active file exports are cancelled, and the SDK flushes before the session lock is released. Published
 audio, download and upload sources are cleared before waiting for SDK ownership to end; retaining
 the audio channel value previously caused a 15-second cleanup timeout after closing.
-On Windows and Linux, "Keep running when the window closes", on by default,
-hides the window and leaves Heya in the notification area or system tray until
-Quit in its icon's menu ([Windows](docs/windows.md), [Linux](docs/linux-tray.md)).
-With it off, on a Linux desktop without a tray, and on macOS, closing the window
+"Keep running when the window closes", on by default,
+hides the window and leaves Heya in the notification area, system tray or menu bar until
+Quit in its icon's menu ([Windows](docs/windows.md), [Linux](docs/linux-tray.md),
+[macOS](docs/macos.md#menu-bar-icon-and-start-at-login)).
+With it off, and on a Linux desktop without a tray, closing the window
 quits Heya. Cleanup failures now log a fixed stage or
 persistence flags without account identifiers.
 

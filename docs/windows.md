@@ -650,8 +650,8 @@ icon shows and its menu moved to `src/tray.rs`, shared with Linux).
   toasts. An incoming call brings the window back so it can be answered. The
   first time, a notification says Heya is still running. Without
   the icon, for example while Explorer is not running, closing quits as
-  before. Linux shares this behavior ([system tray](linux-tray.md)); macOS
-  keeps both rows marked as not yet available.
+  before. Linux ([system tray](linux-tray.md)) and macOS
+  ([menu bar](macos.md#menu-bar-icon-and-start-at-login)) share this behavior.
 - The icon is Heya's, with the unread-chat count in its corner ("9+" above
   9), cut out from the teal so it stays readable. It turns grey while Heya is
   not connected. The tooltip gives the count and any connection problem

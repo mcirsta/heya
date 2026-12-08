@@ -1,11 +1,15 @@
 //! What Heya's notification-area icon shows and does, whatever the desktop:
 //! the unread-chat count and connection state, its menu, and starting Heya at
-//! login. `windows_tray` and `linux_tray` put the icon on screen.
+//! login. `windows_tray`, `linux_tray` and `macos_tray` put the icon on screen.
 use crate::{AppWindow, preferences::Preferences};
 use skia_safe::{Color, Font, FontMgr, Paint, SamplingOptions, surfaces};
 
 #[cfg(target_os = "linux")]
 pub use crate::linux_tray::{
+    remove, reveal, set_connection, set_preferences, set_unread, window_closed,
+};
+#[cfg(target_os = "macos")]
+pub use crate::macos_tray::{
     remove, reveal, set_connection, set_preferences, set_unread, window_closed,
 };
 #[cfg(windows)]
@@ -16,7 +20,9 @@ pub use crate::windows_tray::{
 /// Heya's light-theme accent, legible on light and dark panels.
 const BACKGROUND: Color = Color::from_rgb(0x00, 0x80, 0x69);
 
-/// The one-time notification after the window first closes.
+/// The one-time notification after the window first closes. On macOS the Dock
+/// shows that Heya still runs.
+#[cfg(not(target_os = "macos"))]
 pub const HINT: (&str, &str) = (
     "Heya is still running",
     if cfg!(windows) {
@@ -282,12 +288,19 @@ pub async fn keep_login_item(
     let mut applied = None;
     loop {
         let wanted = preferences.borrow_and_update().start_at_login;
+        // macOS shares the item with one the user adds in System Settings, so
+        // only switching the setting off removes it.
+        if cfg!(target_os = "macos") && applied.is_none() && !wanted {
+            applied = Some(false);
+        }
         if applied != Some(wanted) {
             applied = Some(wanted);
             let program = program.clone();
             let result = crate::local_worker::run(move || {
                 #[cfg(target_os = "linux")]
                 use crate::linux_login::apply_login_item;
+                #[cfg(target_os = "macos")]
+                use crate::macos_tray::apply_login_item;
                 #[cfg(windows)]
                 use crate::windows_tray::apply_login_item;
                 if wanted {
@@ -302,6 +315,8 @@ pub async fn keep_login_item(
                     ui.set_settings_status(
                         if cfg!(windows) {
                             "Windows could not change whether Heya starts at login."
+                        } else if cfg!(target_os = "macos") {
+                            "macOS did not change whether Heya opens at login. Check System Settings → General → Login Items."
                         } else {
                             "Heya could not change whether it starts at login."
                         }

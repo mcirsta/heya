@@ -94,10 +94,11 @@ the connection. Application exit allows 20 seconds before interrupting cleanup.
 The audio-source watch value also owns a protocol client, even with no remaining
 receivers. Clear it before the ownership fence; a scope-exit guard alone creates
 a cycle between connection cleanup and client release. Closing the window drains
-queued draft/settings writes and exits the process. On Windows and Linux, with
+queued draft/settings writes and exits the process. With
 "Keep running when the window closes" on, closing only hides the window; the
 event loop runs until Quit in the tray icon's menu, and that shutdown is the
-same. Linux brings the window back if no tray can ([system tray](linux-tray.md)).
+same. Linux brings the window back if no tray can ([system tray](linux-tray.md)). Quit in macOS's application menu and Dock also
+ends the event loop; logging out of macOS does not wait for this shutdown.
 On Linux and macOS, SIGTERM (logout, `kill`, `systemctl --user stop`), SIGINT
 and SIGHUP quit the event loop and run this same bounded shutdown, also when
 received before the event loop starts. A second signal during shutdown ends the

@@ -314,7 +314,7 @@ fn apply(ui: &AppWindow, preferences: &Preferences) {
     ui.set_auto_download_photos(preferences.auto_download_photos);
     ui.set_enter_sends(preferences.enter_sends);
     ui.set_show_shortcut_hint(preferences.show_shortcut_hint);
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     crate::tray::set_preferences(ui, preferences);
 }
 
@@ -670,6 +670,8 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                         "Keep running when the window closes",
                         if cfg!(windows) {
                             "Stay in the notification area to receive messages and notifications. Quit Heya from its icon there."
+                        } else if cfg!(target_os = "macos") {
+                            "Stay in the menu bar and the Dock to receive messages. Quit Heya from its menu bar icon or with ⌘Q."
                         } else {
                             "Stay in the system tray to receive messages. Quit Heya from its icon there. On a desktop without a tray, closing quits Heya."
                         },
@@ -688,6 +690,8 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                         "Start at login",
                         if cfg!(windows) {
                             "Start Heya when you sign in, in the notification area if it keeps running."
+                        } else if cfg!(target_os = "macos") {
+                            "Open Heya when you log in, without its window if it keeps running."
                         } else {
                             "Start Heya when you sign in, in the system tray if it keeps running."
                         },

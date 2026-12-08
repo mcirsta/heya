@@ -25,6 +25,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/platform/macos_audio.m");
         println!("cargo:rerun-if-changed=src/platform/macos_call_audio.m");
         println!("cargo:rerun-if-changed=src/platform/macos_call_video.m");
+        println!("cargo:rerun-if-changed=src/platform/macos_tray.m");
         println!("cargo:rerun-if-changed=src/platform/macos_video.m");
         cc_macos();
     }
@@ -39,6 +40,7 @@ fn cc_macos() {
         .file("src/platform/macos_audio.m")
         .file("src/platform/macos_call_audio.m")
         .file("src/platform/macos_call_video.m")
+        .file("src/platform/macos_tray.m")
         .file("src/platform/macos_video.m")
         .flag("-fobjc-arc")
         .flag("-fblocks")
@@ -48,8 +50,10 @@ fn cc_macos() {
     for framework in [
         "AppKit",
         "CoreGraphics",
+        "CoreServices",
         "CoreText",
         "ImageIO",
+        "ServiceManagement",
         "Foundation",
         "UniformTypeIdentifiers",
         "AVFoundation",

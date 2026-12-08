@@ -142,7 +142,7 @@ pub fn publish(ui: &AppWindow, status: &Status) {
         status.error.is_some() && (before != status.phase || global.get_error() != error);
     // A call that rings while Heya runs hidden in the notification area
     // brings the window back, so it can be answered.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if !status.offer.is_empty() && global.get_offer().is_empty() && !ui.window().is_visible() {
         crate::whatsapp_link::receive(ui, None, true);
     }

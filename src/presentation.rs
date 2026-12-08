@@ -1590,6 +1590,8 @@ mod tests {
         crate::whatsapp_link::check_ui();
         #[cfg(target_os = "linux")]
         crate::linux_tray::tests::check_ui();
+        #[cfg(target_os = "macos")]
+        crate::macos_tray::tests::check_ui();
         crate::notifications::tests::check_ui();
         send_tests::check_ui();
         send_tests::check_merged_chat_ui();
