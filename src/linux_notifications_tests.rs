@@ -10,6 +10,9 @@ use zbus::{object_server::SignalEmitter, zvariant::OwnedValue};
 
 const WAIT: Duration = Duration::from_secs(5);
 
+/// A click Heya reported: its chat, and the activation token.
+type Click = (Option<ChatId>, Option<String>);
+
 /// What one Notify call asked for.
 #[derive(Debug, PartialEq, Eq)]
 struct Shown {
@@ -148,12 +151,7 @@ impl Bus {
     }
 
     /// Heya's task: what it sends toasts to, and the clicks it reports.
-    fn heya(
-        &self,
-    ) -> (
-        mpsc::Sender<Toast>,
-        mpsc::UnboundedReceiver<(Option<ChatId>, Option<String>)>,
-    ) {
+    fn heya(&self) -> (mpsc::Sender<Toast>, mpsc::UnboundedReceiver<Click>) {
         let (toasts, received) = mpsc::channel(QUEUE);
         let (clicks, reported) = mpsc::unbounded_channel();
         let address = self.address.clone();
