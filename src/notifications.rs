@@ -5,19 +5,92 @@
 // The decisions are tested everywhere; only Windows shows notifications yet.
 #![cfg_attr(not(windows), allow(dead_code))]
 use crate::domain::{ChatId, ChatSummary, single_line_summary};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 /// Longest preview shown; the archive keeps the whole message.
 const PREVIEW_CHARS: usize = 200;
 /// Messages older than this before startup are backlog, never news. The
 /// margin allows for a computer clock that runs ahead of the sender's.
 const STARTUP_MARGIN_SECONDS: i64 = 600;
+/// News this soon after a chat's previous news belongs to the same burst,
+/// such as an album of photos, and updates its notification quietly.
+const BURST: Duration = Duration::from_secs(10);
+/// A chat that keeps talking pops up again after this long.
+const REMIND: Duration = Duration::from_secs(60);
+/// More chats than this popping up at once, as after reconnecting, show one
+/// summary instead.
+const SUMMARY_AFTER: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arrival {
     pub chat: ChatId,
     pub title: String,
     pub body: String,
+}
+
+/// One notification to show. Each chat has one, which news replaces; `chat`
+/// is None for the summary of several chats. Without `popup` it changes in
+/// the notification list without appearing on screen again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Toast {
+    pub chat: Option<ChatId>,
+    pub title: String,
+    pub body: String,
+    pub popup: bool,
+}
+
+/// Per chat, when news last arrived and when it last popped up.
+#[derive(Default)]
+pub struct Bursts {
+    chats: HashMap<ChatId, (Instant, Instant)>,
+}
+
+impl Bursts {
+    /// A chat pops up for the first news of a burst and at most once every
+    /// `REMIND` while the burst lasts; later news only updates it.
+    pub fn toasts(&mut self, arrivals: Vec<Arrival>, now: Instant) -> Vec<Toast> {
+        self.chats
+            .retain(|_, (news, _)| now.saturating_duration_since(*news) < REMIND);
+        let chats = arrivals.len();
+        let mut toasts: Vec<Toast> = arrivals
+            .into_iter()
+            .map(|arrival| {
+                let popup = match self.chats.get(&arrival.chat) {
+                    Some(&(news, popped)) => {
+                        now.saturating_duration_since(news) >= BURST
+                            || now.saturating_duration_since(popped) >= REMIND
+                    }
+                    None => true,
+                };
+                let entry = self.chats.entry(arrival.chat).or_insert((now, now));
+                entry.0 = now;
+                if popup {
+                    entry.1 = now;
+                }
+                Toast {
+                    chat: Some(arrival.chat),
+                    title: arrival.title,
+                    body: arrival.body,
+                    popup,
+                }
+            })
+            .collect();
+        if toasts.iter().filter(|toast| toast.popup).count() > SUMMARY_AFTER {
+            for toast in &mut toasts {
+                toast.popup = false;
+            }
+            toasts.push(Toast {
+                chat: None,
+                title: "Heya".into(),
+                body: format!("New messages in {chats} chats"),
+                popup: true,
+            });
+        }
+        toasts
+    }
 }
 
 /// Per-chat unread counts and latest message times already seen. The first
@@ -75,17 +148,20 @@ impl Tracker {
             {
                 continue;
             }
+            // A burst updates one notification, so it says how many wait.
+            let count = (unread > 1).then(|| format!("{unread} unread messages"));
             arrivals.push(if previews {
+                let body = preview(&chat.preview);
                 Arrival {
                     chat: chat.id,
                     title: chat.title.clone(),
-                    body: preview(&chat.preview),
+                    body: count.map_or_else(|| body.clone(), |count| format!("{body} · {count}")),
                 }
             } else {
                 Arrival {
                     chat: chat.id,
                     title: "Heya".into(),
-                    body: "New message".into(),
+                    body: count.unwrap_or_else(|| "New message".into()),
                 }
             });
         }
@@ -117,6 +193,12 @@ pub const SCHEME: &str = "org.heya.heya";
 /// The link a toast for `chat` launches.
 pub fn chat_link(chat: ChatId) -> String {
     format!("{SCHEME}:chat/{chat}")
+}
+
+/// The link the summary of several chats launches: it names no chat, so it
+/// only brings Heya forward.
+pub fn open_link() -> String {
+    format!("{SCHEME}:open")
 }
 
 /// The chat a toast's link names, or None for anything else. The scheme is
@@ -192,6 +274,7 @@ pub async fn run(
     let tracker = Mutex::new(Tracker::new(
         chrono::Utc::now().timestamp() - STARTUP_MARGIN_SECONDS,
     ));
+    let bursts = Mutex::new(Bursts::default());
     let reported = AtomicBool::new(false);
     crate::live_presentation::present_latest(ui, snapshots, move |ui, snapshot| {
         let Some(view) = &snapshot.view else { return };
@@ -213,8 +296,12 @@ pub async fn run(
         if !enabled || paused_until(chrono::Utc::now().timestamp()).is_some() {
             return;
         }
-        for arrival in arrivals {
-            if let Err(error) = crate::windows_notifications::show(&arrival)
+        let toasts = bursts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .toasts(arrivals, std::time::Instant::now());
+        for toast in toasts {
+            if let Err(error) = crate::windows_notifications::show(&toast)
                 && !reported.swap(true, Ordering::Relaxed)
             {
                 eprintln!("Heya notifications: could not show a notification: {error}");

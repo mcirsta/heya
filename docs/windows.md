@@ -628,10 +628,25 @@ and at a higher display scale.
   closed. A malformed link is ignored, and synthetic chats ignore links.
   Development builds have no registered scheme, and no toasts without the
   installer's shortcut either.
+- Bursts (11 December 2026). An album of thirty photos used to pop up thirty
+  toasts. Now a chat pops up for the first message of a burst; news within
+  10 seconds of its previous news updates the same toast in place, even
+  while it is on screen, without popping up again. A chat that keeps talking
+  pops up again after a minute. With more than one unread message the text
+  says how many ("📷 Photo · 12 unread messages", or "12 unread messages"
+  when names and text are hidden). When more than three chats would pop up
+  at once, as after reconnecting, each updates quietly and one summary,
+  "New messages in 5 chats", pops up; clicking it brings Heya forward. The
+  text is bound to notification data and updated with
+  `ToastNotifier.Update`, available from Windows 10 1607; if that fails, or
+  the user dismissed the toast, the update goes to the notification list
+  only.
 
 Tests: which messages notify (first view, newer messages, reads, history
 sync and backlog, unlocked chats, muted, archived and open chats), private
-mode, bounded single-line previews, and toast XML escaping parsed by Windows.
+mode, bounded single-line previews, unread counts, bursts that pop up once
+and update quietly, reminders and quiet gaps, the summary for many chats and
+its link, and toast text carried as data (never parsed as XML) by Windows.
 The toast also launches its chat's link, and that link still names the chat
 after a round trip through `Windows.Foundation.Uri`. Links name exactly one
 chat, and junk is refused. A UI check covers a click that waits through
@@ -640,7 +655,7 @@ a running Heya opening the chat at once. The installer check confirms the
 scheme's command and its removal. Still to check, by the owner, with the
 installed build: a message in another chat shows a toast; clicking it opens
 that chat both while Heya runs and after it has closed; the privacy switch
-hides the text.
+hides the text; an album pops up once and its toast's count rises in place.
 
 **Notification-area slice** (`src/windows_tray.rs`, 5 December 2026; what the
 icon shows and its menu moved to `src/tray.rs`, shared with Linux).

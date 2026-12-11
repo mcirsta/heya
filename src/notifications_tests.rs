@@ -38,7 +38,7 @@ fn only_newer_messages_after_the_first_view_notify() {
         [Arrival {
             chat: 1,
             title: "Synthetic chat 1".into(),
-            body: "Synthetic message for chat 1".into()
+            body: "Synthetic message for chat 1 · 4 unread messages".into()
         }]
     );
     // Reading lowers the count; that is not news, and neither is the next
@@ -113,7 +113,7 @@ fn muted_archived_open_and_private_chats() {
         [Arrival {
             chat: 3,
             title: "Heya".into(),
-            body: "New message".into()
+            body: "2 unread messages".into()
         }]
     );
     // Messages that arrived while muted or open are not announced later.
@@ -157,7 +157,97 @@ fn returning_chats_count_as_new_and_seconds_are_coarse() {
 }
 
 #[test]
+fn notifications_say_how_many_messages_wait() {
+    let mut tracker = Tracker::new(0);
+    tracker.update(&[chat(1, 0, 1), chat(2, 0, 1)], None, true);
+    let arrivals = tracker.update(&[chat(1, 12, 2), chat(2, 1, 2)], None, true);
+    assert_eq!(
+        arrivals[0].body,
+        "Synthetic message for chat 1 · 12 unread messages"
+    );
+    assert_eq!(arrivals[1].body, "Synthetic message for chat 2");
+    let arrivals = tracker.update(&[chat(1, 13, 3), chat(2, 2, 3)], None, false);
+    assert_eq!(arrivals[0].body, "13 unread messages");
+    assert_eq!(arrivals[1].body, "2 unread messages");
+    let mut long = chat(1, 14, 4);
+    long.0.preview = "é".repeat(400);
+    let body = &tracker.update(&[long], None, true)[0].body;
+    assert!(body.ends_with("… · 14 unread messages"));
+}
+
+fn arrival(chat: ChatId, body: &str) -> Arrival {
+    Arrival {
+        chat,
+        title: format!("Synthetic chat {chat}"),
+        body: body.into(),
+    }
+}
+
+fn popups(toasts: &[Toast]) -> Vec<Option<ChatId>> {
+    toasts
+        .iter()
+        .filter(|toast| toast.popup)
+        .map(|toast| toast.chat)
+        .collect()
+}
+
+#[test]
+fn an_album_pops_up_once_and_updates_quietly() {
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let mut bursts = Bursts::default();
+    // Thirty photos, one every two seconds: one popup, then quiet updates
+    // that keep the latest text.
+    for (i, second) in (0..60).step_by(2).enumerate() {
+        let body = format!("📷 Photo · {} unread messages", i + 1);
+        let toasts = bursts.toasts(vec![arrival(1, &body)], at(second));
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].body, body);
+        assert_eq!(toasts[0].popup, second == 0, "at {second} s");
+    }
+    // A chat that keeps talking pops up again after a minute.
+    assert!(bursts.toasts(vec![arrival(1, "more")], at(60))[0].popup);
+    assert!(!bursts.toasts(vec![arrival(1, "more")], at(62))[0].popup);
+    // Another chat is a burst of its own.
+    assert!(bursts.toasts(vec![arrival(2, "hello")], at(63))[0].popup);
+    // After a quiet gap, news pops up again.
+    assert!(bursts.toasts(vec![arrival(1, "later")], at(72))[0].popup);
+    assert!(!bursts.toasts(vec![arrival(1, "later")], at(81))[0].popup);
+    assert!(bursts.toasts(vec![arrival(1, "later")], at(91))[0].popup);
+    // Chats quiet for a minute are forgotten.
+    bursts.toasts(Vec::new(), at(200));
+    assert!(bursts.chats.is_empty());
+}
+
+#[test]
+fn many_chats_at_once_pop_up_one_summary() {
+    let start = Instant::now();
+    let mut bursts = Bursts::default();
+    let three: Vec<_> = (1..=3).map(|chat| arrival(chat, "hi")).collect();
+    assert_eq!(
+        popups(&bursts.toasts(three, start)),
+        [Some(1), Some(2), Some(3)]
+    );
+    // Five chats, three of them still in their burst: two pop up.
+    let later = start + Duration::from_secs(1);
+    let five: Vec<_> = (1..=5).map(|chat| arrival(chat, "hi")).collect();
+    assert_eq!(popups(&bursts.toasts(five, later)), [Some(4), Some(5)]);
+    // Later, all five at once: each updates quietly, one summary pops up.
+    let reconnect = start + Duration::from_secs(30);
+    let five: Vec<_> = (1..=5).map(|chat| arrival(chat, "hi")).collect();
+    let toasts = bursts.toasts(five, reconnect);
+    assert_eq!(toasts.len(), 6);
+    assert_eq!(popups(&toasts), [None]);
+    assert_eq!(toasts[5].body, "New messages in 5 chats");
+    assert_eq!(toasts[5].title, "Heya");
+    // The summary counted as their popup: more news stays quiet.
+    let soon = reconnect + Duration::from_secs(2);
+    assert!(popups(&bursts.toasts(vec![arrival(4, "hi")], soon)).is_empty());
+}
+
+#[test]
 fn toast_links_name_exactly_one_chat() {
+    assert_eq!(chat_from_link(&open_link()), None);
     assert_eq!(chat_link(42), "org.heya.heya:chat/42");
     assert_eq!(chat_from_link(&chat_link(42)), Some(42));
     assert_eq!(chat_from_link(&chat_link(ChatId::MAX)), Some(ChatId::MAX));
