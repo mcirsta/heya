@@ -208,7 +208,7 @@ pub async fn run(ui: slint::Weak<AppWindow>) {
 }
 
 /// Opens or raises the window with the desktop's permission to focus it.
-fn open(ui: &AppWindow, token: String) {
+pub(crate) fn open(ui: &AppWindow, token: String) {
     reveal(ui);
     let weak = ui.as_weak();
     // A window that was hidden on Wayland exists once the event loop made it.

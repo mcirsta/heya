@@ -47,6 +47,8 @@ mod gstreamer_video;
 #[cfg(target_os = "linux")]
 mod linux_login;
 #[cfg(target_os = "linux")]
+mod linux_notifications;
+#[cfg(target_os = "linux")]
 mod linux_tray;
 mod live_presentation;
 mod local_worker;
@@ -61,6 +63,8 @@ mod macos_audio;
 mod macos_call_audio;
 #[cfg(target_os = "macos")]
 mod macos_call_video;
+#[cfg(target_os = "macos")]
+mod macos_notifications;
 #[cfg(target_os = "macos")]
 mod macos_tray;
 #[cfg(target_os = "macos")]
@@ -495,6 +499,8 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     let window_state = presentation_window_state::State::new(options.demo);
     #[cfg(target_os = "macos")]
     macos_tray::watch_login_launch();
+    #[cfg(target_os = "macos")]
+    macos_notifications::watch_clicks();
     startup::select_backend(
         trace,
         options.software_rendering,

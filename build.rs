@@ -25,6 +25,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/platform/macos_audio.m");
         println!("cargo:rerun-if-changed=src/platform/macos_call_audio.m");
         println!("cargo:rerun-if-changed=src/platform/macos_call_video.m");
+        println!("cargo:rerun-if-changed=src/platform/macos_notifications.m");
         println!("cargo:rerun-if-changed=src/platform/macos_tray.m");
         println!("cargo:rerun-if-changed=src/platform/macos_video.m");
         cc_macos();
@@ -40,6 +41,7 @@ fn cc_macos() {
         .file("src/platform/macos_audio.m")
         .file("src/platform/macos_call_audio.m")
         .file("src/platform/macos_call_video.m")
+        .file("src/platform/macos_notifications.m")
         .file("src/platform/macos_tray.m")
         .file("src/platform/macos_video.m")
         .flag("-fobjc-arc")
@@ -57,6 +59,7 @@ fn cc_macos() {
         "ServiceManagement",
         "Foundation",
         "UniformTypeIdentifiers",
+        "UserNotifications",
         "AVFoundation",
         "VideoToolbox",
         "AudioToolbox",

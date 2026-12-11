@@ -606,8 +606,9 @@ and at a higher display scale.
   message newer than any already seen. Locked chats are absent and never
   notify.
 - Settings → Notifications switches toasts off, or hides the chat name and
-  text ("Heya: New message"). Other platforms keep the row marked as not yet
-  available, and the preference is refused there.
+  text ("Heya: New message"). Linux and macOS share these rules
+  ([Linux](linux-tray.md#notifications), [macOS](macos.md#notifications)).
+  Other platforms keep the row marked as not yet available.
 - Windows shows toasts only for an app whose Start-menu shortcut carries the
   AppUserModelID, which the installer creates. A development build without
   it may show nothing and report nothing. Heya notes the first failure to

@@ -142,7 +142,8 @@ holds the shared states, drawing, menu and commands.
 
 - With Settings → System → **Keep running when the window closes** on, Heya's
   icon is in the menu bar, with the unread-chat count and grey while not
-  connected. Its menu has **Open Heya**, **Export logs…** and **Quit Heya**. It is on by default,
+  connected. Its menu has **Open Heya**, **Pause notifications**, **Export
+  logs…** and **Quit Heya**. It is on by default,
   but a settings file saved by an earlier macOS version keeps it off.
 - Closing the window then hides it. Heya stays connected and in the Dock, so
   there is no first-time notice. The Dock icon, the menu, opening Heya again, a
@@ -164,6 +165,28 @@ holds the shared states, drawing, menu and commands.
 again and quits it; the macOS workflow runs it. It registers no login item.
 It passed on Intel macOS 15.8.3 with a debug bundle. Closing the window, full
 screen, the icon's look and menu, and a real login item are not yet checked.
+
+### Notifications
+
+`src/macos_notifications.rs` and `src/platform/macos_notifications.m` show
+new messages through Apple's UserNotifications framework. Which messages
+notify, previews, bursts, unread counts and the summary for many chats are
+shared with the other platforms (`src/notifications.rs`, described in
+[windows.md](windows.md)).
+
+- macOS asks once whether Heya may notify, when the live window opens;
+  System Settings → Notifications → Heya changes the answer. Only the app
+  bundle can notify: a bare executable, such as a test or `cargo run`, shows
+  nothing and never asks.
+- Each chat has one notification, which news replaces. From macOS 12 the rest
+  of a burst is passive: it goes to the notification list without a banner
+  or sound. On macOS 11 it shows a banner again.
+- While Heya is in front, news from other chats still shows a banner.
+- A click opens the chat and brings Heya forward. A click after Heya has quit
+  launches it; the click is watched for before the window exists, and the
+  chat opens once the chat list shows.
+- Builds are ad-hoc signed. macOS normally shows notifications for such a
+  bundle, but this has not been checked on a Mac yet, nor have clicks.
 
 ### GUI startup diagnostics
 
@@ -340,5 +363,5 @@ boxes, invalid input, thumbnail detail, and encrypted-cache presentation. Native
 file dialogs, Keychain access, IME, paste, display scaling and suspend/resume
 still require deliberate desktop checks. Do not infer real-account compatibility
 from a successful compile or synthetic tests. Real microphone permission, hardware capture/output, and recipient playback still
-need deliberate checks. Notifications, signing/notarization and installer
-distribution remain future work.
+need deliberate checks, and so do real notifications and their clicks.
+Signing/notarization and installer distribution remain future work.

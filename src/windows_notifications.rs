@@ -97,6 +97,20 @@ fn create(toast: &Toast) -> windows::core::Result<ToastNotification> {
     Ok(notification)
 }
 
+/// Toasts are shown on the UI thread; clicks arrive as links, so there is
+/// nothing to serve.
+pub fn start(
+    _ui: slint::Weak<crate::AppWindow>,
+) -> (
+    impl Fn(Toast) -> Result<(), String> + Send + Sync + 'static,
+    std::future::Ready<()>,
+) {
+    (
+        |toast: Toast| show(&toast).map_err(|error| error.to_string()),
+        std::future::ready(()),
+    )
+}
+
 /// Whether Windows lets Heya notify; None if it cannot say.
 fn allowed(notifier: &ToastNotifier) -> Option<bool> {
     notifier
@@ -109,7 +123,7 @@ fn allowed(notifier: &ToastNotifier) -> Option<bool> {
 /// without `popup` updates the one already there in place; if the user has
 /// dismissed it, a new one goes only to the notification list. Errors mean
 /// notifications are unavailable.
-pub fn show(toast: &Toast) -> windows::core::Result<()> {
+fn show(toast: &Toast) -> windows::core::Result<()> {
     NOTIFIER.with_borrow_mut(|notifier| {
         if notifier.is_none() {
             *notifier = Some(ToastNotificationManager::CreateToastNotifierWithId(

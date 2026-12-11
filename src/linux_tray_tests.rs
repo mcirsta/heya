@@ -304,13 +304,14 @@ async fn the_menu_opens_and_quits() {
             (id, label.map(|label| label.try_into().unwrap()))
         })
         .collect();
-    // No notifications on Linux yet, so nothing offers to pause them.
     let quit = Command::Quit as i32;
     assert_eq!(
         labels,
         [
             (1, Some("Open Heya".into())),
             (101, None),
+            (102, Some("Pause notifications".into())),
+            (103, None),
             (quit, Some("Quit Heya".into()))
         ]
     );

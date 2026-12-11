@@ -14,10 +14,9 @@ on Windows ([details](windows.md)).
 - The icon is Heya's, with the unread-chat count in its corner ("9+" above 9),
   and grey while Heya is not connected. The tooltip gives the count and any
   connection problem, never names or message text.
-- A click opens the window or raises it. The menu has **Open Heya** and
-  **Quit Heya**. Windows also offers to pause notifications; Heya shows none on
-  Linux yet, so there is nothing to pause. Those entries appear with
-  `notifications::SUPPORTED`.
+- A click opens the window or raises it. The menu has **Open Heya**,
+  **Pause notifications** (for 1 hour, for 8 hours, or until turned back on;
+  then **Resume notifications**) and **Quit Heya**.
 - A second launch, a WhatsApp link or an incoming call brings a hidden window
   back. It keeps its size and maximized or fullscreen mode.
 - **Start at login** is off by default and unavailable in the demo. It writes
@@ -38,6 +37,26 @@ program, or Plasma without a System Tray widget. If the tray disappears while
 Heya is hidden, or never appears after `--background`, the window returns after
 20 seconds. A tray that restarts sooner gets the icon again. If the session bus
 itself is lost, the icon stays away until the setting is switched off and on.
+
+## Notifications
+
+New messages notify through the desktop's notification service
+(`org.freedesktop.Notifications`), from `src/linux_notifications.rs`. Which
+messages notify, previews, bursts, unread counts and the summary for many
+chats are shared with Windows (`src/notifications.rs`, described in
+[windows.md](windows.md)). Settings → Notifications switches them off or
+hides the chat name and text.
+
+- Each chat has one notification, which news replaces. The rest of a burst
+  replaces it with low urgency and no sound: GNOME Shell and Plasma add those
+  to their notification list without a popup. Other services may show them.
+- A click opens the chat and raises Heya with the activation token the
+  service sends. Notifications live in the service only while Heya runs, so a
+  click after quitting does nothing.
+- Text is escaped when the service reads markup. One task on the
+  application's runtime connects at the first notification; the UI thread
+  only queues it. Without a service Heya notes it once on standard error and
+  tries again at the next notification.
 
 ## How it works
 
@@ -73,6 +92,7 @@ window needs a [small winit patch](../patches/README.md).
 
 ```sh
 cargo test --locked --bin heya tray
+cargo test --locked --bin heya linux_notifications
 HEYA_TEST_RENDERER=winit-skia-opengl scripts/ui-offscreen.sh --wayland-tray-check
 HEYA_TEST_RENDERER=winit-skia-opengl scripts/ui-offscreen.sh --tray-check
 ```

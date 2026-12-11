@@ -1,8 +1,8 @@
 //! Desktop notifications for new incoming messages. This decides which chats
-//! get one; a platform backend shows them (Windows toasts so far). Chats come
-//! from the archive's unfiltered list, which omits locked chats, so those
-//! never notify.
-// The decisions are tested everywhere; only Windows shows notifications yet.
+//! get one; a platform backend shows them (`windows_notifications`,
+//! `linux_notifications`, `macos_notifications`). Chats come from the
+//! archive's unfiltered list, which omits locked chats, so those never notify.
+// Toast links exist only on Windows, where a click launches Heya with one.
 #![cfg_attr(not(windows), allow(dead_code))]
 use crate::domain::{ChatId, ChatSummary, single_line_summary};
 use std::{
@@ -183,7 +183,7 @@ fn preview(text: &str) -> String {
 
 /// Whether this platform shows notifications; elsewhere the setting stays
 /// marked as not yet available.
-pub const SUPPORTED: bool = cfg!(windows);
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
 /// Heya's own URL scheme. Clicking a toast launches `org.heya.heya:chat/ID`,
 /// which reaches a running Heya through the usual single-instance handoff, or
@@ -226,6 +226,13 @@ pub fn open_chat(ui: &crate::AppWindow, chat: ChatId) {
     open_pending_chat(ui);
 }
 
+/// Opens `chat` once the window exists and the chat list is shown, after a
+/// click that launched Heya.
+#[cfg(target_os = "macos")]
+pub fn remember_chat(chat: ChatId) {
+    PENDING_CHAT.set(chat);
+}
+
 /// Called whenever the chat list may have appeared. The archive checks the
 /// chat as for any selection: merged chats redirect, locked ones stay closed.
 pub fn open_pending_chat(ui: &crate::AppWindow) {
@@ -258,25 +265,43 @@ pub fn paused_until(now: i64) -> Option<i64> {
     (deadline > now).then_some(deadline)
 }
 
+#[cfg(target_os = "linux")]
+use crate::linux_notifications as backend;
+#[cfg(target_os = "macos")]
+use crate::macos_notifications as backend;
+#[cfg(windows)]
+use crate::windows_notifications as backend;
+
+/// Opens `chat`, if any, after a click on its notification and brings Heya
+/// forward. Synthetic chats ignore clicks.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn clicked(ui: &crate::AppWindow, chat: Option<ChatId>) {
+    if let Some(chat) = chat.filter(|_| !ui.get_demo_mode()) {
+        open_chat(ui, chat);
+    }
+}
+
 /// Notifies for new messages while the live window is open. The tracker keeps
 /// counting while notifications are off, so turning them on announces only
-/// messages that arrive afterwards.
-#[cfg(windows)]
-pub async fn run(
+/// messages that arrive afterwards. The platform's backend starts at once,
+/// before the event loop runs.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub fn run(
     ui: slint::Weak<crate::AppWindow>,
     snapshots: tokio::sync::watch::Receiver<crate::messaging::Snapshot>,
     preferences: tokio::sync::watch::Receiver<crate::preferences::Preferences>,
-) {
+) -> impl std::future::Future<Output = ()> {
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     };
+    let (show, serve) = backend::start(ui.clone());
     let tracker = Mutex::new(Tracker::new(
         chrono::Utc::now().timestamp() - STARTUP_MARGIN_SECONDS,
     ));
     let bursts = Mutex::new(Bursts::default());
     let reported = AtomicBool::new(false);
-    crate::live_presentation::present_latest(ui, snapshots, move |ui, snapshot| {
+    let present = crate::live_presentation::present_latest(ui, snapshots, move |ui, snapshot| {
         let Some(view) = &snapshot.view else { return };
         let (enabled, previews) = {
             let preferences = preferences.borrow();
@@ -301,18 +326,20 @@ pub async fn run(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .toasts(arrivals, std::time::Instant::now());
         for toast in toasts {
-            if let Err(error) = crate::windows_notifications::show(&toast)
+            if let Err(error) = show(toast)
                 && !reported.swap(true, Ordering::Relaxed)
             {
                 eprintln!("Heya notifications: could not show a notification: {error}");
             }
         }
-    })
-    .await;
+    });
+    async move {
+        tokio::join!(present, serve);
+    }
 }
 
-/// Elsewhere there is nothing to show yet.
-#[cfg(not(windows))]
+/// Elsewhere there is nothing to show.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub async fn run(
     _ui: slint::Weak<crate::AppWindow>,
     _snapshots: tokio::sync::watch::Receiver<crate::messaging::Snapshot>,
