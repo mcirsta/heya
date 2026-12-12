@@ -138,34 +138,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build-and-test.outputs.source_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/publish-testing-release.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: macos-arm64-testing
           path: dist
-      - name: Publish a new alpha version after Linux and Apple Silicon checks
+      # The Windows package workflow adds its installers to the same release.
+      - name: Publish the alpha version after Linux and Apple Silicon checks
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build-and-test.outputs.version }}
           SOURCE_SHA: ${{ needs.build-and-test.outputs.source_sha }}
         run: |
-          case "$VERSION" in
-            *-alpha.*) ;;
-            *) echo "Only alpha testing versions are published by this workflow."; exit 0 ;;
-          esac
-          cd dist
-          shasum -a 256 -c "Heya-$VERSION-macos-arm64.dmg.sha256"
-          current_main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          if [ "$current_main" != "$SOURCE_SHA" ]; then
-            echo "Main advanced during this build; wait for the newer commit's checks."
-            exit 0
-          fi
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "v$VERSION already exists; release assets are never replaced."
-            exit 0
-          fi
-          gh release create "v$VERSION" \
-            "Heya-$VERSION-macos-arm64.dmg" \
-            "Heya-$VERSION-macos-arm64.dmg.sha256" \
-            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
-            --title "Heya $VERSION — Apple Silicon testing" \
-            --notes-file RELEASE_NOTES.md --prerelease
+          bash scripts/publish-testing-release.sh "$VERSION" "$SOURCE_SHA" \
+            dist/RELEASE_NOTES.md "dist/Heya-$VERSION-macos-arm64.dmg"

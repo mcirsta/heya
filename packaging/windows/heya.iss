@@ -1,6 +1,6 @@
 ; Heya's per-user Windows installer, for Inno Setup 6.3 or later. Build it with
 ; scripts/package-windows.ps1, which stages the files and passes:
-;   /DAppVersion=0.1.0-alpha.3  the Cargo package version
+;   /DAppVersion=0.1.0-alpha.4  the Cargo package version
 ;   /DFileVersion=0.1.0.42      the numeric version and HEYA_BUILD_NUMBER
 ;   /DArch=x64 or /DArch=arm64  the architecture of heya.exe (default x64)
 ;   /DStageDir=<path>           heya.exe, the Visual C++ runtime DLLs, licenses

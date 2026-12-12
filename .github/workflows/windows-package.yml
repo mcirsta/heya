@@ -3,8 +3,10 @@ name: Windows package
 # Builds the per-user x64 and Arm64 installers, each natively on its own
 # architecture, then installs, upgrades and uninstalls each on the runner
 # with synthetic data. Runs on demand, on main after the Linux workflow
-# passes for a push, and on pull requests that change the packaging.
-# It never publishes a release, opens an account or uses a camera or microphone.
+# passes for a push, and on pull requests that change the packaging. For a
+# push to main it adds both installers to the alpha version's prerelease,
+# which the macOS workflow shares. It never opens an account or uses a camera
+# or microphone.
 on:
   pull_request:
     paths:
@@ -117,3 +119,34 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  publish-testing-release:
+    needs: package
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: windows-*-testing
+          merge-multiple: true
+          path: dist
+      - name: Publish both installers with the alpha version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          bash scripts/publish-testing-release.sh "$version" "$SOURCE_SHA" \
+            "docs/releases/v$version.md" \
+            "dist/Heya-$version-windows-x64-setup.exe" \
+            "dist/Heya-$version-windows-arm64-setup.exe"

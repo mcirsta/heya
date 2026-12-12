@@ -842,6 +842,15 @@ installed PDF helper counted the fixture's pages. The cold release build took
 the test build described under phase 4. Not established: the interactive
 wizard, SmartScreen, or an install on Arm hardware.
 
+Releases (13 December 2026). For a push to main, both installers and their
+`.sha256` files now go into the alpha version's GitHub prerelease, beside
+the macOS DMG. `scripts/publish-testing-release.sh` is shared by both
+workflows: whichever finishes first creates the release with the version's
+notes from `docs/releases/`, and the other adds its files. It publishes only
+from the commit that is still main, checks each checksum, and never
+replaces a published file, so a version already released elsewhere needs a
+bump. Builds stay unsigned.
+
 ## Changes made in this preparation
 
 All of these leave Linux and macOS builds unchanged.

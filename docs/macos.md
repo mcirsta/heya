@@ -38,10 +38,10 @@ browser's permission prompt is outside this check.
 
 ## Apple Silicon testing release
 
-[Download v0.1.0-alpha.3](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.3)
+[Download v0.1.0-alpha.4](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.4)
 for M1 and later Macs running macOS 15 or newer. The generic arm64 build uses no
 M4-specific CPU flags and needs neither Rosetta nor a Rust installation on the
-tester's Mac. See the [testing notes](releases/v0.1.0-alpha.3.md) for first launch,
+tester's Mac. See the [testing notes](releases/v0.1.0-alpha.4.md) for first launch,
 pairing and checks. This beta is ad hoc signed and not notarized; a Developer ID
 certificate is not configured.
 
@@ -72,7 +72,9 @@ Pull requests and manual workflow runs produce testing artifacts without
 publishing. For pushes to main, the Apple Silicon workflow starts after the
 Linux workflow succeeds. A successful build publishes a new `-alpha.*` package
 version as a GitHub prerelease, with its matching notes from `docs/releases/`.
-Existing releases and their assets are never replaced. Bump Cargo.toml and
+The Windows package workflow adds its x64 and Arm64 installers to the same
+prerelease (`scripts/publish-testing-release.sh`). Existing assets are never
+replaced. Bump Cargo.toml and
 Cargo.lock together and add matching versioned notes for the next test release.
 
 ## Saved encryption key
