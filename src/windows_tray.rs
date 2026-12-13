@@ -15,7 +15,7 @@ use crate::{
     preferences::Preferences,
     tray::{self, Command, Connection, Entry, Look},
 };
-use slint::ComponentHandle;
+use slint::{ComponentHandle, winit_031::WinitWindowAccessor};
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU32, Ordering},
@@ -151,6 +151,14 @@ pub fn reveal(ui: &AppWindow) {
     if ui.window().is_visible() || ui.show().is_err() {
         return;
     }
+    // Closing cleared the read check's focus. Windows reports focus again
+    // only if it changed, so ask the window: a chat open in front of the
+    // user is then marked read without switching away and back.
+    let focused = ui
+        .window()
+        .with_winit_window(|window| window.has_focus())
+        .unwrap_or(false);
+    ui.set_read_window_active(focused);
     if let Some(finish) = FIRST_SHOW.take() {
         finish(ui);
     }

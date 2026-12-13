@@ -629,6 +629,9 @@ pub(crate) fn bind_messages(ui: &AppWindow, commands: mpsc::Sender<Command>) {
                     &tx,
                     Command::Draft(ui.get_selected_id(), text.into(), ui.get_draft_revision()),
                 );
+                // Typing in the open chat means the user is looking at it: check
+                // again in case an arrival's own read check was missed.
+                ui.invoke_read_visible();
             }
         }
     });

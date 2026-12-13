@@ -99,5 +99,30 @@ pub fn check_ui() {
     assert!(
         matches!(commands.try_recv().unwrap(), Command::ReadVisible{message,..} if message==last)
     );
+    // A message arriving in the open chat while the window stays active is read.
+    let mut next = view.messages.last().unwrap().clone();
+    next.id = last + 1000;
+    next.outgoing = false;
+    next.text = "Arrived while typing".into();
+    std::sync::Arc::make_mut(&mut next.content).unavailable = false;
+    let mut list = view.messages.to_vec();
+    list.push(next);
+    view.messages = list.into();
+    view.chat.unread = 1;
+    assert!(presentation::conversation(&ui, &view, false));
+    ui.invoke_layout_timeline();
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    slint::platform::update_timers_and_animations();
+    assert!(
+        matches!(commands.try_recv().unwrap(), Command::ReadVisible{message,..} if message==last+1000)
+    );
+    // Typing in that chat checks again, in case the arrival's check was missed.
+    ui.invoke_draft_edited("Hi".into());
+    assert!(matches!(commands.try_recv().unwrap(), Command::Draft(..)));
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    slint::platform::update_timers_and_animations();
+    assert!(
+        matches!(commands.try_recv().unwrap(), Command::ReadVisible{message,..} if message==last+1000)
+    );
     ui.hide().unwrap();
 }
