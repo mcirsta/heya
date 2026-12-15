@@ -11,25 +11,30 @@ use slint::winit_031::{
     WinitWindowAccessor,
     winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
 };
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicIsize, AtomicU32, Ordering},
+};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Shell::{ITaskbarList3, TaskbarList},
             WindowsAndMessaging::{
-                CreateIconFromResourceEx, DestroyIcon, GetSystemMetrics, HICON, LR_DEFAULTCOLOR,
-                SM_CXSMICON,
+                CallWindowProcW, CreateIconFromResourceEx, DestroyIcon, GWLP_WNDPROC,
+                GetSystemMetrics, HICON, LR_DEFAULTCOLOR, RegisterWindowMessageW, SM_CXSMICON,
+                SetWindowLongPtrW, WNDPROC,
             },
         },
     },
-    core::{HSTRING, PCWSTR},
+    core::{HSTRING, PCWSTR, w},
 };
 
 struct Badge {
     taskbar: ITaskbarList3,
-    shown: u32,
+    window: HWND,
+    state: State,
 }
 
 thread_local!(static BADGE: RefCell<Option<Badge>> = const { RefCell::new(None) });
@@ -76,6 +81,10 @@ fn icon(count: u32) -> Option<HICON> {
 
 /// Shows `count` on the taskbar button, or nothing for zero. A failure leaves
 /// the previous state, so the next change tries again.
+///
+/// Windows drops the overlay whenever it recreates the button: each time the
+/// window comes back from the notification area, and after Explorer restarts.
+/// It then sends `TaskbarButtonCreated`, and the wanted count is shown again.
 pub fn set_badge(ui: &AppWindow, count: u32) {
     let Some(hwnd) = window(ui) else { return };
     BADGE.with_borrow_mut(|badge| {
@@ -88,17 +97,47 @@ pub fn set_badge(ui: &AppWindow, count: u32) {
             if unsafe { taskbar.HrInit() }.is_err() {
                 return;
             }
-            *badge = Some(Badge { taskbar, shown: 0 });
+            watch_button(hwnd);
+            *badge = Some(Badge {
+                taskbar,
+                window: hwnd,
+                state: State::default(),
+            });
         }
         let Some(badge) = badge else { return };
-        if badge.shown == count {
+        badge.state.wanted = count;
+        badge.apply();
+    });
+}
+
+/// The count Heya wants on the button and the one Windows last accepted.
+#[derive(Default)]
+struct State {
+    shown: u32,
+    wanted: u32,
+}
+
+impl State {
+    /// The count to send, if the button doesn't show it already.
+    fn due(&self) -> Option<u32> {
+        (self.shown != self.wanted).then_some(self.wanted)
+    }
+
+    /// A new button starts without an overlay.
+    fn button_created(&mut self) {
+        self.shown = 0;
+    }
+}
+
+impl Badge {
+    fn apply(&mut self) {
+        let Some(count) = self.state.due() else {
             return;
-        }
+        };
         let shown = if count == 0 {
             unsafe {
-                badge
-                    .taskbar
-                    .SetOverlayIcon(hwnd, HICON::default(), PCWSTR::null())
+                self.taskbar
+                    .SetOverlayIcon(self.window, HICON::default(), PCWSTR::null())
             }
         } else {
             let Some(icon) = icon(count) else { return };
@@ -107,12 +146,63 @@ pub fn set_badge(ui: &AppWindow, count: u32) {
             } else {
                 format!("{count} unread chats")
             });
-            let shown = unsafe { badge.taskbar.SetOverlayIcon(hwnd, icon, &description) };
+            let shown = unsafe { self.taskbar.SetOverlayIcon(self.window, icon, &description) };
             let _ = unsafe { DestroyIcon(icon) };
             shown
         };
         if shown.is_ok() {
-            badge.shown = count;
+            self.state.shown = count;
+        }
+    }
+}
+
+static BUTTON_CREATED: AtomicU32 = AtomicU32::new(0);
+static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
+
+/// Chains a window procedure in front of winit's to see `TaskbarButtonCreated`.
+fn watch_button(hwnd: HWND) {
+    if PREVIOUS.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let message = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+    if message == 0 {
+        return;
+    }
+    BUTTON_CREATED.store(message, Ordering::Relaxed);
+    let previous =
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, button_watch as *const () as isize) };
+    PREVIOUS.store(previous, Ordering::Relaxed);
+}
+
+unsafe extern "system" fn button_watch(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == BUTTON_CREATED.load(Ordering::Relaxed) {
+        button_created();
+    }
+    let previous = PREVIOUS.load(Ordering::Relaxed);
+    // SAFETY: PREVIOUS holds the procedure this one replaced. Both were set on
+    // the window's own thread, which dispatched no message in between.
+    let previous: WNDPROC = unsafe { std::mem::transmute(previous) };
+    unsafe { CallWindowProcW(previous, hwnd, message, wparam, lparam) }
+}
+
+fn button_created() {
+    #[cfg(test)]
+    tests::CREATED.set(tests::CREATED.get() + 1);
+    // Setting the overlay may send messages to this window; a nested call
+    // finds the badge borrowed and only forwards them.
+    BADGE.with(|badge| {
+        if let Ok(mut badge) = badge.try_borrow_mut()
+            && let Some(badge) = badge.as_mut()
+        {
+            // A restarted Explorer has a new taskbar to find.
+            let _ = unsafe { badge.taskbar.HrInit() };
+            badge.state.button_created();
+            badge.apply();
         }
     });
 }

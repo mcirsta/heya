@@ -579,12 +579,15 @@ owner:
   white number on Heya's green, "99+" above 99. It is drawn with Skia using
   the bundled Inter font at the small-icon size, and the description reads
   out the count. The badge clears when the count reaches zero and when the
-  window closes. A failed update is retried at the next change. If Explorer
-  restarts, the badge is lost until the count changes.
+  window closes. A failed update is retried at the next change. Windows drops
+  the overlay whenever it recreates the button: when the window comes back
+  from the notification area, and when Explorer restarts. Heya watches for
+  `TaskbarButtonCreated` and shows the count again (15 December 2026).
 
 Tests: pipe messages, forwarding of activations and links, refusal by a busy
 window and of oversized links, prompt removal on stop with a new primary
-afterwards, and badge drawing and icon creation. Still to check, by the
+afterwards, badge drawing and icon creation, and that the window watch sees
+`TaskbarButtonCreated` and forwards other messages. Still to check, by the
 owner, in Heya: launch it twice, including from a minimized window, and see
 the first window come forward; check the badge with unread chats, at 100%
 and at a higher display scale.

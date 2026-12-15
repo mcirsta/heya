@@ -28,3 +28,58 @@ fn badges_are_round_with_light_text_and_become_icons() {
         unsafe { DestroyIcon(icon) }.unwrap();
     }
 }
+
+thread_local!(pub(super) static CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
+#[test]
+fn a_new_button_shows_the_wanted_count_again() {
+    let mut state = State::default();
+    assert_eq!(state.due(), None, "nothing to show yet");
+    state.wanted = 3;
+    assert_eq!(state.due(), Some(3));
+    state.shown = 3;
+    assert_eq!(state.due(), None, "repeats are skipped");
+    // The window came back from the notification area.
+    state.button_created();
+    assert_eq!(state.due(), Some(3));
+    state.wanted = 0;
+    assert_eq!(state.due(), None, "a new button has no overlay to clear");
+}
+
+#[test]
+fn the_window_watch_sees_new_buttons_and_forwards_every_message() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowTextW, SendMessageW, SetWindowTextW,
+        WINDOW_EX_STYLE, WS_OVERLAPPED,
+    };
+    // Never shown.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!("before"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    watch_button(hwnd);
+    let created = BUTTON_CREATED.load(Ordering::Relaxed);
+    assert_ne!(created, 0);
+    unsafe { SendMessageW(hwnd, created, None, None) };
+    assert_eq!(CREATED.get(), 1);
+    // The control's own procedure still handles its messages.
+    unsafe { SetWindowTextW(hwnd, w!("after")) }.unwrap();
+    let mut text = [0u16; 16];
+    let length = unsafe { GetWindowTextW(hwnd, &mut text) } as usize;
+    assert_eq!(String::from_utf16_lossy(&text[..length]), "after");
+    assert_eq!(CREATED.get(), 1, "other messages are not new buttons");
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
