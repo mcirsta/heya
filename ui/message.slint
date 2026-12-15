@@ -360,7 +360,7 @@ export component MessageBubble inherits Rectangle {
         }
         if root.message.has-links: link-body := StyledText {
             visible: body.visible;
-            x: body.x; y: body.y; width: body.width; height: body.height; vertical-alignment: center;
+            x: body.x; y: body.y; width: body.width; height: body.height;
             text: root.message.linked-text;
             default-font-size: root.body-size; default-color: Theme.text; link-color: Theme.link;
         }
@@ -369,12 +369,9 @@ export component MessageBubble inherits Rectangle {
         body := TextInput {
             visible: !root.photo-only && !root.video-only && !root.sticker-only && !root.document-only && !root.message.has-audio && !root.location-only && !root.message.has-poll && root.message.contact-count==0;
             x: 10px;
-            y: 6px + root.sender-height + root.metadata-height + root.preview-height + root.photo-space + root.document-space + root.location-space - Metrics.emoji-overflow;
+            y: 6px + root.sender-height + root.metadata-height + root.preview-height + root.photo-space + root.document-space + root.location-space;
             width: parent.width - 20px - (root.inline-time ? root.footer-width + 8px : 0px);
-            // Centred with room above and below: Windows' larger emoji reach past
-            // their line, and text items clip to their box.
-            height: self.preferred-height + 2 * Metrics.emoji-overflow;
-            vertical-alignment: center;
+            height: self.preferred-height;
             text: root.message.text;
             // Slint skips a fully transparent TextInput, selection included. One
             // alpha step draws the highlight; without a selection skip it all.

@@ -325,7 +325,7 @@ fn render_at(
 
 /// Windows draws the bundled Noto Color Emoji through Skia's DirectWrite font
 /// manager, which must render its PNG bitmap glyphs in color at text size.
-/// Emoji in message text draw 4/3 larger, centred on the text.
+/// Emoji in message text draw larger by the shaper's factor, centred on the text.
 #[cfg(windows)]
 #[test]
 fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
@@ -371,7 +371,7 @@ fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
         assert!(((top + bottom) / 2. - 60.).abs() <= 3.);
         // In message text the flag is the last run of inked columns after
         // "Hi" (ClearType may tint the letters, so color alone cannot find
-        // it). It is mostly color, 4/3 the height of the flag in the emoji
+        // it). It is mostly color, larger than the flag in the emoji
         // family, and centred on the H, whose left stem gives its cap height
         // and baseline.
         let inked = |x: usize| (0..height).any(|y| colors[y * width + x] != [255; 4]);
@@ -398,7 +398,8 @@ fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
         assert!(left > 160. && right <= 310. && top >= 20. && bottom <= 100.);
         let (_, unscaled_top, _, unscaled_bottom) = bounds(320., 460., true);
         let ratio = (bottom - top) / (unscaled_bottom - unscaled_top);
-        assert!((ratio - 4. / 3.).abs() < 0.08, "{scale}: {ratio}");
+        let larger = i_slint_core::textlayout::sharedparley::parley::INLINE_EMOJI_SCALE;
+        assert!((ratio - larger).abs() < 0.08, "{scale}: {ratio}");
         let offset = (top + bottom) / 2. - (h_top + h_bottom) / 2.;
         assert!(
             offset.abs() <= 48. * 0.1,
@@ -410,57 +411,85 @@ fn bundled_color_emoji_draws_in_color_inside_its_text_box() {
 
 #[cfg(windows)]
 slint::slint! {
-    export component ClipScene inherits Window {
-        in property <length> pad;
+    export component FitScene inherits Window {
         in property <length> size;
-        width: 340px; height: 80px; background: white;
-        // The whole glyph: far more room than it needs.
+        in property <string> family;
+        // A hundred lines, so the height gives the exact line height.
+        in property <string> lines;
+        out property <length> line: probe.preferred-height / 100;
+        width: 340px; height: 100px; background: white;
+        probe := Text { visible: false; text: root.lines; font-size: root.size; font-family: root.family; }
+        // An emoji in text and alone: first with far more room than it needs,
+        // then in a box of exactly its line. Text items clip to their box.
         TextInput {
-            x: 20px; y: 10px; width: 90px; height: self.preferred-height + 40px; vertical-alignment: center;
-            text: "Hi 😀"; font-size: root.size; color: black; font-family: "Inter"; read-only: true; line-height-factor: 1;
+            x: 20px; y: 10px; width: 90px; height: root.line + 40px; vertical-alignment: center;
+            text: "Hi 😀"; font-size: root.size; font-family: root.family; color: black; read-only: true;
         }
-        // Text items clip to their box.
         TextInput {
-            x: 120px; y: 30px; width: 90px; height: self.preferred-height;
-            text: "Hi 😀"; font-size: root.size; color: black; font-family: "Inter"; read-only: true; line-height-factor: 1;
+            x: 120px; y: 30px; width: 90px; height: root.line;
+            text: "Hi 😀"; font-size: root.size; font-family: root.family; color: black; read-only: true;
         }
-        // As message text is laid out (ui/message.slint).
         TextInput {
-            x: 220px; y: 30px - root.pad; width: 90px;
-            height: self.preferred-height + 2 * root.pad; vertical-alignment: center;
-            text: "Hi 😀"; font-size: root.size; color: black; font-family: "Inter"; read-only: true; line-height-factor: 1;
+            x: 220px; y: 10px; width: 50px; height: root.line + 40px; vertical-alignment: center;
+            text: "😀"; font-size: root.size; font-family: root.family; color: black; read-only: true;
+        }
+        TextInput {
+            x: 280px; y: 30px; width: 50px; height: root.line;
+            text: "😀"; font-size: root.size; font-family: root.family; color: black; read-only: true;
         }
     }
 }
 
-/// Emoji in message text draw 4/3 larger and reach past their line. A
-/// TextInput clips them at its box; the room message text adds shows them
-/// whole, in the same place.
+/// Emoji in text draw larger than the text but must fit its line: the
+/// composer, message text and captions are boxes of exactly their lines, and
+/// text items clip to their box. At 4/3 the size, every case here lost 3-6%
+/// of the emoji; 3 px of hidden room in message text hid that there only.
 #[cfg(windows)]
 #[test]
-fn message_text_shows_enlarged_emoji_whole() {
+fn inline_emoji_fit_inside_their_text_line() {
     let (adapter, pixels) = platform();
     crate::font_emoji::register_with_slint();
-    let ui = ClipScene::new().unwrap();
-    ui.set_pad(crate::presentation_text::EMOJI_OVERFLOW);
-    ui.set_size(15.);
+    let ui = FitScene::new().unwrap();
+    ui.set_lines("a\n".repeat(99).into());
     ui.show().unwrap();
-    for scale in [1., 1.25, 1.5, 2.] {
-        let (colors, width, height) = render_at(&adapter, &pixels, ui.window(), (340., 80.), scale);
-        // Top and bottom of the ink between two logical x positions.
-        let ink = |from: f32, to: f32| {
-            let rows = (0..height).filter(|y| {
-                ((from * scale) as usize..(to * scale) as usize)
-                    .any(|x| colors[y * width + x] != [255; 4])
-            });
-            (rows.clone().min().unwrap(), rows.max().unwrap())
-        };
-        let (whole, clipped, padded) = (ink(0., 110.), ink(110., 210.), ink(210., 340.));
-        assert_eq!(padded, whole, "at {scale}");
-        assert!(
-            clipped.1 - clipped.0 < whole.1 - whole.0,
-            "{clipped:?} in {whole:?} at {scale}"
-        );
+    // The bundled default and the System choice in Settings.
+    for family in ["Inter", "Segoe UI"] {
+        for size in [12., 14., 15., 17.] {
+            ui.set_family(family.into());
+            ui.set_size(size);
+            for scale in [1., 1.25, 1.5, 2.] {
+                let (colors, width, height) =
+                    render_at(&adapter, &pixels, ui.window(), (340., 100.), scale);
+                let inked = |x: usize| (0..height).any(|y| colors[y * width + x] != [255; 4]);
+                // Darkness of the emoji: the last inked run of columns
+                // between two logical x positions.
+                let ink = |from: f32, to: f32| {
+                    let from = (from * scale) as usize;
+                    let end = (from..(to * scale) as usize)
+                        .rev()
+                        .find(|&x| inked(x))
+                        .unwrap()
+                        + 1;
+                    let start = (from..end).rev().find(|&x| !inked(x)).unwrap() + 1;
+                    (start..end)
+                        .flat_map(|x| (0..height).map(move |y| y * width + x))
+                        .map(|i| 765 - colors[i][..3].iter().map(|&c| u32::from(c)).sum::<u32>())
+                        .sum::<u32>() as f32
+                };
+                for (place, whole, tight) in [
+                    ("in text", ink(10., 115.), ink(115., 215.)),
+                    ("alone", ink(215., 275.), ink(275., 340.)),
+                ] {
+                    // Baselines snap to whole pixels, so two drawings of the
+                    // same emoji differ by up to about 0.5%.
+                    assert!(
+                        tight > whole * 0.99,
+                        "{family} {size} px at {scale}, {place}: {:.1}% cut",
+                        100. * (1. - tight / whole)
+                    );
+                }
+            }
+        }
     }
     ui.hide().unwrap();
 }

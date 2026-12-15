@@ -154,7 +154,7 @@ pub use style::*;
 pub type Font = FontData;
 
 /// How much larger than its text Windows draws an emoji that a text family
-/// falls back to (WhatsApp for Windows: 20 px emoji in 15 px text). Lines keep
-/// the text size's metrics. An explicitly requested emoji family, and every
-/// other platform, use 1.
-pub const INLINE_EMOJI_SCALE: f32 = if cfg!(windows) { 4.0 / 3.0 } else { 1.0 };
+/// falls back to: the largest size whose ink stays inside the text's line,
+/// which keeps the text size's metrics. An explicitly requested emoji
+/// family, and every other platform, use 1.
+pub const INLINE_EMOJI_SCALE: f32 = if cfg!(windows) { 1.15 } else { 1.0 };

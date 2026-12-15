@@ -80,16 +80,15 @@ for evidence and the limits of this workaround.
 
 ## Windows inline emoji size
 
-WhatsApp for Windows draws 20 px emoji in 15 px text. On Windows only,
-`patches/parley-inline-emoji-size.patch` (applied after the color-emoji patch)
-draws an emoji cluster 4/3 larger when the shaper reaches its font by falling
+On Windows only, `patches/parley-inline-emoji-size.patch` (applied after the
+color-emoji patch) draws an emoji cluster 1.15 times larger when the shaper reaches its font by falling
 back from the requested text families (`parley::INLINE_EMOJI_SCALE`). A Text
 that names the emoji family itself, such as the picker, keeps its size.
 
-The scaled run is shaped and drawn at 4/3 the font size, so advances, caret
-positions and hit testing follow the larger glyphs. Its line metrics (ascent,
+The scaled run is shaped and drawn at 1.15 times the font size, so advances,
+caret positions and hit testing follow the larger glyphs. Its line metrics (ascent,
 descent and line height) stay at the text size, so lines keep their height and
-baseline grid. The glyphs move down by a third of the distance from the
+baseline grid. The glyphs move down by 0.15 of the distance from the
 baseline to the centre of the emoji font's box, which centres the enlarged box
 on the unscaled one. macOS's Apple emoji offset uses the same per-run field and
 is unchanged; on Linux and macOS the scale is 1.
@@ -99,6 +98,16 @@ Messages of one to three emoji divide their 2.4× font size by
 lines keep the size they had. A UI test checks that `Metrics.emoji-scale`
 equals the shaper's factor. Tests and limits are listed under
 [Text in docs/windows.md](windows.md#text).
+
+The factor is the largest that keeps the emoji inside its line. Text items
+clip to their box, and the composer, message text, captions and other boxes
+are exactly as tall as their lines. WhatsApp for Windows draws 20 px emoji in
+15 px text (4/3), which Heya matched until 16 December 2026; that size reached
+about 0.6 px above and 1.9 px below an 18 px Inter line, and a tight box cut
+3–6% of each emoji. Message text hid this with 3 px of unseen room; the
+composer and the other boxes did not. At 1.15 the room is gone and
+`inline_emoji_fit_inside_their_text_line` checks the fit. A larger emoji would
+need taller lines, not more room around single boxes.
 
 ## Validation
 

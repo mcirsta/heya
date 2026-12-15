@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(first, Some(super::bundled_font().id()));
     }
 
-    /// Windows draws emoji that Inter text falls back to 4/3 larger, centered
+    /// Windows draws emoji that Inter text falls back to 1.15 times larger, centered
     /// on the box they would fill at text size. Lines keep the text's height
     /// and baseline grid; an explicitly requested emoji family keeps its size.
     #[cfg(windows)]
@@ -250,7 +250,7 @@ mod tests {
         use parley::style::{FontFamily, FontFamilyName, LineHeight};
         use std::borrow::Cow;
         let scale = parley::INLINE_EMOJI_SCALE;
-        assert_eq!(scale, 4. / 3.);
+        assert_eq!(scale, 1.15);
         let mut fonts = parley::FontContext::new();
         super::register_bundled_font(&mut fonts.collection);
         super::register_inter(&mut fonts.collection);

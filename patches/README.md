@@ -125,8 +125,8 @@ are in [docs/color-emoji.md](../docs/color-emoji.md) and `prep/upstreams.json`.
 This patch is local and has not been submitted upstream.
 
 [parley-inline-emoji-size.patch](parley-inline-emoji-size.patch) applies on top
-of it. On Windows only, emoji that text falls back to are shaped and drawn 4/3
-larger, centred, while their lines keep the text's metrics; an explicitly
+of it. On Windows only, emoji that text falls back to are shaped and drawn 1.15
+times larger, centred and inside their lines, which keep the text's metrics; an explicitly
 requested emoji family keeps its size. Other platforms keep a factor of 1. See
 [docs/color-emoji.md](../docs/color-emoji.md#windows-inline-emoji-size). Local,
 not submitted.

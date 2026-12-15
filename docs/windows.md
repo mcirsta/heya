@@ -1063,11 +1063,12 @@ Linux and macOS keep their sizes, fonts, emoji and text rendering.
   Weights come from the font's weight axis. The one italic label
   ("Forwarded") uses Skia's synthesized slant rather than a second 890 KB file.
 - **Emoji.** Emoji that text falls back to (in messages, previews, titles,
-  reactions and the composer) draw 4/3 the text size: 20 px in 15 px text
-  ([docs/color-emoji.md](color-emoji.md#windows-inline-emoji-size)). Lines keep
-  the text's height and baseline. The enlarged glyphs are centred on the box
-  they would otherwise fill, so they can reach slightly into the space between
-  lines. The picker and the message menu's reactions name the emoji font and
+  reactions and the composer) draw 1.15 times the text size: about 17 px in
+  15 px text ([docs/color-emoji.md](color-emoji.md#windows-inline-emoji-size)).
+  Lines keep the text's height and baseline, and the emoji fit inside them.
+  Until 16 December 2026 they drew at WhatsApp's 4/3 (20 px), which reached
+  past the line: every text box sized to its text, such as the composer, cut
+  them. The picker and the message menu's reactions name the emoji font and
   keep their size. Messages of one to three emoji keep their 2.4× size, because
   the UI divides their font size by the same factor (`Metrics.emoji-scale`).
 - **ClearType.** When Windows' font smoothing is set to ClearType, Skia draws
@@ -1082,7 +1083,8 @@ Linux and macOS keep their sizes, fonts, emoji and text rendering.
 | Test (Windows) | Establishes |
 | --- | --- |
 | `bundled_inter_serves_the_theme_family` | "Inter" resolves to the bundled font at weights 400 and 600 through its weight axis, and synthesizes italic |
-| `inline_emoji_draw_larger_on_the_text_line_grid` | At 15 and 36 px, emoji in Inter text are 4/3 larger with 4/3 advances, centred, on the text's line height and baseline grid, including wrapped lines; an explicit emoji family keeps its size |
+| `inline_emoji_draw_larger_on_the_text_line_grid` | At 15 and 36 px, emoji in Inter text are 1.15 times larger with matching advances, centred, on the text's line height and baseline grid, including wrapped lines; an explicit emoji family keeps its size |
+| `inline_emoji_fit_inside_their_text_line` | On Skia's CPU surface, with Inter and Segoe UI at 12, 14, 15 and 17 px and display scales from 1× to 2×, an emoji in a text box exactly as tall as its line keeps at least 99% of its ink, in text and alone (at 4/3 every case lost 3–6%) |
 | `text_follows_the_system_cleartype_setting` | On Skia's CPU surface, from 16 to 32 physical px, black stems tint in the system's stripe order when ClearType is on, and stay grayscale when it is off |
 | `presentation_text::check_ui` (all platforms) | The UI's `Metrics.emoji-scale` equals the shaper's factor |
 
@@ -1120,7 +1122,7 @@ it; later glyphs take well under a millisecond.
 | `bundled_font_leads_the_windows_emoji_family` | The bundled font comes first in the emoji family, once, with Segoe UI Emoji kept behind it |
 | `retains_complete_sequences_and_rejects_missing_or_split_glyphs` | The picker offers flags, skin tones, ZWJ and Emoji 14 sequences, and rejects split or missing glyphs |
 | `emoji_fallback_does_not_replace_numbers_or_text_presentation` | With Segoe UI text, emoji, flags and keycaps use the bundled font; digits, `#`, `*` and text-style symbols do not, and those symbols draw without missing glyphs, alone and inside Latin text |
-| `bundled_color_emoji_draws_in_color_inside_its_text_box` | On Skia's CPU surface at 1× and 2×, a picker emoji draws in color, about one em high and centred in its box; a flag in message text draws in color, 4/3 the height of the same flag in the emoji family, centred on the text ([Text](#text)) |
+| `bundled_color_emoji_draws_in_color_inside_its_text_box` | On Skia's CPU surface at 1× and 2×, a picker emoji draws in color, about one em high and centred in its box; a flag in message text draws in color, 1.15 times the height of the same flag in the emoji family, centred on the text ([Text](#text)) |
 
 The UI tests also lay out with the bundled font. Not yet checked: a native
 window on Direct3D 12, other display scales, and Windows releases other than

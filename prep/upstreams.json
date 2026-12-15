@@ -304,12 +304,12 @@
         },
         {
           "path": "patches/parley-inline-emoji-size.patch",
-          "sha256": "a7463dc16f0a634328ae5fbca4e35d9078cad1ae90784adac7c02767e3102458",
+          "sha256": "eb4578afff30e8edd21d3c1c77b2f78525789854457a30f39a3e91c1c3e8d9da",
           "crate": "parley",
           "vendored_path": "vendor/parley",
           "applies_after": "patches/parley-color-emoji.patch",
           "status": "local, not submitted",
-          "reason": "Windows: draw emoji that text families fall back to 4/3 larger, centered, keeping the text's line metrics; explicit emoji families and other platforms unchanged"
+          "reason": "Windows: draw emoji that text families fall back to 1.15 times larger, centered inside the text's line, keeping its metrics; explicit emoji families and other platforms unchanged"
         }
       ]
     },

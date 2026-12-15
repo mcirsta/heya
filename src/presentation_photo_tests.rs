@@ -108,7 +108,7 @@ pub(crate) fn check_ui() {
                         let body = child(&item, "MessageBubble::body");
                         contains(&bubble, &body);
                         assert!(
-                            body.absolute_position().y + crate::presentation_text::EMOJI_OVERFLOW
+                            body.absolute_position().y
                                 >= photo.absolute_position().y + photo.size().height + 5.5
                         );
                     }
@@ -658,7 +658,7 @@ fn check_grid() {
                     let body = child(&item, "MessageBubble::body");
                     contains(&bubble, &body);
                     assert!(
-                        body.absolute_position().y + crate::presentation_text::EMOJI_OVERFLOW
+                        body.absolute_position().y
                             >= grid.absolute_position().y + grid.size().height
                     );
                 }
