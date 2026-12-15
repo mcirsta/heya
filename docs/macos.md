@@ -38,10 +38,10 @@ browser's permission prompt is outside this check.
 
 ## Apple Silicon testing release
 
-[Download v0.1.0-alpha.4](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.4)
+[Download v0.1.0-alpha.5](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.5)
 for M1 and later Macs running macOS 15 or newer. The generic arm64 build uses no
 M4-specific CPU flags and needs neither Rosetta nor a Rust installation on the
-tester's Mac. See the [testing notes](releases/v0.1.0-alpha.4.md) for first launch,
+tester's Mac. See the [testing notes](releases/v0.1.0-alpha.5.md) for first launch,
 pairing and checks. This beta is ad hoc signed and not notarized; a Developer ID
 certificate is not configured.
 
