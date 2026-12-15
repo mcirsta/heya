@@ -500,7 +500,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     #[cfg(target_os = "macos")]
     macos_tray::watch_login_launch();
     #[cfg(target_os = "macos")]
-    macos_notifications::watch_clicks();
+    macos_notifications::watch_clicks(trace);
     startup::select_backend(
         trace,
         options.software_rendering,

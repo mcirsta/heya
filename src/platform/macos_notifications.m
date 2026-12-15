@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 typedef void (*HeyaNotificationClicked)(int64_t);
+typedef void (*HeyaNotificationAnswered)(bool granted, int64_t error);
 
 @interface HeyaNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 @property (nonatomic, assign) HeyaNotificationClicked clicked;
@@ -62,12 +63,14 @@ bool heya_notifications_watch(HeyaNotificationClicked clicked) {
 }
 
 // macOS asks the user once and remembers the answer; System Settings →
-// Notifications changes it.
-void heya_notifications_authorize(void) {
+// Notifications changes it. `answered` runs on any thread; the error is 0 or
+// Apple's UNErrorCode, such as 1 if Heya is not allowed to notify.
+void heya_notifications_authorize(HeyaNotificationAnswered answered) {
     if (!available()) return;
     [UNUserNotificationCenter.currentNotificationCenter
         requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
                       completionHandler:^(BOOL granted, NSError *error) {
+                          answered(granted, error.code);
                       }];
 }
 

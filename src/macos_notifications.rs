@@ -9,15 +9,16 @@
 // SAFETY: the strings passed outlive each synchronous call, which copies them.
 #![allow(unsafe_code)]
 
-use crate::{AppWindow, domain::ChatId, notifications::Toast};
+use crate::{AppWindow, domain::ChatId, notifications::Toast, startup::Trace};
 use std::{
     cell::RefCell,
     ffi::{CString, c_char},
+    sync::OnceLock,
 };
 
 unsafe extern "C" {
     fn heya_notifications_watch(clicked: extern "C" fn(i64)) -> bool;
-    fn heya_notifications_authorize();
+    fn heya_notifications_authorize(answered: extern "C" fn(bool, i64));
     fn heya_notification_show(
         identifier: *const c_char,
         title: *const c_char,
@@ -28,10 +29,13 @@ unsafe extern "C" {
 }
 
 thread_local!(static UI: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) });
+/// Where macOS's answer about notifying is recorded.
+static TRACE: OnceLock<Trace> = OnceLock::new();
 
 /// Call before the first window: a click that launched Heya arrives while
 /// the application finishes launching.
-pub fn watch_clicks() {
+pub fn watch_clicks(trace: &Trace) {
+    let _ = TRACE.set(trace.clone());
     unsafe { heya_notifications_watch(clicked) };
 }
 
@@ -44,8 +48,15 @@ pub fn start(
     std::future::Ready<()>,
 ) {
     UI.with_borrow_mut(|shared| *shared = Some(ui));
-    unsafe { heya_notifications_authorize() };
+    unsafe { heya_notifications_authorize(answered) };
     (|toast: Toast| show(&toast), std::future::ready(()))
+}
+
+/// On any thread. Without this a refused build only looks quiet.
+extern "C" fn answered(granted: bool, error: i64) {
+    if let Some(trace) = TRACE.get() {
+        trace.record("notifications", &format!("allowed={granted} error={error}"));
+    }
 }
 
 fn identifier(chat: Option<ChatId>) -> String {
@@ -74,13 +85,16 @@ fn show(toast: &Toast) -> Result<(), String> {
     }
 }
 
-/// On the main thread, which is the UI thread.
+/// On the main thread, which is the UI thread, but outside the event loop's own
+/// turn: showing the window waits for that, as for the menu bar icon.
 extern "C" fn clicked(chat: i64) {
     let chat = ChatId::try_from(chat).ok().filter(|chat| *chat > 0);
-    match UI.with_borrow(|ui| ui.as_ref().and_then(slint::Weak::upgrade)) {
+    match UI.with_borrow(Clone::clone) {
         Some(ui) => {
-            crate::whatsapp_link::receive(&ui, None, true);
-            crate::notifications::clicked(&ui, chat);
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                crate::whatsapp_link::receive(&ui, None, true);
+                crate::notifications::clicked(&ui, chat);
+            });
         }
         // The click launched Heya: its chat opens once the chat list shows.
         None => {
