@@ -1,4 +1,4 @@
-name: macOS Apple Silicon
+name: macOS
 
 on:
   pull_request:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-arm64-${{ github.event.workflow_run.head_branch || github.ref }}
+  group: macos-${{ github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -24,24 +24,39 @@ env:
 
 jobs:
   build-and-test:
+    name: ${{ matrix.name }}
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: macos-15
-    timeout-minutes: 90
-    outputs:
-      version: ${{ steps.metadata.outputs.version }}
-      source_sha: ${{ steps.metadata.outputs.source_sha }}
+    strategy:
+      # One chip's failure, or a wait for its runner, leaves the other's build.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Apple Silicon
+            arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            cached_target: target
+          - name: Intel
+            arch: x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            # Compiles from scratch: another full cache would exceed the
+            # repository's 10 GB and evict those of the other workflows.
+            cached_target: ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-      - name: Check Apple Silicon host
+      - name: Check the host is native
         run: |
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = ${{ matrix.arch }}
           sw_vers
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
@@ -51,39 +66,38 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: macos15-arm64-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/macos.yml') }}-${{ github.event.workflow_run.head_sha || github.sha }}
+            ${{ matrix.cached_target }}
+          key: macos15-${{ matrix.arch }}-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/macos.yml') }}-${{ github.event.workflow_run.head_sha || github.sha }}
           restore-keys: |
-            macos15-arm64-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/macos.yml') }}-
-            macos15-arm64-rust-1.99.1-
+            macos15-${{ matrix.arch }}-rust-1.99.1-${{ hashFiles('Cargo.lock', '.github/workflows/macos.yml') }}-
+            macos15-${{ matrix.arch }}-rust-1.99.1-
       - name: Record release metadata
         id: metadata
         run: |
-          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "heya"))')" >> "$GITHUB_OUTPUT"
       - name: Check formatting
         run: cargo fmt --check
-      - name: Lint native Apple Silicon build
-        run: cargo clippy --locked --all-targets --target aarch64-apple-darwin -- -D warnings
-      - name: Run synthetic tests on Apple Silicon
-        run: cargo test --locked --target aarch64-apple-darwin
+      - name: Lint the native build
+        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Run synthetic tests
+        run: cargo test --locked --target ${{ matrix.target }}
       - name: Check native camera codecs without devices or an account
         env:
           HEYA_TEST_CALL_VIDEO_NATIVE: '1'
-        run: cargo test --locked --target aarch64-apple-darwin --bin heya -- --ignored --exact call_video::tests::native_camera_codec_loopback --nocapture
+        run: cargo test --locked --target ${{ matrix.target }} --bin heya -- --ignored --exact call_video::tests::native_camera_codec_loopback --nocapture
       - name: Check without the Linux media feature
-        run: cargo check --locked --no-default-features --target aarch64-apple-darwin
+        run: cargo check --locked --no-default-features --target ${{ matrix.target }}
       - name: Build testing package
         env:
           HEYA_BUILD_NUMBER: ${{ github.run_number }}
-        run: scripts/build-macos.sh --target aarch64-apple-darwin --package
+        run: scripts/build-macos.sh --target ${{ matrix.target }} --package
       - name: Check the packaged app with synthetic data
         env:
           VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           heya_mount="$RUNNER_TEMP/heya-dmg"
           mkdir -p "$heya_mount"
-          hdiutil attach "target/dist/Heya-$VERSION-macos-arm64.dmg" \
+          hdiutil attach "target/dist/Heya-$VERSION-macos-${{ matrix.arch }}.dmg" \
             -readonly -nobrowse -mountpoint "$heya_mount"
           trap 'hdiutil detach "$heya_mount"' EXIT
           test "$(readlink "$heya_mount/Applications")" = /Applications
@@ -100,7 +114,7 @@ jobs:
         if: always() && !cancelled()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: macos-gui-startup-diagnostics
+          name: macos-${{ matrix.arch }}-gui-startup-diagnostics
           path: target/gui-startup-check/
           if-no-files-found: ignore
           retention-days: 14
@@ -110,10 +124,10 @@ jobs:
         run: cp "docs/releases/v$VERSION.md" target/dist/RELEASE_NOTES.md
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: macos-arm64-testing
+          name: macos-${{ matrix.arch }}-testing
           path: |
-            target/dist/Heya-${{ steps.metadata.outputs.version }}-macos-arm64.dmg
-            target/dist/Heya-${{ steps.metadata.outputs.version }}-macos-arm64.dmg.sha256
+            target/dist/Heya-${{ steps.metadata.outputs.version }}-macos-${{ matrix.arch }}.dmg
+            target/dist/Heya-${{ steps.metadata.outputs.version }}-macos-${{ matrix.arch }}.dmg.sha256
             target/dist/RELEASE_NOTES.md
           if-no-files-found: error
           retention-days: 14
@@ -124,13 +138,17 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
+            ${{ matrix.cached_target }}
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
+  # Publishes the builds that passed. Re-running a failed one adds it later,
+  # while its commit is still main.
   publish-testing-release:
     needs: build-and-test
     if: >-
+      !cancelled() &&
       github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
@@ -140,20 +158,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.build-and-test.outputs.source_sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
-          sparse-checkout: scripts/publish-testing-release.sh
-          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: macos-arm64-testing
+          pattern: macos-*-testing
+          merge-multiple: true
           path: dist
       # The Windows package workflow adds its installers to the same release.
-      - name: Publish the alpha version after Linux and Apple Silicon checks
+      - name: Publish the alpha version's checked builds
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build-and-test.outputs.version }}
-          SOURCE_SHA: ${{ needs.build-and-test.outputs.source_sha }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          bash scripts/publish-testing-release.sh "$VERSION" "$SOURCE_SHA" \
-            dist/RELEASE_NOTES.md "dist/Heya-$VERSION-macos-arm64.dmg"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          shopt -s nullglob
+          images=(dist/Heya-"$version"-macos-*.dmg)
+          if [ ${#images[@]} -eq 0 ]; then
+            echo "No macOS build passed; nothing to publish."
+            exit 0
+          fi
+          bash scripts/publish-testing-release.sh "$version" "$SOURCE_SHA" \
+            "docs/releases/v$version.md" "${images[@]}"

@@ -36,16 +36,18 @@ two synthetic links to the packaged app, first with it closed and then in that
 same process. The check targets the bundle by path and uses demo mode. A
 browser's permission prompt is outside this check.
 
-## Apple Silicon testing release
+## Testing release
 
-[Download v0.1.0-alpha.5](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.5)
-for M1 and later Macs running macOS 15 or newer. The generic arm64 build uses no
-M4-specific CPU flags and needs neither Rosetta nor a Rust installation on the
-tester's Mac. See the [testing notes](releases/v0.1.0-alpha.5.md) for first launch,
+[Download v0.1.0-alpha.6](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.6)
+for Macs running macOS 15 or newer: `macos-arm64` for M1 and later, `macos-x86_64`
+for Intel (from alpha.6). Both are generic builds without CPU-specific flags, and
+need neither Rosetta nor a Rust installation on the tester's Mac. See the [testing notes](releases/v0.1.0-alpha.6.md) for first launch,
 pairing and checks. This beta is ad hoc signed and not notarized; a Developer ID
 certificate is not configured.
 
-On an Apple Silicon development machine, build and package with:
+On an Apple Silicon development machine, build and package with the command
+below. On an Intel one use `x86_64-apple-darwin`; the results then have `x86_64`
+in their names.
 
 ```sh
 scripts/build-macos.sh --target aarch64-apple-darwin --package
@@ -58,9 +60,9 @@ and signs and checks the bundle. The default invocation still builds the host
 architecture at `target/macos/Heya.app`. Older deployment targets are development
 experiments, not supported by this release.
 
-The macOS workflow runs native arm64 formatting, lint, synthetic tests, a check
+The macOS workflow runs native formatting, lint, synthetic tests, a check
 without the Linux media feature, a generated-image native H.264 loopback and
-packaged-helper checks on GitHub's macOS 15 M1 runner. It never opens an account,
+packaged-helper checks on GitHub's macOS 15 Apple Silicon and Intel runners. It never opens an account,
 camera or microphone. To check a local bundle with
 real output hardware but zero app volume, explicitly run:
 
@@ -69,9 +71,11 @@ python3 scripts/check-macos-bundle.py target/macos-arm64/Heya.app --native-outpu
 ```
 
 Pull requests and manual workflow runs produce testing artifacts without
-publishing. For pushes to main, the Apple Silicon workflow starts after the
-Linux workflow succeeds. A successful build publishes a new `-alpha.*` package
+publishing. For pushes to main, the macOS workflow starts after the
+Linux workflow succeeds. It publishes a new `-alpha.*` package
 version as a GitHub prerelease, with its matching notes from `docs/releases/`.
+If only one chip's build passes, that one is published; re-running the other adds
+it while the same commit is still main.
 The Windows package workflow adds its x64 and Arm64 installers to the same
 prerelease (`scripts/publish-testing-release.sh`). Existing assets are never
 replaced. Bump Cargo.toml and
