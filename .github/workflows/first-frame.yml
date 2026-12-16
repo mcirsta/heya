@@ -1,0 +1,39 @@
+name: macOS first-frame diagnosis
+on:
+  push:
+    branches: [diagnose/macos-first-frame]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15, macos-15-intel, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Window visibility without Heya
+        run: |
+          sw_vers; uname -m; sysctl -n hw.model
+          cd probe
+          clang -fobjc-arc -framework AppKit -framework QuartzCore occl.m -o occl
+          clang -fobjc-arc -framework AppKit watch.m -o watch
+          for i in 1 2; do echo "#### pass $i"; ./run.sh "$PWD"; done
+      - name: Published alpha.7 demo, watched from outside
+        if: runner.arch == 'ARM64' && matrix.runner != 'macos-14'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.1.0-alpha.7 -R "$GITHUB_REPOSITORY" -p '*-macos-arm64.dmg*'
+          shasum -a 256 -c ./*.sha256
+          mkdir mnt; hdiutil attach -nobrowse -readonly -mountpoint mnt ./*.dmg
+          for i in 1 2 3; do
+            echo "#### run $i"
+            probe/watch 25 mnt/Heya.app/Contents/MacOS/heya --demo --startup-trace "$PWD/heya-$i.log"
+            grep -E 'stage=(system|native_window|first_redraw|window_report|window_show)' "heya-$i.log" || true
+          done
+          hdiutil detach mnt
