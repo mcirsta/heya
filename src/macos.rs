@@ -26,7 +26,12 @@ unsafe extern "C" {
     fn heya_window_restore(view: *mut c_void, size: *mut f64) -> u32;
     fn heya_window_save(view: *mut c_void, normal: u32, flags: u32);
     fn heya_dock_badge(count: u32);
-    fn heya_window_report(view: *mut c_void, output: *mut c_char, capacity: usize);
+    fn heya_window_report(
+        view: *mut c_void,
+        surroundings: bool,
+        output: *mut c_char,
+        capacity: usize,
+    );
     fn heya_startup_system_info(output: *mut c_char, capacity: usize);
     fn heya_emoji_support(catalogue: *const c_char, supported: *mut u8, count: usize);
     fn heya_panel_begin(
@@ -65,14 +70,17 @@ pub fn startup_system_info() -> String {
     bridge_text(|output, capacity| unsafe { heya_startup_system_info(output, capacity) })
 }
 
-/// The renderer in use and the window's visibility. Main thread only.
-pub fn window_report(view: std::ptr::NonNull<c_void>) -> String {
-    bridge_text(|output, capacity| unsafe { heya_window_report(view.as_ptr(), output, capacity) })
+/// The renderer in use and the window's visibility, with what may cover it if
+/// `surroundings`. Main thread only.
+pub fn window_report(view: std::ptr::NonNull<c_void>, surroundings: bool) -> String {
+    bridge_text(|output, capacity| unsafe {
+        heya_window_report(view.as_ptr(), surroundings, output, capacity)
+    })
 }
 
 /// `write` fills at most the given capacity, including a terminating NUL.
 fn bridge_text(write: impl FnOnce(*mut c_char, usize)) -> String {
-    let mut output = [0u8; 512];
+    let mut output = [0u8; 768];
     write(output.as_mut_ptr().cast(), output.len());
     let end = output
         .iter()

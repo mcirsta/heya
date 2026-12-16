@@ -400,11 +400,9 @@ impl CustomApplicationHandler for StartupEvents {
                     |context| context.set_log_message_handler(None),
                 );
             }
-            #[cfg(target_os = "macos")]
-            if let Some(ui) = self.window_state.ui() {
-                report_window(ui, trace, 200);
-            }
-            if self.check {
+            // On macOS the returned redraw may have drawn nothing yet, so
+            // FirstFrameWatch ends the check.
+            if self.check && !cfg!(target_os = "macos") {
                 slint::Timer::single_shot(Duration::from_millis(250), || {
                     let _ = slint::quit_event_loop();
                 });
@@ -414,42 +412,95 @@ impl CustomApplicationHandler for StartupEvents {
     }
 }
 
-/// Records what AppKit reports for the window after `delay` ms: the first redraw
-/// can return without a frame, which the other checkpoints do not show.
+/// Follows the window from the start of the event loop until macOS shows it,
+/// because the first redraw can return without a frame. Records every change,
+/// and the unchanged state at a few times so that a window which never appears
+/// leaves its reason in the log. `check` ends the event loop with the result.
 #[cfg(target_os = "macos")]
-fn report_window(ui: slint::Weak<crate::AppWindow>, trace: Trace, delay: u64) {
-    use slint::winit_031::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    slint::Timer::single_shot(Duration::from_millis(delay), move || {
-        let Some(ui) = ui.upgrade() else { return };
+struct FirstFrameWatch {
+    ui: slint::Weak<crate::AppWindow>,
+    trace: Trace,
+    check: bool,
+    started: Instant,
+    samples: u32,
+    previous: String,
+}
+
+#[cfg(target_os = "macos")]
+impl FirstFrameWatch {
+    /// Unchanged states are recorded once past each of these, in milliseconds.
+    const MARKS: [u128; 4] = [1_000, 5_000, 15_000, 60_000];
+    const CHECK_LIMIT: u128 = 20_000;
+
+    fn next(mut self, previous_elapsed: u128) {
+        let elapsed = self.started.elapsed().as_millis();
+        let Some(ui) = self.ui.upgrade() else { return };
         // Started at login without its window, or already closed.
         if !ui.window().is_visible() {
             return;
         }
-        let report =
-            ui.window()
-                .with_winit_window(|window| match window.window_handle().ok()?.as_raw() {
-                    RawWindowHandle::AppKit(handle) => {
-                        Some(crate::macos::window_report(handle.ns_view))
-                    }
-                    _ => None,
-                });
-        let report = report.flatten();
-        trace.record(
-            "window_report",
-            report.as_deref().unwrap_or("no_native_window"),
-        );
-    });
+        let state = native_report(&ui, false);
+        let marked = Self::MARKS
+            .iter()
+            .any(|mark| (previous_elapsed + 1..=elapsed).contains(mark));
+        let shown = state.contains(" alpha=1.00 ") && state.contains(" occlusion_visible=1 ");
+        self.samples += 1;
+        if state != self.previous || marked {
+            let full = native_report(&ui, true);
+            self.trace.record(
+                "window_report",
+                &format!("after_ms={elapsed} samples={} {full}", self.samples),
+            );
+            self.previous = state;
+        }
+        let drawn = self.trace.first_redraw_returned();
+        if shown && drawn {
+            self.trace
+                .record("window_shown", &format!("after_ms={elapsed}"));
+        }
+        let end = shown && drawn || elapsed > Self::MARKS[3];
+        if self.check && drawn && (end || elapsed > Self::CHECK_LIMIT) {
+            let _ = slint::quit_event_loop();
+        } else if !end {
+            let delay = if elapsed < 5_000 { 20 } else { 250 };
+            slint::Timer::single_shot(Duration::from_millis(delay), move || self.next(elapsed));
+        }
+    }
 }
 
-pub fn observe_window(ui: &crate::AppWindow, trace: &Trace) {
-    if !trace.enabled() {
+#[cfg(target_os = "macos")]
+fn native_report(ui: &crate::AppWindow, surroundings: bool) -> String {
+    use slint::winit_031::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    ui.window()
+        .with_winit_window(|window| match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::AppKit(handle) => {
+                Some(crate::macos::window_report(handle.ns_view, surroundings))
+            }
+            _ => None,
+        })
+        .flatten()
+        .unwrap_or_else(|| "no_native_window".into())
+}
+
+pub fn observe_window(ui: &crate::AppWindow, trace: &Trace, check: bool) {
+    // On macOS a check also ends here, with or without a log.
+    if !trace.enabled() && !(check && cfg!(target_os = "macos")) {
         return;
     }
-    // Also if the first redraw never comes.
     #[cfg(target_os = "macos")]
-    for delay in [1000, 5000] {
-        report_window(ui.as_weak(), trace.clone(), delay);
+    {
+        let watch = FirstFrameWatch {
+            ui: ui.as_weak(),
+            trace: trace.clone(),
+            check,
+            started: Instant::now(),
+            samples: 0,
+            previous: String::new(),
+        };
+        slint::Timer::single_shot(Duration::ZERO, move || watch.next(0));
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = check;
     // Finite main-loop callbacks, no watchdog and no thread kept alive. A stuck
     // native call cannot be interrupted here; its last checkpoint remains on disk.
     for (attempt, delay) in [(1, 200), (2, 1000)] {

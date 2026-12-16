@@ -52,10 +52,6 @@ impl State {
     pub fn enabled(&self) -> bool {
         self.0.borrow().enabled
     }
-    #[cfg(target_os = "macos")]
-    pub fn ui(&self) -> Option<slint::Weak<AppWindow>> {
-        self.0.borrow().ui.clone()
-    }
     pub fn path(&self) -> Option<PathBuf> {
         self.0.borrow().path.clone()
     }

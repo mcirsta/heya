@@ -40,6 +40,8 @@ def check(binary, directory, software):
         reports = [line for line in text.splitlines() if "stage=window_report " in line]
         assert reports, f"{mode}: missing window report; inspect {log}"
         print(f"{mode}: {reports[-1]}")
+        shown = [line for line in text.splitlines() if "stage=window_shown " in line]
+        print(f"{mode}: {shown[-1] if shown else 'macOS never reported the window shown'}")
         assert "alpha=1.00 " in reports[-1], f"{mode}: the window is still transparent"
         if software:
             assert "renderer=cpu " in reports[-1]

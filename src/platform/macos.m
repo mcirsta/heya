@@ -8,6 +8,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,11 +125,56 @@ static CAMetalLayer *metalLayer(CALayer *layer) {
     return nil;
 }
 
+// What could hide the window from its user, as the window server sees it: the
+// windows in front of it, its own alpha there, a sleeping display, a locked
+// session. Counts and areas only, never another application's name or title.
+static void windowSurroundings(NSWindow *window, char *output, size_t capacity) {
+    CGWindowID number = (CGWindowID)window.windowNumber;
+    CGRect frame = CGRectNull;
+    int onscreen = -1;
+    double alpha = -1;
+    NSArray *own = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionIncludingWindow, number));
+    NSDictionary *info = own.firstObject;
+    if (info) {
+        CGRectMakeWithDictionaryRepresentation(
+            (__bridge CFDictionaryRef)info[(__bridge id)kCGWindowBounds], &frame);
+        onscreen = [info[(__bridge id)kCGWindowIsOnscreen] intValue];
+        alpha = [info[(__bridge id)kCGWindowAlpha] doubleValue];
+    }
+    int above = 0;
+    double covered = 0;
+    NSArray *front = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenAboveWindow, number));
+    for (NSDictionary *over in front) {
+        CGRect other;
+        if ([over[(__bridge id)kCGWindowAlpha] doubleValue] <= 0 ||
+            !CGRectMakeWithDictionaryRepresentation(
+                (__bridge CFDictionaryRef)over[(__bridge id)kCGWindowBounds], &other))
+            continue;
+        CGRect shared = CGRectIntersection(frame, other);
+        if (CGRectIsEmpty(shared)) continue;
+        above++;
+        covered = fmax(covered, shared.size.width * shared.size.height /
+                                    (frame.size.width * frame.size.height));
+    }
+    NSNumber *screen = window.screen.deviceDescription[@"NSScreenNumber"];
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    snprintf(output, capacity,
+             "server_onscreen=%d server_alpha=%.2f windows_over=%d largest_cover=%.0f%% "
+             "display_asleep=%d session_locked=%d session_on_console=%d",
+             onscreen, alpha, above, covered * 100,
+             screen ? CGDisplayIsAsleep(screen.unsignedIntValue) != 0 : -1,
+             [session[@"CGSSessionScreenIsLocked"] intValue],
+             [session[(__bridge id)kCGSessionOnConsoleKey] intValue]);
+}
+
 // What draws the window and whether it can be seen. Slint's GPU renderer draws
 // into a CAMetalLayer, its CPU renderer into a plain one. Slint keeps a window at
 // alpha 0 until its first GPU frame, which wgpu refuses while AppKit reports the
-// window occluded. Excludes titles and other applications.
-void heya_window_report(void *view, char *output, size_t capacity) {
+// window occluded. Excludes titles and other applications. `surroundings` also
+// asks the window server, which is too slow for every sample.
+void heya_window_report(void *view, bool surroundings, char *output, size_t capacity) {
     NSCAssert(NSThread.isMainThread, @"AppKit requires the main thread");
     @autoreleasepool {
         NSView *content = (__bridge NSView *)view;
@@ -144,6 +190,11 @@ void heya_window_report(void *view, char *output, size_t capacity) {
                  (window.occlusionState & NSWindowOcclusionStateVisible) != 0, window.visible,
                  window.miniaturized, window.onActiveSpace, NSApp.active, NSApp.hidden,
                  screen.width, screen.height, window.screen.backingScaleFactor);
+        size_t used = strnlen(output, capacity);
+        if (surroundings && used + 1 < capacity) {
+            output[used++] = ' ';
+            windowSurroundings(window, output + used, capacity - used);
+        }
     }
 }
 

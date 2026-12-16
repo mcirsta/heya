@@ -217,13 +217,23 @@ errors are captured during startup; general toolkit debug output is excluded.
 Native-window size/scale and
 the first redraw's request/return are recorded separately. A Dock icon alone
 does not establish any of these later steps. `window_report`
-lines, 200 ms after that return and 1 and 5 s after startup, record what AppKit
-then reports: `renderer=gpu-metal` with the GPU's name or `renderer=cpu`, the
-window's alpha and occlusion, whether it is visible, minimized or on another
-space, and the screen. Slint keeps a new window at alpha 0 until its first GPU
-frame, and wgpu draws none while AppKit reports the window occluded. A last report
-with `alpha=0.00` therefore means a running Heya with an invisible window; this is
-suspected, not confirmed, on an M4 Mac that showed only the Dock icon. The log excludes account data,
+lines follow the window from the start of the event loop until macOS shows it, for
+up to a minute: one for each change, and one at 1, 5, 15 and 60 s if nothing did.
+`window_shown after_ms=` ends them. Each gives:
+
+- `renderer=gpu-metal` with the GPU's name, or `renderer=cpu`;
+- AppKit's view: alpha, occlusion, visible, minimized, active space, and whether
+  Heya is active or hidden;
+- the window server's view: `server_onscreen`, `server_alpha`, how many windows lie
+  over Heya's (`windows_over`) and the most one of them covers (`largest_cover`),
+  without naming any application;
+- `display_asleep`, `session_locked` and `session_on_console`.
+
+Slint keeps a new window at alpha 0 until its first GPU frame, and wgpu draws none
+while AppKit reports the window occluded. On an Intel iMac with macOS 15.8.3 a
+fully transparent window was still reported visible unless another window covered
+it. Why an M4 Mac showed only the Dock icon is not known yet.
+The log excludes account data,
 message content, QR payloads, arbitrary command-line arguments and panic payloads.
 GUI initialization errors include their platform error; panics record the last
 stage and source line/column. Rust panics still use the ordinary stderr hook,

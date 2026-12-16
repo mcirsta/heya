@@ -729,7 +729,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
             ui.show()
         })?;
         window_state.shown(&ui);
-        startup::observe_window(&ui, trace);
+        startup::observe_window(&ui, trace, options.startup_check);
     }
     whatsapp_link::receive(&ui, options.link, false);
     #[cfg(any(target_os = "linux", windows))]
