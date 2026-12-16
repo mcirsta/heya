@@ -38,10 +38,10 @@ browser's permission prompt is outside this check.
 
 ## Testing release
 
-[Download v0.1.0-alpha.7](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.7)
+[Download v0.1.0-alpha.8](https://github.com/mcirsta/heya/releases/tag/v0.1.0-alpha.8)
 for Macs running macOS 15 or newer: `macos-arm64` for M1 and later, `macos-x86_64`
-for Intel (from alpha.7). Both are generic builds without CPU-specific flags, and
-need neither Rosetta nor a Rust installation on the tester's Mac. See the [testing notes](releases/v0.1.0-alpha.7.md) for first launch,
+for Intel (from alpha.8). Both are generic builds without CPU-specific flags, and
+need neither Rosetta nor a Rust installation on the tester's Mac. See the [testing notes](releases/v0.1.0-alpha.8.md) for first launch,
 pairing and checks. This beta is ad hoc signed and not notarized; a Developer ID
 certificate is not configured.
 
