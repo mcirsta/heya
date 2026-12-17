@@ -7,7 +7,30 @@ No camera, denied permission, missing H.264 codecs and stalled device work produ
 visible errors, with cancellation available during the check. Each readiness
 deadline covers discovery, opening, encoding and decoding the first test frame.
 
-The video panel uses a dark remote stage, a small self preview, connection status,
+On macOS, Heya asks for the microphone and camera before starting the device
+helpers, so no readiness deadline runs while the user answers. It waits without a
+limit; Cancel, Decline, disconnecting and closing Heya end the wait. An outgoing
+call allowed more than a minute after it was requested is not placed: the
+permission is kept and Heya says to call again. Voice messages ask the same way.
+Ad hoc signed builds are asked again after each update.
+
+Mac cameras often deliver their own size, such as 1280x720, although the session
+asks for 640x480. The helper scales each frame, whatever its size, to fit 640x480 at its own shape.
+Tests cover fake cameras from 160x120 to 8K, portrait and square.
+
+On macOS a video call opens in a window of its own once it starts ringing or is
+answered, so the chats stay usable; preparation and the Answer and Decline panel
+remain in the main window (`ui/call-window.slint`, `presentation_call_window`).
+The picture fills the resizable window: all of it by default, or cropped to fill.
+The self-view can be dragged to any corner, the controls leave a running picture
+after three idle seconds, and the window can stay on top. AppKit keeps its frame
+separately from the main window's. Closing it ends the call; the chat's camera
+button brings it back to the front. After a connected call that ends normally
+there is nothing to dismiss; failures and unanswered calls are still reported in
+the main window. Received pictures are still bounded to 960 px, so a very large
+window enlarges them.
+
+On Linux and Windows the call covers the main window. The video panel uses a dark remote stage, a small self preview, connection status,
 camera and microphone controls, and a separate red hangup control. Its visual
 reference is Meta's [WhatsApp Web calling announcement](https://about.fb.com/news/2026/07/whatsapp-web-calling-new-features/).
 Turning the camera off stops capture and tells the SDK to stop only outbound
@@ -27,7 +50,9 @@ OpenH264), and macOS uses AVFoundation/VideoToolbox. Native camera and codec
 objects never enter the Slint event loop. Camera output is 640×480 at 15 fps;
 decoded images are bounded to 960 px in each dimension. Encoded access units are
 limited to 2 MiB. Bounded queues discard old frames under pressure and request a
-fresh keyframe after loss. The latest local/remote images use a separate coalesced
+fresh keyframe after loss. Received frames carry WhatsApp's rotation bits, which
+count quarter turns the other way; `protocol_call_video` converts them to
+clockwise turns. The latest local/remote images use a separate coalesced
 presentation stream, so video does not rebuild conversation models.
 
 The camera helper feeds locally encoded frames into its decoder until an image
@@ -51,6 +76,10 @@ containment at narrow sizes. The ignored `native_camera_codec_loopback` test
 uses a generated camera image with the real platform H.264 encoder/decoder,
 including continued decoding while local capture is off. CI runs this on Linux
 and Apple Silicon without an account, camera or microphone.
+
+`call_window_renders_on_skia_cpu` draws the separate window without a display and
+keeps the images in the folder named by `HEYA_TEST_CALL_WINDOW_IMAGES`. In the
+demo, `HEYA_TEST_CALL_WINDOW=1` opens that window for the synthetic call below.
 
 Use `HEYA_TEST_CALL_VIDEO_NATIVE=1` with the exact ignored codec test; use
 `HEYA_TEST_CALL_VIDEO=1 HEYA_TEST_CALL_STATE=5 scripts/ui-offscreen.sh --framebuffer

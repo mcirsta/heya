@@ -9,6 +9,9 @@
 @interface HeyaCallVideo : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate> {
 @public
     VTCompressionSessionRef encoder;
+    VTPixelTransferSessionRef scaler;
+    CVPixelBufferPoolRef scaled;
+    size_t sentWidth, sentHeight;
     VTDecompressionSessionRef decoder;
     CMVideoFormatDescriptionRef format;
     CVPixelBufferRef localFrame;
@@ -26,6 +29,8 @@
 @property BOOL localDirty;
 @property BOOL remoteDirty;
 @property BOOL synthetic;
+@property size_t syntheticWidth;
+@property size_t syntheticHeight;
 @property BOOL cameraOn;
 @property BOOL forceKeyframe;
 @property BOOL needKeyframe;
@@ -97,11 +102,42 @@ static void decodedVideo(void *ref, void *source, OSStatus status,
     [state.lock unlock];
 }
 @implementation HeyaCallVideo
-- (void)encode:(CVPixelBufferRef)pixel time:(CMTime)time {
+// A camera can deliver its own size, often 1280x720, whatever the session asked
+// for. Calls send it within 640x480 at its own shape. The first frame decides the
+// size for the whole call, which the encoder needs. Returns a retained buffer.
+- (CVPixelBufferRef)callSized:(CVPixelBufferRef)pixel CF_RETURNS_RETAINED {
+    size_t width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel);
+    if (!width || !height) return NULL;
+    if (!sentWidth) {
+        double scale = MIN(1., MIN(640. / width, 480. / height));
+        // H.264 needs even sides.
+        sentWidth = MAX(2, (size_t)lround(width * scale / 2) * 2);
+        sentHeight = MAX(2, (size_t)lround(height * scale / 2) * 2);
+    }
+    if (width == sentWidth && height == sentHeight) return CVPixelBufferRetain(pixel);
+    if (!scaler) {
+        if (VTPixelTransferSessionCreate(NULL, &scaler) ||
+            VTSessionSetProperty(scaler, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Letterbox)) return NULL;
+        NSDictionary *attributes = @{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferWidthKey:@(sentWidth), (id)kCVPixelBufferHeightKey:@(sentHeight),
+            (id)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+        if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &scaled)) return NULL;
+    }
+    CVPixelBufferRef result = NULL;
+    if (!scaled || CVPixelBufferPoolCreatePixelBuffer(NULL, scaled, &result)) return NULL;
+    if (VTPixelTransferSessionTransferImage(scaler, pixel, result)) {CVPixelBufferRelease(result); return NULL;}
+    return result;
+}
+- (void)encode:(CVPixelBufferRef)captured time:(CMTime)time {
     if (!self.cameraOn) return;
+    CVPixelBufferRef pixel = [self callSized:captured];
+    if (!pixel) {self.failed = YES; return;}
+    [self encodeSized:pixel time:time];
+    CVPixelBufferRelease(pixel);
+}
+- (void)encodeSized:(CVPixelBufferRef)pixel time:(CMTime)time {
     if (!encoder) {
         size_t width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel);
-        if (!width || !height || width > 960 || height > 960) {self.failed = YES; return;}
         OSStatus created = VTCompressionSessionCreate(NULL, (int32_t)width, (int32_t)height,
                 kCMVideoCodecType_H264, NULL, NULL, NULL, encodedVideo,
                 (__bridge void *)self, &encoder);
@@ -153,6 +189,8 @@ static void decodedVideo(void *ref, void *source, OSStatus status,
     [_capture stopRunning];
     if (_queue) dispatch_sync(_queue, ^{});
     if (encoder) {VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid); VTCompressionSessionInvalidate(encoder); CFRelease(encoder);}
+    if (scaler) {VTPixelTransferSessionInvalidate(scaler); CFRelease(scaler);}
+    if (scaled) CVPixelBufferPoolRelease(scaled);
     if (decoder) {VTDecompressionSessionWaitForAsynchronousFrames(decoder); VTDecompressionSessionInvalidate(decoder); CFRelease(decoder);}
     if (format) CFRelease(format);
     if (localFrame) CVPixelBufferRelease(localFrame);
@@ -160,9 +198,29 @@ static void decodedVideo(void *ref, void *source, OSStatus status,
 }
 @end
 
+// Any thread; answers exactly once, at once if the user decided before. A missing
+// device or usage description is left for the helper to report: asking without a
+// description would end Heya.
+void heya_media_permission(bool camera, void *context, void (*answered)(void *, bool)) { @autoreleasepool {
+    AVMediaType type = camera ? AVMediaTypeVideo : AVMediaTypeAudio;
+    NSString *description = camera ? @"NSCameraUsageDescription" : @"NSMicrophoneUsageDescription";
+    if (![NSBundle.mainBundle objectForInfoDictionaryKey:description] ||
+        ![AVCaptureDevice defaultDeviceWithMediaType:type]) {
+        answered(context, true);
+        return;
+    }
+    [AVCaptureDevice requestAccessForMediaType:type completionHandler:^(BOOL granted) {
+        answered(context, granted);
+    }];
+} }
+
+// `synthetic`: 0 for the camera, 1 for a fake one delivering 1280x720 like most Mac
+// cameras, or its size as width << 16 | height.
 void *heya_call_video_new(int synthetic, int *error) { @autoreleasepool { @try {
     *error = 4;
     HeyaCallVideo *state = [HeyaCallVideo new];
+    state.syntheticWidth = synthetic > 1 ? (size_t)synthetic >> 16 : 1280;
+    state.syntheticHeight = synthetic > 1 ? (size_t)synthetic & 0xffff : 720;
     state.synthetic = synthetic != 0; state.cameraOn = YES; state.forceKeyframe = YES;
     state.lock = [NSLock new]; state.context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
     if (state.synthetic) return (__bridge_retained void *)state;
@@ -268,12 +326,13 @@ int heya_call_video_poll(void *handle, uint8_t *bytes, size_t capacity,
     if (state.synthetic && state.cameraOn && now - state.lastSynthetic >= 1. / 15.) {
         state.lastSynthetic = now;
         CVPixelBufferRef pixel = NULL;
-        if (CVPixelBufferCreate(NULL, 640, 480, kCVPixelFormatType_32BGRA,
+        const size_t columns = state.syntheticWidth, rows = state.syntheticHeight;
+        if (CVPixelBufferCreate(NULL, columns, rows, kCVPixelFormatType_32BGRA,
             (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}}, &pixel)) return -1;
         CVPixelBufferLockBaseAddress(pixel, 0);
         uint8_t *base = CVPixelBufferGetBaseAddress(pixel); size_t row = CVPixelBufferGetBytesPerRow(pixel);
-        for (size_t y = 0; y < 480; ++y) for (size_t x = 0; x < 640; ++x) {
-            uint8_t *p = base + y * row + x * 4; p[0] = 150; p[1] = (uint8_t)(y / 3); p[2] = (uint8_t)(x / 4); p[3] = 255;
+        for (size_t y = 0; y < rows; ++y) for (size_t x = 0; x < columns; ++x) {
+            uint8_t *p = base + y * row + x * 4; p[0] = 150; p[1] = (uint8_t)(y * 240 / rows); p[2] = (uint8_t)(x * 160 / columns); p[3] = 255;
         }
         CVPixelBufferUnlockBaseAddress(pixel, 0);
         [state encode:pixel time:CMTimeMakeWithSeconds(now, 90000)]; CVPixelBufferRelease(pixel);

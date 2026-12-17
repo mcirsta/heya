@@ -69,6 +69,7 @@ mod macos_notifications;
 mod macos_tray;
 #[cfg(target_os = "macos")]
 mod macos_video;
+mod media_permission;
 mod media_process;
 mod message_actions;
 mod message_content;
@@ -95,6 +96,7 @@ mod presentation_album_action_tests;
 mod presentation_attachments;
 mod presentation_audio;
 mod presentation_avatars;
+mod presentation_call_window;
 mod presentation_calling;
 #[cfg(test)]
 mod presentation_chat_focus_tests;
@@ -403,6 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let trace = startup::Trace::start(options.startup_trace.clone());
     trace.install_panic_hook();
+    trace.share();
     trace.record(
         "process_start",
         &format!(
@@ -820,6 +823,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     let window_save = window_state
         .finish()
         .map(|(path, saved)| runtime.spawn_blocking(move || window_state::save(&path, &saved)));
+    presentation_call_window::quit();
     let hidden = ui.hide();
     drop(ui); // Releases all command senders before joining the service.
     runtime.block_on(async {

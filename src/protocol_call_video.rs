@@ -18,6 +18,11 @@ impl VideoSource for Source {
         Some(self.0.clone())
     }
 }
+/// Clockwise quarter turns that show a received frame upright. WhatsApp's frame bits
+/// count the other way: its client draws 3 turned by 90 degrees and 1 by 270.
+fn clockwise_turns(bits: u8) -> u8 {
+    bits.wrapping_neg() & 3
+}
 pub struct Video {
     pub source: Source,
     pub sink: async_channel::Sender<VideoFrame>,
@@ -69,7 +74,7 @@ impl Video {
                     packet = incoming.recv() => {
                         let Ok(packet) = packet else {break;};
                         if packet.data.len() > call_video::MAX_UNIT || packet.orientation > 3 {continue;}
-                        let packet = call_video::Encoded {data: packet.data, timestamp: packet.timestamp, orientation: packet.orientation, keyframe: packet.keyframe};
+                        let packet = call_video::Encoded {data: packet.data, timestamp: packet.timestamp, orientation: clockwise_turns(packet.orientation), keyframe: packet.keyframe};
                         if ports.playout.try_send(packet).is_err() {
                             handle.request_peer_keyframe(whatsapp_rust::wacore::voip_control::MediaKeyframeUrgency::Immediate);
                         }
@@ -104,6 +109,33 @@ impl Drop for Video {
     fn drop(&mut self) {
         if let Some(task) = &self.task {
             task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{call_video::rotate, photos::Pixels};
+
+    /// Phones send sideways pictures and the turn that puts them upright.
+    #[test]
+    fn received_pictures_are_shown_upright() {
+        // One row, left to right: 1, 2.
+        let sent = || Pixels {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 1, 1, 1, 2, 2, 2, 2],
+        };
+        for (bits, size, first) in [
+            (0, (2, 1), 1),
+            (3, (1, 2), 1), // 90 degrees clockwise: left goes to the top.
+            (2, (2, 1), 2),
+            (1, (1, 2), 2), // 270 degrees clockwise: right goes to the top.
+        ] {
+            let shown = rotate(sent(), clockwise_turns(bits));
+            assert_eq!((shown.width, shown.height), size, "bits {bits}");
+            assert_eq!(shown.rgba[0], first, "bits {bits}");
         }
     }
 }

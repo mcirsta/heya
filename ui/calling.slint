@@ -9,7 +9,12 @@ export global AudioCall {
     in-out property <bool> available;
     in-out property <int> phase;
     // Outgoing readiness checks have no incoming offer and are not a call yet.
-    out property <bool> shown: phase > 0 && (phase != 2 || offer != "");
+    // A call in its own window leaves the main window usable.
+    out property <bool> shown: phase > 0 && (phase != 2 || offer != "") && !root.windowed && !root.finished;
+    in-out property <bool> separate;
+    out property <bool> windowed: separate && video && phase >= 3 && phase <= 5;
+    // The call's own window closed normally; there is nothing left to report.
+    in-out property <bool> finished;
     in-out property <string> title;
     in-out property <string> initials;
     in-out property <string> time;

@@ -191,6 +191,9 @@ shared with the other platforms (`src/notifications.rs`, described in
 - A click opens the chat and brings Heya forward. A click after Heya has quit
   launches it; the click is watched for before the window exists, and the
   chat opens once the chat list shows.
+- The startup log's `media_permission`, `call_setup`, `call_setup_failed` and
+  `call_ended` lines record permission answers, timings and fixed error categories
+  for calls, never who was called.
 - The startup log's `stage=notifications` line records whether macOS allows
   them and Apple's error code, 0 for none. Error 1 means not allowed, whether
   the user declined or macOS refused the build.

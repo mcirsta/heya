@@ -20,6 +20,8 @@
 #include <sys/sysctl.h>
 
 typedef void (*HeyaOpenURL)(const char *);
+// Identifies a call's own window and names its saved frame.
+static NSString *const callWindow = @"HeyaCallWindow";
 
 @interface HeyaURLDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, assign) HeyaOpenURL openURL;
@@ -37,8 +39,16 @@ typedef void (*HeyaOpenURL)(const char *);
     }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)application hasVisibleWindows:(BOOL)visible {
-    (void)application;
-    if (visible || !self.reopen) return YES;
+    if (!self.reopen) return YES;
+    if (visible) {
+        // A call's own window does not stand in for a closed main window.
+        BOOL call = NO;
+        for (NSWindow *window in application.windows) {
+            if ([window.identifier isEqualToString:callWindow]) call |= window.visible;
+            else if (window.canBecomeMainWindow && (window.visible || window.miniaturized)) return YES;
+        }
+        if (!call) return YES;
+    }
     self.reopen();
     return NO;
 }
@@ -485,4 +495,34 @@ void heya_window_save(void *view, uint32_t normal, uint32_t flags) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if ([defaults integerForKey:@"HeyaMainWindowMode"] != flags)
         [defaults setInteger:flags forKey:@"HeyaMainWindowMode"];
+}
+
+// A call's window keeps its own frame, apart from the main window's. Returns 1
+// with the restored content size, or 0 if it had none.
+int heya_call_window_prepare(void *view, double *size) {
+    NSCAssert(NSThread.isMainThread, @"AppKit requires the main thread");
+    NSWindow *window = [(__bridge NSView *)view window];
+    if (!window) return 0;
+    window.identifier = callWindow;
+    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    if (![window setFrameUsingName:callWindow]) {
+        [window center];
+        return 0;
+    }
+    NSSize content = [window contentRectForFrameRect:window.frame].size;
+    size[0] = content.width; size[1] = content.height;
+    return 1;
+}
+void heya_call_window_save(void *view) {
+    NSCAssert(NSThread.isMainThread, @"AppKit requires the main thread");
+    NSWindow *window = [(__bridge NSView *)view window];
+    if (window && !window.miniaturized && !window.zoomed &&
+        !(window.styleMask & NSWindowStyleMaskFullScreen))
+        [window saveFrameUsingName:callWindow];
+}
+void heya_call_window_raise(void *view) {
+    NSCAssert(NSThread.isMainThread, @"AppKit requires the main thread");
+    NSWindow *window = [(__bridge NSView *)view window];
+    if (window.miniaturized) [window deminiaturize:nil];
+    [window makeKeyAndOrderFront:nil];
 }

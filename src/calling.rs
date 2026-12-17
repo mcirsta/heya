@@ -4,6 +4,7 @@ use crate::{
     call_audio::{self, Ports},
     call_tones::{self, Tone},
     call_video,
+    media_permission::Device,
     preferences::Preferences,
     voice_recorder::{Error as AudioError, Input},
 };
@@ -35,6 +36,8 @@ pub enum Error {
     Network,
     Timeout,
     Declined,
+    /// Allowed too long after the call was requested to still place it.
+    PermissionSaved,
 }
 impl Error {
     pub fn label(self) -> &'static str {
@@ -52,6 +55,7 @@ impl Error {
             Self::Network => "The call could not connect. Please try again.",
             Self::Timeout => "The call was not answered.",
             Self::Declined => "Call declined.",
+            Self::PermissionSaved => "Permission saved. Call again when you're ready.",
         }
     }
 }
@@ -354,6 +358,35 @@ impl Controller {
             publish(updates, status);
             return true;
         }
+        // The helpers' deadlines must not include the user's time to answer.
+        match permission(
+            crate::media_permission::request(input, video_mode),
+            commands,
+            stopped,
+            sources,
+            offer.as_deref(),
+        )
+        .await
+        {
+            Permission::Granted => {}
+            Permission::Refused(error) => {
+                status.phase = if offer.is_some() { 1 } else { 0 };
+                status.error = Some(error);
+                publish(updates, status);
+                return true;
+            }
+            Permission::Cancelled { open, offline } => {
+                if let Some(id) = &offer {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), provider.decline(id)).await;
+                }
+                status.phase = if offer.is_some() { 6 } else { 0 };
+                status.error = offline.then_some(Error::Offline);
+                publish(updates, status);
+                return open;
+            }
+        }
+        let preparing = Instant::now();
         let (mut audio, ports) =
             match call_audio::Worker::start(settings.borrow().audio.clone(), input) {
                 Ok(p) => p,
@@ -437,6 +470,14 @@ impl Controller {
                 if !cancelled {
                     // Fixed categories only: never log SDK errors or device/media data.
                     eprintln!("Heya call setup failed: {error:?}");
+                    crate::startup::note(
+                        "call_setup_failed",
+                        &format!(
+                            "video={video_mode} incoming={} error={error:?} after_ms={}",
+                            offer.is_some(),
+                            preparing.elapsed().as_millis()
+                        ),
+                    );
                 }
                 tokio::join!(audio.stop(), stop_video(&mut video));
                 if cancelled && let Some(id) = &offer {
@@ -455,6 +496,14 @@ impl Controller {
                 return open;
             }
         };
+        crate::startup::note(
+            "call_setup",
+            &format!(
+                "ok video={video_mode} incoming={} after_ms={}",
+                offer.is_some(),
+                preparing.elapsed().as_millis()
+            ),
+        );
         status.can_mute = true;
         status.muted = call.muted();
         status.phase = if offer.is_some() { 4 } else { 3 };
@@ -530,11 +579,63 @@ impl Controller {
                 let _ = tokio::time::timeout(Duration::from_secs(3), call.end()).await;
             }
         );
+        crate::startup::note(
+            "call_ended",
+            &format!(
+                "video={video_mode} connected={} error={:?}",
+                connected.is_some(),
+                status.error
+            ),
+        );
         status.can_mute = false;
         status.camera_busy = false;
         status.phase = 6;
         publish(updates, status);
         open
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Permission {
+    Granted,
+    Refused(Error),
+    Cancelled { open: bool, offline: bool },
+}
+/// After this, allowing the devices no longer dials: the user may have left and
+/// returned to a forgotten question.
+const DIAL_WITHIN: Duration = Duration::from_secs(60);
+/// Waits for the user's answer to the system's question, however long it takes.
+/// Cancelling, declining the offer, losing the connection or closing Heya still
+/// end the wait at once.
+async fn permission(
+    request: impl std::future::Future<Output = Result<(), Device>>,
+    commands: &mut mpsc::Receiver<Command>,
+    stopped: &mut watch::Receiver<bool>,
+    sources: &mut watch::Receiver<Sources>,
+    offer: Option<&str>,
+) -> Permission {
+    let cancelled = |open, offline| Permission::Cancelled { open, offline };
+    let asked = tokio::time::Instant::now();
+    tokio::pin!(request);
+    loop {
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => return cancelled(true, false),
+            _ = sources.changed() => return cancelled(true, true),
+            // Without a question on screen, do not consume a queued command.
+            answer = &mut request => return match answer {
+                Ok(()) if offer.is_none() && asked.elapsed() > DIAL_WITHIN => {
+                    Permission::Refused(Error::PermissionSaved)
+                }
+                Ok(()) => Permission::Granted,
+                Err(Device::Microphone) => Permission::Refused(Error::Audio(AudioError::Permission)),
+                Err(Device::Camera) => Permission::Refused(Error::Video(call_video::Error::Permission)),
+            },
+            command = commands.recv() => match command {
+                Some(Command::Decline(id)) if offer == Some(id.as_str()) => return cancelled(true, false),
+                Some(_) => {}
+                None => return cancelled(false, true),
+            },
+        }
     }
 }
 async fn video_finished(video: &mut Option<call_video::Worker>) -> Result<(), call_video::Error> {
@@ -548,3 +649,7 @@ async fn stop_video(video: &mut Option<call_video::Worker>) {
         video.stop().await;
     }
 }
+
+#[cfg(test)]
+#[path = "calling_permission_tests.rs"]
+mod permission_tests;

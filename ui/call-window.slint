@@ -1,0 +1,188 @@
+import { Theme } from "theme.slint";
+import { IconButton, Avatar } from "components.slint";
+import { AudioCall, CallVideo } from "calling.slint";
+
+component RoundButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <color> fill: #2a3942;
+    in property <color> ink: #e9edef;
+    in property <bool> enabled: true;
+    in property <length> icon-size: 22px;
+    out property <bool> hovered: button.hovered;
+    callback activated;
+    width: 48px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: root.fill;
+    button := IconButton {
+        width: parent.width; height: parent.height;
+        icon: root.icon; icon-size: root.icon-size;
+        ink: root.enabled ? root.ink : #667781;
+        label: root.label; enabled: root.enabled;
+        activated => { root.activated(); }
+    }
+}
+
+// A video call in a window of its own. Closing it ends the call.
+export component CallWindow inherits Window {
+    title: AudioCall.title;
+    icon: @image-url("assets/heya.svg");
+    min-width: 300px;
+    min-height: 260px;
+    preferred-width: 760px;
+    preferred-height: 520px;
+    default-font-family: Theme.font-family;
+    default-font-size: 14px;
+    background: #0b141a;
+    always-on-top: root.on-top;
+    in-out property <bool> on-top;
+    // Fill the window, cropping the picture, instead of showing all of it.
+    in-out property <bool> fill;
+    in-out property <bool> self-right: true;
+    in-out property <bool> self-bottom: true;
+
+    private property <bool> awake: true;
+    private property <bool> picture: CallVideo.remote.width > 0 && CallVideo.peer-on;
+    private property <bool> in-use: pin.hovered || fit.hovered || camera.hovered || mute.hovered || end.hovered;
+    // Only a running picture is worth clearing the controls from.
+    out property <bool> controls: root.awake || root.in-use || !root.picture || AudioCall.phase != 5 || AudioCall.camera-busy;
+    function wake() { root.awake = true; idle.restart(); }
+    idle := Timer {
+        interval: 3s;
+        running: root.awake;
+        triggered => { root.awake = false; }
+    }
+
+    focus := FocusScope {
+        width: root.width; height: root.height;
+        init => { self.focus(); }
+        capture-key-pressed(event) => { root.wake(); return reject; }
+
+        pointer := TouchArea {
+            width: root.width; height: root.height;
+            mouse-cursor: root.controls ? default : none;
+            pointer-event(event) => { root.wake(); }
+        }
+        remote-area := Rectangle {
+            width: root.width; height: root.height; clip: true;
+            if root.picture: remote-video := Image {
+                width: parent.width; height: parent.height;
+                source: CallVideo.remote; image-fit: root.fill ? cover : contain;
+            }
+            if !root.picture: Rectangle {
+                Avatar {
+                    x: (parent.width - self.width) / 2; y: max(44px, (parent.height - 160px) / 2);
+                    width: 72px; height: 72px;
+                    picture: AudioCall.avatar; initials: AudioCall.initials; tint: #1d6256;
+                }
+                waiting := Text {
+                    y: max(44px, (parent.height - 160px) / 2) + 80px; width: parent.width; height: 24px;
+                    text: !CallVideo.peer-on ? @tr("Camera is off") : AudioCall.phase == 3 ? @tr("Calling…") : @tr("Waiting for video…");
+                    color: #aebac1; horizontal-alignment: center; overflow: elide;
+                }
+            }
+        }
+        self-view := Rectangle {
+            property <float> shape: CallVideo.local.width > 0 ? CallVideo.local.width / CallVideo.local.height : 4 / 3;
+            property <length> edge: max(84px, min(220px, root.width * 0.26));
+            property <bool> dragging;
+            property <length> drag-x;
+            property <length> drag-y;
+            // Narrow windows have no room for it beside the buttons.
+            property <length> below: buttons.x + buttons.width + 8px > root.width - self.width - 12px ? 86px : 14px;
+            width: self.shape >= 1 ? self.edge : self.edge * self.shape;
+            height: self.shape >= 1 ? self.edge / self.shape : self.edge;
+            x: self.dragging ? self.drag-x : root.self-right ? root.width - self.width - 12px : 12px;
+            y: self.dragging ? self.drag-y : root.self-bottom ? root.height - self.height - self.below : 52px;
+            border-radius: 10px; background: #202c33; clip: true;
+            if CallVideo.camera-on && CallVideo.local.width > 0: Image {
+                width: parent.width; height: parent.height;
+                source: CallVideo.local; image-fit: cover;
+            }
+            if !CallVideo.camera-on: Image {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                width: 24px; height: 24px; source: @image-url("icons/video-off.svg"); colorize: #aebac1;
+            }
+            Rectangle { border-radius: 10px; border-width: 1px; border-color: #ffffff40; }
+            accessible-role: image;
+            accessible-label: @tr("Your camera");
+            TouchArea {
+                mouse-cursor: self-view.dragging ? grabbing : root.controls ? grab : none;
+                moved => {
+                    if !self-view.dragging {
+                        self-view.drag-x = self-view.x;
+                        self-view.drag-y = self-view.y;
+                        self-view.dragging = true;
+                    }
+                    self-view.drag-x = max(0px, min(root.width - self-view.width, self-view.drag-x + self.mouse-x - self.pressed-x));
+                    self-view.drag-y = max(0px, min(root.height - self-view.height, self-view.drag-y + self.mouse-y - self.pressed-y));
+                }
+                pointer-event(event) => {
+                    root.wake();
+                    if self-view.dragging && (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        root.self-right = self-view.drag-x + self-view.width / 2 > root.width / 2;
+                        root.self-bottom = self-view.drag-y + self-view.height / 2 > root.height / 2;
+                        self-view.dragging = false;
+                    }
+                }
+            }
+        }
+        top := Rectangle {
+            y: 0px; width: root.width; height: 44px;
+            background: #0b141ab0;
+            opacity: root.controls ? 1 : 0;
+            animate opacity { duration: 150ms; }
+            status := Text {
+                x: 14px; width: parent.width - 112px; height: parent.height;
+                text: AudioCall.camera-busy ? @tr("Checking camera…") : AudioCall.phase == 3 ? @tr("Calling…") : AudioCall.phase == 4 ? @tr("Connecting…") : AudioCall.time;
+                color: #e9edef; font-size: 13px; vertical-alignment: center;
+                wrap: no-wrap; overflow: elide;
+                accessible-role: text; accessible-label: self.text;
+            }
+            fit := RoundButton {
+                x: parent.width - 84px; y: 5px; width: 34px; icon-size: 18px;
+                fill: root.fill ? #e9edef : transparent; ink: root.fill ? #111b21 : #e9edef;
+                label: root.fill ? @tr("Show the whole picture") : @tr("Fill the window");
+                icon: @image-url("icons/viewer-fit.svg");
+                activated => { root.fill = !root.fill; }
+            }
+            pin := RoundButton {
+                x: parent.width - 44px; y: 5px; width: 34px; icon-size: 18px;
+                fill: root.on-top ? #e9edef : transparent; ink: root.on-top ? #111b21 : #e9edef;
+                label: root.on-top ? @tr("Stop keeping on top") : @tr("Keep on top");
+                icon: @image-url("icons/pin.svg");
+                activated => { root.on-top = !root.on-top; }
+            }
+        }
+        buttons := Rectangle {
+            x: (root.width - self.width) / 2; y: root.height - self.height - 14px;
+            width: 192px; height: 64px; border-radius: 32px;
+            background: #111b21d0;
+            opacity: root.controls ? 1 : 0;
+            animate opacity { duration: 150ms; }
+            camera := RoundButton {
+                x: 12px; y: 8px;
+                enabled: AudioCall.can-mute && !AudioCall.camera-busy;
+                fill: CallVideo.camera-on ? #2a3942 : #e9edef; ink: CallVideo.camera-on ? #e9edef : #111b21;
+                label: CallVideo.camera-on ? @tr("Camera off") : @tr("Camera on");
+                icon: CallVideo.camera-on ? @image-url("icons/call-video.svg") : @image-url("icons/video-off.svg");
+                activated => { AudioCall.action(6); }
+            }
+            mute := RoundButton {
+                x: 72px; y: 8px;
+                enabled: AudioCall.can-mute && !AudioCall.camera-busy;
+                fill: AudioCall.muted ? #e9edef : #2a3942; ink: AudioCall.muted ? #111b21 : #e9edef;
+                label: AudioCall.muted ? @tr("Unmute") : @tr("Mute");
+                icon: AudioCall.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+                activated => { AudioCall.action(4); }
+            }
+            end := RoundButton {
+                x: 132px; y: 8px;
+                fill: #e33f4f; ink: #fff;
+                label: @tr("End call"); icon: @image-url("icons/call-end.svg");
+                activated => { AudioCall.action(3); }
+            }
+        }
+    }
+}

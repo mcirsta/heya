@@ -577,3 +577,67 @@ fn text_follows_the_system_cleartype_setting() {
     }
     ui.hide().unwrap();
 }
+
+/// Draws a synthetic call window. `HEYA_TEST_CALL_WINDOW_IMAGES` keeps the images.
+#[test]
+fn call_window_renders_on_skia_cpu() {
+    use crate::presentation_call_window::tests::{frames, portrait};
+    use crate::ui::{AudioCall, CallVideo, CallWindow};
+    let (adapter, pixels) = platform();
+    let window = CallWindow::new().unwrap();
+    let call = window.global::<AudioCall>();
+    call.set_title("Alex Morgan".into());
+    call.set_initials("AM".into());
+    call.set_time("2:05".into());
+    call.set_phase(5);
+    call.set_video(true);
+    call.set_can_mute(true);
+    window.show().unwrap();
+    for (name, width, height, upright, fill, peer) in [
+        ("portrait", 760, 520, true, false, true),
+        ("portrait-filled", 760, 520, true, true, true),
+        ("landscape", 1280, 720, false, false, true),
+        ("small", 300, 260, false, false, true),
+        ("tall", 360, 640, true, false, true),
+        ("camera-off", 560, 400, true, false, false),
+    ] {
+        window.set_fill(fill);
+        let mut shown = frames(if upright {
+            portrait()
+        } else {
+            crate::fixtures::video_pixels(1.5)
+        });
+        shown.peer_on = peer;
+        shown.remote_number = width as i32;
+        crate::presentation_calling::show_frames(&window.global::<CallVideo>(), &shown);
+        adapter.size.set(PhysicalSize::new(width, height));
+        window.window().dispatch_event(WindowEvent::Resized {
+            size: slint::LogicalSize::new(width as f32, height as f32),
+        });
+        slint::platform::update_timers_and_animations();
+        assert!(matches!(
+            adapter.renderer.render().unwrap(),
+            i_slint_core::renderer::DrawOutcome::Success
+        ));
+        let mut image = pixels.borrow().clone();
+        assert_eq!(image.len(), (width * height * 4) as usize);
+        for pixel in image.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        // The end-call button is drawn in every layout.
+        assert!(
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[..3] == [0xe3, 0x3f, 0x4f]),
+            "{name}"
+        );
+        if let Some(folder) = std::env::var_os("HEYA_TEST_CALL_WINDOW_IMAGES") {
+            image::RgbaImage::from_raw(width, height, image)
+                .unwrap()
+                .save(std::path::Path::new(&folder).join(format!("{name}.png")))
+                .unwrap();
+        }
+    }
+}

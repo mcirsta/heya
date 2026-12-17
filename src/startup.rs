@@ -36,6 +36,15 @@ struct Inner {
 #[derive(Clone)]
 pub struct Trace(Arc<Inner>);
 
+static SHARED: std::sync::OnceLock<Trace> = std::sync::OnceLock::new();
+/// Records in this process's log, if any, from code without a `Trace`. Fixed
+/// categories and timings only: never names, numbers, messages or SDK errors.
+pub fn note(stage: &'static str, detail: &str) {
+    if let Some(trace) = SHARED.get() {
+        trace.record(stage, detail);
+    }
+}
+
 impl Trace {
     pub fn start(path: Option<PathBuf>) -> Self {
         let path = path.or_else(default_log_path);
@@ -54,6 +63,11 @@ impl Trace {
             enabled,
             first_redraw_returned: AtomicBool::new(false),
         }))
+    }
+
+    /// Makes this the log that `note` writes to.
+    pub fn share(&self) {
+        let _ = SHARED.set(self.clone());
     }
 
     pub fn enabled(&self) -> bool {

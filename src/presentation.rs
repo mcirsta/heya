@@ -623,6 +623,8 @@ pub fn attach(
         .and_then(|s| s.parse::<i32>().ok())
         .filter(|p| matches!(p, 1..=6))
     {
+        ui.global::<crate::ui::AudioCall>()
+            .set_separate(std::env::var_os("HEYA_TEST_CALL_WINDOW").is_some());
         crate::presentation_calling::publish(
             ui,
             &crate::calling::Status {

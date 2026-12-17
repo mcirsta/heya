@@ -222,6 +222,7 @@ pub(crate) fn refresh(ui: &AppWindow) {
         slint::Image::default()
     };
     if !same_image(&call.get_avatar(), &image) {
+        crate::presentation_call_window::set_avatar(&image);
         call.set_avatar(image);
     }
 }

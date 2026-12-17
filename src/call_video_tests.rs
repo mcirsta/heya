@@ -41,6 +41,18 @@ async fn roundtrip() {
     .await
     .unwrap()
     .unwrap();
+    for pixels in [
+        frames.borrow().local.clone(),
+        frames.borrow().remote.clone(),
+    ] {
+        let pixels = pixels.unwrap();
+        assert!(
+            pixels.width <= 640 && pixels.height <= 480,
+            "calls send at most 640x480, not {}x{}",
+            pixels.width,
+            pixels.height
+        );
+    }
     tokio::time::timeout(Duration::from_secs(3), worker.camera(false))
         .await
         .unwrap()

@@ -17,6 +17,8 @@ pub fn attach(
     let (commands, requests) = mpsc::channel(8);
     let (stop, stopped) = watch::channel(false);
     bind(ui, commands, stop);
+    ui.global::<AudioCall>()
+        .set_separate(cfg!(target_os = "macos"));
     let (updates, snapshots) = watch::channel(Status::default());
     let (frames, images) = watch::channel(crate::call_video::Frames::default());
     let weak = ui.as_weak();
@@ -103,6 +105,10 @@ pub(crate) fn bind(ui: &AppWindow, commands: mpsc::Sender<Command>, stop: watch:
                 }
                 Command::Camera
             }
+            8 => {
+                crate::presentation_call_window::raise();
+                return;
+            }
             _ => return,
         };
         match commands.try_reserve() {
@@ -176,6 +182,7 @@ pub fn publish(ui: &AppWindow, status: &Status) {
     global.set_video(status.video);
     global.set_camera_busy(status.camera_busy);
     global.set_error(error.into());
+    crate::presentation_call_window::update(ui);
     if before == 2 && matches!(status.phase, 3..=5) {
         ui.invoke_audio_control(0, 3, 0.);
         ui.invoke_video_control(0, 3, 0.);
@@ -197,7 +204,11 @@ pub fn publish(ui: &AppWindow, status: &Status) {
     }
 }
 pub fn publish_video(ui: &AppWindow, frames: &crate::call_video::Frames) {
-    let global = ui.global::<CallVideo>();
+    if !crate::presentation_call_window::publish_video(frames) {
+        show_frames(&ui.global::<CallVideo>(), frames);
+    }
+}
+pub(crate) fn show_frames(global: &CallVideo, frames: &crate::call_video::Frames) {
     let image = |pixels: &Option<std::sync::Arc<crate::photos::Pixels>>| {
         pixels
             .as_ref()

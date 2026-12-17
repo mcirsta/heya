@@ -94,6 +94,23 @@ async fn pump(
         Mode::Preview { silent: false, .. } => "preview",
         Mode::Devices => "devices",
     };
+    if let Mode::Capture(source, _) = &mode {
+        // A clone, so a pause chosen meanwhile still reaches the helper below.
+        let mut controls = controls.clone();
+        tokio::select! {
+            biased;
+            answer = crate::media_permission::request(*source, false) => {
+                answer.map_err(|_| Error::Permission)?;
+            }
+            _ = async {
+                while !matches!(*controls.borrow_and_update(), Desired::Cancel | Desired::Finish) {
+                    if controls.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => return Err(Error::Cancelled),
+        }
+    }
     let mut child = command(name)?.spawn().map_err(|_| Error::Device)?;
     #[cfg(windows)]
     crate::windows_native::tie_helper_to_heya(&child);

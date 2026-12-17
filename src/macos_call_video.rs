@@ -28,14 +28,18 @@ pub struct Video {
 }
 impl Video {
     pub fn new(synthetic: bool) -> Result<Self, Error> {
+        Self::open(i32::from(synthetic))
+    }
+    fn open(source: i32) -> Result<Self, Error> {
         let mut error = 4;
-        let handle = NonNull::new(unsafe { heya_call_video_new(i32::from(synthetic), &mut error) })
-            .ok_or(match error {
+        let handle = NonNull::new(unsafe { heya_call_video_new(source, &mut error) }).ok_or(
+            match error {
                 1 => Error::NoCamera,
                 2 => Error::Permission,
                 3 => Error::Codec,
                 _ => Error::Device,
-            })?;
+            },
+        )?;
         Ok(Self {
             handle,
             buffer: vec![0; MAX_UNIT.max((EDGE * EDGE * 4) as usize)],
@@ -117,6 +121,46 @@ impl Device for Video {
     fn keyframe(&mut self) {
         unsafe {
             heya_call_video_keyframe(self.handle.as_ptr());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Whatever a camera delivers is sent within 640x480, at its own shape.
+    #[test]
+    fn cameras_of_any_size_fit_the_call() {
+        for ((width, height), sent) in [
+            ((3840, 2160), (640, 360)),
+            ((7680, 4320), (640, 360)),
+            ((1920, 1440), (640, 480)),
+            ((1080, 1920), (270, 480)),
+            ((1552, 1552), (480, 480)),
+            ((3440, 1440), (640, 268)),
+            ((640, 480), (640, 480)),
+            ((160, 120), (160, 120)),
+        ] {
+            let mut video = Video::open(width << 16 | height).unwrap();
+            let started = Instant::now();
+            let (mut shown, mut encoded) = (None, false);
+            while shown.is_none() || !encoded {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "{width}x{height} stalled"
+                );
+                for packet in video.poll().unwrap() {
+                    match packet {
+                        Packet::Local(pixels) => shown = Some((pixels.width, pixels.height)),
+                        Packet::Encoded(..) => encoded = true,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(shown, Some(sent), "from {width}x{height}");
         }
     }
 }

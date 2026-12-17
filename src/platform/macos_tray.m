@@ -109,16 +109,21 @@ int heya_window_leave_full_screen(void *view, void (*left)(void)) {
     NSCAssert(NSThread.isMainThread, @"AppKit requires the main thread");
     NSWindow *window = [(__bridge NSView *)view window];
     if (!(window.styleMask & NSWindowStyleMaskFullScreen)) return 0;
-    static id observer;
-    if (observer) return 1;
+    // The main and the call window can both be leaving.
+    static NSHashTable *leaving;
+    if (!leaving) leaving = [NSHashTable weakObjectsHashTable];
+    if ([leaving containsObject:window]) return 1;
+    [leaving addObject:window];
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __block __weak id observer;
+    __weak NSWindow *closing = window;
     observer = [center addObserverForName:NSWindowDidExitFullScreenNotification
                                    object:window
                                     queue:nil
                                usingBlock:^(NSNotification *notification) {
         (void)notification;
         [NSNotificationCenter.defaultCenter removeObserver:observer];
-        observer = nil;
+        [leaving removeObject:closing];
         left();
     }];
     [window toggleFullScreen:nil];
