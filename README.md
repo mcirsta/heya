@@ -465,11 +465,12 @@ zoom and Download. The document (up to 64 MiB) is downloaded and verified into
 memory only, never cached on disk, and its pages are rendered by the same
 sandboxed helper as the document previews. See [PDF viewer](docs/pdf-viewer.md).
 
-The composer **+ → Photos / Documents** opens the native file chooser. Choose up
+The composer **+ → Photos and videos / Files** opens the native file chooser. Choose up
 to 10 files, review the recipient and each caption, then press **Send**. The
 selection is limited to 2 GiB in total. Photos support JPEG/PNG up to 20 MiB and
-32 megapixels and retain their original bytes; choose Documents for other formats
-or an image that should appear as a file. Captions support up to 1,024 characters
+32 megapixels and retain their original bytes; choose Files for other formats
+or an image that should appear as a file. H.264 MP4s up to 100 MiB are sent as
+playable videos, other videos as files. Captions support up to 1,024 characters
 per attachment. Click a thumbnail/name to edit its caption or remove that item.
 The existing text-composer draft is preserved independently. Upload progress is
 nonmodal, so you can keep chatting and scrolling after Send.

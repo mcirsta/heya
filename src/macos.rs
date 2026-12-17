@@ -42,6 +42,7 @@ unsafe extern "C" {
         reply: extern "C" fn(u64, *const *const c_char, usize),
     );
     fn heya_panel_cancel(id: u64);
+    fn heya_file_reference_path(reference: *const c_char, output: *mut c_char, capacity: usize);
     fn heya_pdf_render(
         bytes: *const u8,
         length: usize,
@@ -215,6 +216,28 @@ pub async fn choose(kind: u32, name: &str, folder: Option<&Path>, control: &Cont
         _ = control.cancelled() => Err(Error::Cancelled),
         result = rx => result.map_err(|_| Error::Picker)?,
     }
+}
+
+/// Finder drags name files by ID (`/.file/id=…`), which only Foundation can
+/// resolve. Other paths, and IDs of files that are gone, come back unchanged.
+/// Reads the file system: call it from a worker.
+pub fn file_path(path: PathBuf) -> PathBuf {
+    if !path.as_os_str().as_bytes().starts_with(b"/.file/id=") {
+        return path;
+    }
+    let Ok(reference) = CString::new(path.as_os_str().as_bytes()) else {
+        return path;
+    };
+    let mut resolved = [0 as c_char; libc::PATH_MAX as usize];
+    // The bridge always terminates the output, which is empty on failure.
+    let resolved = unsafe {
+        heya_file_reference_path(reference.as_ptr(), resolved.as_mut_ptr(), resolved.len());
+        CStr::from_ptr(resolved.as_ptr())
+    };
+    if resolved.is_empty() {
+        return path;
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(resolved.to_bytes().to_vec()))
 }
 
 /// Permanently confines this process (Seatbelt profile and resource limits, see

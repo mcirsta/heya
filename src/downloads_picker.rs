@@ -122,9 +122,9 @@ pub async fn open(images: bool, parent: &str, control: &Control) -> Result<Vec<P
             Choice {
                 method: "OpenFile",
                 title: if images {
-                    "Choose photos"
+                    "Choose photos and videos"
                 } else {
-                    "Choose documents"
+                    "Choose files"
                 },
                 name: "",
                 images,
@@ -313,8 +313,14 @@ async fn portal_choice(
             options.insert(
                 "filters",
                 Value::from(vec![(
-                    "JPEG and PNG images",
-                    vec![(1u32, "image/jpeg"), (1u32, "image/png")],
+                    "Photos and videos",
+                    vec![
+                        (1u32, "image/jpeg"),
+                        (1u32, "image/png"),
+                        (1u32, "video/mp4"),
+                        (1u32, "video/x-m4v"),
+                        (1u32, "video/quicktime"),
+                    ],
                 )]),
             );
         }

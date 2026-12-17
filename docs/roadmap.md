@@ -68,7 +68,7 @@ a second sending pipeline.
 The first received-video slice adds explicit inline/expanded playback, pause,
 seek and mute with one finite decoder process and encrypted original caching.
 Linux uses GStreamer; macOS has a native AVFoundation implementation awaiting
-native validation. GIF looping, animated stickers, video notes and video sending
+native validation. GIF looping, animated stickers, and video notes
 remain separate increments. See [video playback](video-playback.md) for bounds,
 teardown and reproducible offscreen checks.
 

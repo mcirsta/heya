@@ -6,6 +6,7 @@ use crate::{
     attachments::{self, Destination, Error, Kind, Staged, Uploader},
     downloads::Control,
     message_actions::Prepared,
+    photos::Pixels,
 };
 use std::{
     fs::Metadata,
@@ -66,6 +67,9 @@ pub async fn stage_input(
         if paths.is_empty() || paths.len() > attachments::MAX_FILES {
             return Err(Error::Limit);
         }
+        // Finder drags arrive as file IDs; name, type and checks need the path.
+        #[cfg(target_os = "macos")]
+        let paths: Vec<PathBuf> = paths.into_iter().map(crate::macos::file_path).collect();
         let mut files = Vec::new();
         let mut total = 0u64;
         for path in &paths {
@@ -81,17 +85,21 @@ pub async fn stage_input(
         let mut prepared_total = 0u64;
         for path in paths {
             cancelled(&control)?;
-            let kind = kind.unwrap_or_else(|| {
-                match path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref()
-                {
-                    Some("jpg" | "jpeg" | "png") => Kind::Photo,
-                    _ => Kind::Document,
+            let extension = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            // Files chosen as Photos and videos, dropped or pasted. Files
+            // chosen as Files are always sent as they are.
+            let kind = match kind {
+                Some(Kind::Photo) | None if crate::outgoing_video::candidate(&extension) => {
+                    Kind::Video
                 }
-            });
+                Some(kind) => kind,
+                None if matches!(extension.as_str(), "jpg" | "jpeg" | "png") => Kind::Photo,
+                None => Kind::Document,
+            };
             let file = prepare(&path, kind, &control)?;
             prepared_total = prepared_total.checked_add(file.size).ok_or(Error::Limit)?;
             if prepared_total > attachments::MAX_BYTES {
@@ -165,12 +173,32 @@ fn prepare(path: &Path, kind: Kind, control: &Control) -> Result<Staged, Error> 
 fn prepare_reader(
     mut input: Box<dyn Read>,
     name: String,
-    kind: Kind,
+    mut kind: Kind,
     control: &Control,
 ) -> Result<Staged, Error> {
-    let (mut width, mut height) = (0, 0);
+    let (mut width, mut height, mut seconds) = (0, 0, 0);
     let mut thumbnail = Vec::new();
     let mut preview = None;
+    if kind == Kind::Video {
+        let mut bytes = Vec::new();
+        (&mut input)
+            .take(crate::video::MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::File)?;
+        cancelled(control)?;
+        let clip = crate::outgoing_video::prepare(&bytes, control);
+        cancelled(control)?;
+        if let Some(clip) = clip {
+            (width, height, seconds) = (clip.width, clip.height, clip.seconds);
+            if let Some(poster) = clip.poster {
+                thumbnail = jpeg_thumbnail(&poster)?;
+                preview = Some(Arc::new(bounded(poster)?));
+            }
+        } else {
+            kind = Kind::Document;
+        }
+        input = Box::new(io::Cursor::new(bytes).chain(input));
+    }
     let photo = if kind == Kind::Photo {
         let mut bytes = Vec::new();
         (&mut input)
@@ -184,22 +212,7 @@ fn prepare_reader(
         let (dimensions, pixels) =
             crate::photos::decode_with_dimensions(&bytes, 512).ok_or(Error::Image)?;
         (width, height) = dimensions;
-        let mut image =
-            image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba.clone())
-                .ok_or(Error::Image)?;
-        for pixel in image.pixels_mut() {
-            let alpha = pixel[3] as u16;
-            for c in 0..3 {
-                pixel[c] = ((pixel[c] as u16 * alpha + 255 * (255 - alpha)) / 255) as u8;
-            }
-            pixel[3] = 255;
-        }
-        let thumb = image::DynamicImage::ImageRgba8(image)
-            .thumbnail(240, 240)
-            .to_rgb8();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut thumbnail, 80)
-            .encode_image(&thumb)
-            .map_err(|_| Error::Image)?;
+        thumbnail = jpeg_thumbnail(&pixels)?;
         preview = Some(Arc::new(pixels));
         Some(bytes)
     } else {
@@ -211,17 +224,15 @@ fn prepare_reader(
             image::ImageFormat::Png => "image/png",
             _ => return Err(Error::Image),
         }
+    } else if kind == Kind::Video {
+        "video/mp4"
     } else {
         mime(&name)
     }
     .to_owned();
     cancelled(control)?;
     let mut blob = tempfile::tempfile().map_err(|_| Error::File)?;
-    let media = if kind == Kind::Photo {
-        MediaType::Image
-    } else {
-        MediaType::Document
-    };
+    let media = media_type(kind);
     let reader: Box<dyn Read> = if let Some(bytes) = photo {
         Box::new(io::Cursor::new(bytes))
     } else {
@@ -273,7 +284,52 @@ fn prepare_reader(
         thumbnail,
         preview,
         voice: None,
+        seconds,
         document,
+    })
+}
+fn media_type(kind: Kind) -> MediaType {
+    match kind {
+        Kind::Photo => MediaType::Image,
+        Kind::Video => MediaType::Video,
+        Kind::Document => MediaType::Document,
+        Kind::Voice => MediaType::Audio,
+    }
+}
+/// The small image embedded in the message, on white where transparent.
+fn jpeg_thumbnail(pixels: &Pixels) -> Result<Vec<u8>, Error> {
+    let mut image = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba.clone())
+        .ok_or(Error::Image)?;
+    for pixel in image.pixels_mut() {
+        let alpha = pixel[3] as u16;
+        for c in 0..3 {
+            pixel[c] = ((pixel[c] as u16 * alpha + 255 * (255 - alpha)) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let thumb = image::DynamicImage::ImageRgba8(image)
+        .thumbnail(240, 240)
+        .to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&thumb)
+        .map_err(|_| Error::Image)?;
+    Ok(jpeg)
+}
+/// A video frame no larger than the review images of photos.
+fn bounded(pixels: Pixels) -> Result<Pixels, Error> {
+    if pixels.width <= 512 && pixels.height <= 512 {
+        return Ok(pixels);
+    }
+    let image =
+        image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba).ok_or(Error::Image)?;
+    let image = image::DynamicImage::ImageRgba8(image)
+        .thumbnail(512, 512)
+        .into_rgba8();
+    Ok(Pixels {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
     })
 }
 fn mime(name: &str) -> &'static str {
@@ -416,11 +472,7 @@ impl Uploader for Uploads {
         });
         let client = self.0.clone();
         let cancel = body.control.clone();
-        let media = match file.kind {
-            Kind::Photo => MediaType::Image,
-            Kind::Document => MediaType::Document,
-            Kind::Voice => MediaType::Audio,
-        };
+        let media = media_type(file.kind);
         let page = file.document.as_ref().map(|d| d.jpeg.clone());
         let key = file.key;
         let (uploaded, thumbnail) = crate::attachment_worker::upload(cancel, async move {
@@ -517,6 +569,25 @@ fn message(
         image.height = Some(file.height);
         image.jpeg_thumbnail = Some(file.thumbnail.clone());
         message.image_message = MessageField::some(image);
+    } else if file.kind == Kind::Video {
+        let mut video = wa::message::VideoMessage::default();
+        video.url = Some(uploaded.url);
+        video.direct_path = Some(uploaded.direct_path);
+        video.media_key = Some(file.key.to_vec());
+        video.file_sha256 = Some(file.hash.to_vec());
+        video.file_enc_sha256 = Some(file.encrypted_hash.to_vec());
+        video.file_length = Some(file.size);
+        video.media_key_timestamp = Some(uploaded.timestamp);
+        video.mimetype = Some(file.mime.clone());
+        video.caption = Some(caption);
+        video.seconds = Some(file.seconds);
+        video.width = Some(file.width);
+        video.height = Some(file.height);
+        video.streaming_sidecar = file.sidecar.clone();
+        if !file.thumbnail.is_empty() {
+            video.jpeg_thumbnail = Some(file.thumbnail.clone());
+        }
+        message.video_message = MessageField::some(video);
     } else {
         let mut doc = wa::message::DocumentMessage::default();
         doc.url = Some(uploaded.url);
@@ -549,10 +620,11 @@ fn message(
         .map_err(|_| Error::Archive)?;
     let (text, content, thumbnail) = crate::protocol_content::extract(&message);
     let text = text.unwrap_or_else(|| {
-        if file.kind == Kind::Voice {
-            "[Audio message]".into()
-        } else {
-            format!("[Photo] {}", content.body.as_deref().unwrap_or(""))
+        let caption = content.body.as_deref().unwrap_or("");
+        match file.kind {
+            Kind::Voice => "[Audio message]".into(),
+            Kind::Video => format!("[Video] {caption}"),
+            _ => format!("[Photo] {caption}"),
         }
     });
     Ok(Prepared {
@@ -631,6 +703,7 @@ pub async fn stage_voice(
             height: 0,
             thumbnail: Vec::new(),
             preview: None,
+            seconds: clip.seconds,
             voice: Some(clip),
             document: None,
         }))

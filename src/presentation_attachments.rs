@@ -194,7 +194,7 @@ pub(crate) fn check_ui() {
     ui.set_attachment_menu(true);
     ui.set_attachment_x(330.);
     ui.set_attachment_y(700.);
-    ElementHandle::find_by_accessible_label(&ui, "Photos")
+    ElementHandle::find_by_accessible_label(&ui, "Photos and videos")
         .next()
         .unwrap()
         .invoke_accessible_default_action();

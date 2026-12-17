@@ -16,6 +16,8 @@ pub const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Photo,
+    /// Sent as a file instead if `outgoing_video` finds it is not playable.
+    Video,
     Document,
     Voice,
 }
@@ -52,7 +54,7 @@ impl Error {
                 "Choose up to 10 files, at most 2 GiB in total. Photos must be under 20 MiB and 32 megapixels."
             }
             Self::Image => {
-                "This photo could not be decoded. Choose a JPEG/PNG image or send it as a document."
+                "This photo could not be decoded. Choose a JPEG/PNG image or send it as a file."
             }
             Self::Changed => {
                 "The file changed while it was being prepared. Please select it again."
@@ -86,6 +88,8 @@ pub struct Staged {
     pub thumbnail: Vec<u8>,
     pub preview: Option<Arc<Pixels>>,
     pub voice: Option<crate::voice_recorder::Clip>,
+    /// Length of a `Kind::Video`.
+    pub seconds: u32,
     /// Page one of an outgoing PDF; `None` sends the document without images.
     pub document: Option<crate::document_thumbnails::Thumbnails>,
 }

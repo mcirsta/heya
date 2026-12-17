@@ -77,6 +77,7 @@ mod message_thumbnails;
 mod message_time;
 mod messaging;
 mod notifications;
+mod outgoing_video;
 mod own_account;
 mod pdf_preview;
 mod pdf_viewer;

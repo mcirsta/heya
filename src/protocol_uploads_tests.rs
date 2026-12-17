@@ -433,3 +433,152 @@ async fn staged_pdf_carries_page_thumbnails_and_failures_still_send() {
         assert!(doc.jpeg_thumbnail.is_none() && doc.page_count.is_none());
     }
 }
+
+/// Finder drags name files by ID, which no path-based file call understands.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn finder_file_references_are_staged_under_their_real_name() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let reference = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::metadata(&path).unwrap().ino();
+        PathBuf::from(format!("/.file/id=6571367.{file}"))
+    };
+    // Arbitrary data, not a valid archive: documents are never interpreted.
+    let logs = reference("Synthetic logs 你好.zip", b"not really a zip");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(20, 10, image::Rgba([30, 150, 200, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let photo = reference("Synthetic.PNG", png.get_ref());
+    assert!(std::fs::symlink_metadata(&logs).is_err());
+    let files = stage_input(
+        attachments::Input::Paths(vec![logs.clone(), photo], None),
+        Control::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(files[0].name, "Synthetic logs 你好.zip");
+    assert_eq!(files[0].mime, "application/zip");
+    assert!(files[0].kind == Kind::Document);
+    assert_eq!(files[1].name, "Synthetic.PNG");
+    assert!(files[1].kind == Kind::Photo);
+
+    std::fs::remove_file(dir.path().join("Synthetic logs 你好.zip")).unwrap();
+    assert!(matches!(
+        stage_input(
+            attachments::Input::Paths(vec![logs], None),
+            Control::default()
+        )
+        .await,
+        Err(Error::File)
+    ));
+}
+
+#[tokio::test]
+async fn unplayable_videos_are_sent_as_unchanged_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["Clip 你好.mp4", "Clip.MOV"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"synthetic, not a video").unwrap();
+        for kind in [Some(Kind::Photo), None, Some(Kind::Document)] {
+            let input = attachments::Input::Paths(vec![path.clone()], kind);
+            let file = stage_input(input, Control::default())
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(file.kind, Kind::Document);
+            assert_eq!(file.name, name);
+            let mut output = Vec::new();
+            whatsapp_rust::wacore::download::DownloadUtils::decrypt_stream_to_writer_with_hashes(
+                test_reader(file.clone()),
+                &file.key,
+                MediaType::Document,
+                Some(&file.encrypted_hash),
+                Some(&file.hash),
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(output, b"synthetic, not a video");
+        }
+    }
+}
+
+fn check_video(file: &Arc<Staged>, original: &[u8]) {
+    assert_eq!(file.kind, Kind::Video);
+    let destination = Destination {
+        chat: 1,
+        title: "Synthetic recipient".into(),
+        owner: String::new(),
+        reply: None,
+    };
+    let sent = prepared(file, "Caption 👩🏽‍💻".into(), &destination);
+    assert_eq!(sent.text, "[Video] Caption 👩🏽‍💻");
+    assert!(sent.content.video.is_some() && sent.content.has_attachment);
+    let proto = codec::message_decode(&sent.raw).unwrap();
+    let video = &proto.video_message;
+    assert_eq!(video.mimetype.as_deref(), Some("video/mp4"));
+    assert_eq!(video.caption.as_deref(), Some("Caption 👩🏽‍💻"));
+    assert_eq!(video.file_length, Some(original.len() as u64));
+    assert!(video.seconds.is_some_and(|s| s > 0));
+    let mut output = Vec::new();
+    whatsapp_rust::wacore::download::DownloadUtils::decrypt_stream_to_writer_with_hashes(
+        test_reader(file.clone()),
+        &file.key,
+        MediaType::Video,
+        Some(&file.encrypted_hash),
+        Some(&file.hash),
+        &mut output,
+    )
+    .unwrap();
+    assert!(output == original, "videos are never recompressed");
+}
+
+/// `HEYA_TEST_VIDEO_FILE` names a synthetic H.264 MP4, 320x180 for 2 seconds.
+#[tokio::test]
+#[ignore = "needs a synthetic clip in HEYA_TEST_VIDEO_FILE"]
+async fn h264_mp4_becomes_a_playable_video_with_a_poster() {
+    let path = PathBuf::from(std::env::var_os("HEYA_TEST_VIDEO_FILE").unwrap());
+    let original = std::fs::read(&path).unwrap();
+    for kind in [Some(Kind::Photo), None] {
+        let input = attachments::Input::Paths(vec![path.clone()], kind);
+        let file = stage_input(input, Control::default())
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!((file.width, file.height, file.seconds), (320, 180, 2));
+        assert!(file.preview.is_some());
+        assert_eq!(
+            image::guess_format(&file.thumbnail).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+        check_video(&file, &original);
+    }
+    let as_file = stage(vec![path], Kind::Document, Control::default())
+        .await
+        .unwrap();
+    assert_eq!(as_file[0].kind, Kind::Document, "Files keeps it a file");
+}
+
+/// Windows encodes its own clip, so its decoder is checked on every run.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_h264_mp4_becomes_a_playable_video_with_a_poster() {
+    let original = crate::windows_video::tests::synthetic_mp4(crate::windows_video::tests::Clip {
+        width: 320,
+        height: 180,
+        seconds: 2,
+        audio: true,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Synthetic.mp4");
+    std::fs::write(&path, &original).unwrap();
+    let files = stage(vec![path], Kind::Photo, Control::default())
+        .await
+        .unwrap();
+    assert_eq!((files[0].width, files[0].height), (320, 180));
+    assert!(files[0].preview.is_some());
+    check_video(&files[0], &original);
+}

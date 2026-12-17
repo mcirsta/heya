@@ -257,10 +257,13 @@ void heya_panel_begin(uint64_t identifier, uint32_t kind, const char *name,
             open.canChooseFiles = kind != 3;
             open.allowsMultipleSelection = kind != 3;
             open.title = kind == 3 ? @"Choose download folder" :
-                         kind == 2 ? @"Choose photos" : @"Choose documents";
+                         kind == 2 ? @"Choose photos and videos" : @"Choose files";
             if (kind == 2) {
-                // Restrict to the formats the attachment decoder accepts.
-                open.allowedContentTypes = @[UTTypeJPEG, UTTypePNG];
+                // The photo formats Heya decodes, and videos. Those it cannot
+                // send as a playable video are sent as files.
+                open.allowedContentTypes =
+                    @[UTTypeJPEG, UTTypePNG, UTTypeMPEG4Movie, UTTypeQuickTimeMovie,
+                      [UTType typeWithFilenameExtension:@"m4v"]];
                 open.allowsOtherFileTypes = NO;
             }
             panel = open;
@@ -294,6 +297,17 @@ void heya_panel_begin(uint64_t identifier, uint32_t kind, const char *name,
             [NSApp activateIgnoringOtherApps:YES];
             [panel beginWithCompletionHandler:completion];
         }
+    }
+}
+
+// Any thread. Leaves `output` empty when the file no longer exists.
+void heya_file_reference_path(const char *reference, char *output, size_t capacity) {
+    output[0] = 0;
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:reference];
+        NSURL *url = path ? [NSURL URLWithString:[@"file://" stringByAppendingString:path]] : nil;
+        NSURL *file = url.isFileReferenceURL ? url.filePathURL : nil;
+        if (file && ![file getFileSystemRepresentation:output maxLength:capacity]) output[0] = 0;
     }
 }
 

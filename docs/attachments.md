@@ -1,6 +1,6 @@
 # Sending files and photos
 
-The composer + menu offers Photos and Documents. The Linux OpenFile portal
+The composer + menu offers Photos and videos, and Files. The Linux OpenFile portal
 supports selecting up to ten files; Heya then shows the recipient, previews,
 names, sizes and per-file captions. Send is explicit. Selecting/removing files
 and editing captions does not change the separate text-composer draft. A captured
@@ -9,13 +9,22 @@ silently replace it during upload.
 
 Photos accept JPEG/PNG originals up to 20 MiB and 32 megapixels. They are sent
 without recompression. Their small JPEG thumbnail and orientation-aware review
-image are generated locally. Documents preserve arbitrary original file bytes;
-an image chosen as Document uses a document message. The selection is limited
-to 2 GiB in total, with a ten-minute timeout for each upload. Captions are limited
+image are generated locally. Files accepts any type and preserves its original
+bytes; an image or video chosen there uses a document message.
+
+A chosen, dropped or pasted video (`.mp4`, `.m4v`, `.mov`) is sent as a playable
+video, unchanged, when it is an MP4 of at most 100 MiB with H.264 pictures and
+AAC or no sound, and Heya's own decoder can read its first frame. That frame is
+the review image and embedded thumbnail. Other videos, such as QuickTime or HEVC
+ones, are sent unchanged as files: Heya does not convert video. Linux builds
+without the media feature cannot decode, so they send MP4s without a thumbnail.
+Sending to a real account and playback by recipients are not yet verified.
+
+The selection is limited to 2 GiB in total, with a ten-minute timeout for each upload. Captions are limited
 to 1,024 Unicode characters; over-limit text is retained and rejected rather
 than silently shortened. These are Heya policies, not reverse-engineered WhatsApp
 limits. Recorded [voice messages](voice-messages.md) now reuse this transfer/outbox path.
-Image editing, video-message sending and persistent attachment-review drafts
+Image editing, video conversion and persistent attachment-review drafts
 remain separate work.
 
 PDF documents up to 16 MiB carry a page-one preview, in the sizes WhatsApp Web
@@ -36,8 +45,10 @@ the macOS Quartz path has not been built or run.
 The composer also accepts Ctrl+V (Command+V on macOS) or Shift+Insert for
 clipboard photos/files, and native file drops. File lists take precedence over
 clipboard thumbnails; plain paths copied as text stay text. JPEG/PNG files are
-staged as photos and other dropped/pasted files as documents. A single drop is
-collected into one bounded review, with repeated paths removed. Both routes
+staged as photos, MP4s as videos and other dropped/pasted files as documents. A single drop is
+collected into one bounded review, with repeated paths removed. Finder names
+dropped files by ID (`file:///.file/id=…`); on macOS the preparation worker
+resolves each to its path before reading its name, type and contents. Both routes
 reuse the same encrypted staging, review and explicit Send operation. The
 recipient is captured before asynchronous work, and the separate text draft is
 preserved. An existing attachment review or recording must be finished first.

@@ -59,8 +59,8 @@ impl Dialog {
     fn title(self) -> &'static str {
         match self {
             Dialog::Save => "Save attachment",
-            Dialog::Documents => "Choose documents",
-            Dialog::Photos => "Choose photos",
+            Dialog::Documents => "Choose files",
+            Dialog::Photos => "Choose photos and videos",
             Dialog::Folder => "Choose download folder",
         }
     }
@@ -230,8 +230,10 @@ unsafe fn show(
         file.SetTitle(PCWSTR(title.as_ptr()))
             .map_err(|_| Error::Picker)?;
         // Kept alive until Show returns: the dialog keeps these pointers.
-        let photos: Vec<u16> = "Photos (JPEG, PNG)\0".encode_utf16().collect();
-        let pattern: Vec<u16> = "*.jpg;*.jpeg;*.png\0".encode_utf16().collect();
+        let photos: Vec<u16> = "Photos and videos\0".encode_utf16().collect();
+        let pattern: Vec<u16> = "*.jpg;*.jpeg;*.png;*.mp4;*.m4v;*.mov\0"
+            .encode_utf16()
+            .collect();
         if dialog == Dialog::Photos {
             file.SetFileTypes(&[COMDLG_FILTERSPEC {
                 pszName: PCWSTR(photos.as_ptr()),
