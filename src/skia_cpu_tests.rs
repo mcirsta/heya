@@ -641,3 +641,93 @@ fn call_window_renders_on_skia_cpu() {
         }
     }
 }
+
+/// Draws the doodle strength setting. `HEYA_TEST_DOODLE_IMAGES` keeps the images.
+#[test]
+fn doodle_strength_changes_its_preview() {
+    let (adapter, pixels) = platform();
+    let ui = crate::AppWindow::new().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _tasks = crate::presentation_preferences::attach(
+        &ui,
+        &runtime,
+        Default::default(),
+        None,
+        "Synthetic settings",
+    );
+    ui.set_settings_open(true);
+    ui.show().unwrap();
+    for (width, height) in [(1200, 800), (520, 800)] {
+        adapter.size.set(PhysicalSize::new(width, height));
+        ui.window().dispatch_event(WindowEvent::Resized {
+            size: slint::LogicalSize::new(width as f32, height as f32),
+        });
+        let mut previous = None;
+        for strength in [0, 100, 300] {
+            ui.invoke_preference_changed("wallpaper_strength".into(), strength);
+            ui.invoke_refresh_settings();
+            slint::platform::update_timers_and_animations();
+            let _ = adapter.renderer.render().unwrap();
+            let mut image = pixels.borrow().clone();
+            for pixel in image.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            assert_ne!(previous.as_ref(), Some(&image), "{width} at {strength}%");
+            previous = Some(image.clone());
+            if let Some(folder) = std::env::var_os("HEYA_TEST_DOODLE_IMAGES") {
+                image::RgbaImage::from_raw(width, height, image)
+                    .unwrap()
+                    .save(std::path::Path::new(&folder).join(format!("{width}-{strength}.png")))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// Every state of the deletion dialog, drawn. `HEYA_TEST_ERASE_IMAGES` keeps
+/// the images.
+#[test]
+fn deletion_dialog_fits_and_draws_each_state() {
+    let (adapter, pixels) = platform();
+    let ui = crate::AppWindow::new().unwrap();
+    ui.set_storage_erase(true);
+    ui.set_storage_dialog(true);
+    ui.show().unwrap();
+    for (width, height) in [(1000, 700), (520, 480)] {
+        adapter.size.set(PhysicalSize::new(width, height));
+        ui.window().dispatch_event(WindowEvent::Resized {
+            size: slint::LogicalSize::new(width as f32, height as f32),
+        });
+        let mut previous = None;
+        for (name, busy, failed) in [
+            ("ask", false, false),
+            ("busy", true, false),
+            ("failed", false, true),
+        ] {
+            ui.set_storage_busy(busy);
+            ui.set_storage_first_run(failed);
+            ui.set_storage_error(
+                if failed {
+                    crate::connection::Failure::Erase.message()
+                } else {
+                    ""
+                }
+                .into(),
+            );
+            slint::platform::update_timers_and_animations();
+            let _ = adapter.renderer.render().unwrap();
+            let mut image = pixels.borrow().clone();
+            for pixel in image.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            assert_ne!(previous.as_ref(), Some(&image), "{name}");
+            previous = Some(image.clone());
+            if let Some(folder) = std::env::var_os("HEYA_TEST_ERASE_IMAGES") {
+                image::RgbaImage::from_raw(width, height, image)
+                    .unwrap()
+                    .save(std::path::Path::new(&folder).join(format!("{width}-{name}.png")))
+                    .unwrap();
+            }
+        }
+    }
+}

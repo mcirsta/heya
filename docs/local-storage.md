@@ -29,6 +29,36 @@ between attempts. Cancel connection/window close stops that wait. A dismissed
 unlock prompt, denied access, missing key, malformed key or database error is
 terminal and requires an explicit retry; plaintext mode bypasses this entirely.
 
+## Deleting everything
+
+**Settings → System → Delete all local data** starts Heya over on this computer.
+After confirmation Heya saves a marker (`delete-all-data` beside the profile),
+shuts down normally and restarts. The new process deletes, before it opens its
+log, settings or databases and before it looks for another instance:
+
+- the keys in the OS key store, unless the profile is unencrypted;
+- the profile (`default-v2`: session, chats, drafts, unsent messages, cached
+  media) and the pre-release `default` profile;
+- `settings.json` and `window-state.json`, the start-at-login entry if Heya's
+  setting added it and, on macOS, Heya's user defaults;
+- Heya's own startup logs on macOS and Windows.
+
+The marker goes last. A deletion that was interrupted or failed is finished by
+the next start; until then Heya opens nothing and only offers to quit. The
+profile lock is held throughout, and its empty `session.lock` stays behind. If
+the key store refuses to forget a key, the data is still deleted and the startup
+log says so; that key no longer opens anything.
+
+Downloads, exported logs, logs written with `--startup-trace`, backups and
+snapshots are not touched, and files are deleted rather than overwritten. Heya
+does not unlink itself: the old entry stays under **Linked devices** on the phone
+until removed there, or use **Unlink** in Settings → Account first. After linking
+again, the phone decides how much history it sends; older messages, media,
+drafts and unsent messages may not return.
+
+`src/erase_tests.rs` covers this with synthetic profiles and a synthetic key
+store, not a real one.
+
 ## What the archive keeps
 
 Besides messages and their protocol envelopes, the archive caches media inside

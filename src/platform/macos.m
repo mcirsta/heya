@@ -497,6 +497,14 @@ void heya_window_save(void *view, uint32_t normal, uint32_t flags) {
         [defaults setInteger:flags forKey:@"HeyaMainWindowMode"];
 }
 
+void heya_defaults_forget(void) {
+    @autoreleasepool {
+        // A program outside an app bundle has its defaults under its own name.
+        NSString *domain = NSBundle.mainBundle.bundleIdentifier ?: NSProcessInfo.processInfo.processName;
+        [NSUserDefaults.standardUserDefaults removePersistentDomainForName:domain];
+    }
+}
+
 // A call's window keeps its own frame, apart from the main window's. Returns 1
 // with the restored content size, or 0 if it had none.
 int heya_call_window_prepare(void *view, double *size) {

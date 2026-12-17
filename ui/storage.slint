@@ -5,6 +5,7 @@ import { ScrollView } from "std-widgets.slint";
 
 export component StorageDialog inherits Rectangle {
     in property <bool> first-run;
+    in property <bool> erase;
     in-out property <bool> encrypted: true;
     in property <bool> busy;
     in property <string> error;
@@ -47,17 +48,17 @@ export component StorageDialog inherits Rectangle {
                             }
                         }
                         Text {
-                            text: root.busy ? @tr("Updating local data…") : root.first-run ? @tr("Local data protection") : root.encrypted ? @tr("Turn encryption on?") : @tr("Turn encryption off?");
+                            text: root.erase ? (root.busy ? @tr("Restarting…") : root.first-run ? @tr("Data not deleted") : @tr("Delete all local data?")) : root.busy ? @tr("Updating local data…") : root.first-run ? @tr("Local data protection") : root.encrypted ? @tr("Turn encryption on?") : @tr("Turn encryption off?");
                             color: Theme.text; font-size: 20px; font-weight: 600;
                             vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1;
                         }
                     }
                     notice := Text {
-                        text: root.error != "" ? root.error : root.busy ? @tr("Your saved data is being converted safely.") : root.first-run ? (root.encrypted ? @tr("Encryption protects your saved chats and sign-in details using the OS key store.") : @tr("Unencrypted data needs no key store, but anyone with access to Heya’s data folder can read it.")) : root.encrypted ? @tr("Heya will restart and encrypt your saved chats and sign-in details using the OS key store.") : @tr("Heya will restart and store your chats and sign-in details without encryption.");
+                        text: root.error != "" ? root.error : root.erase ? (root.busy ? @tr("Heya is closing. It deletes its data as it starts again.") : @tr("Heya restarts and permanently deletes its chats, drafts, unsent messages, settings and sign-in details from this computer. Files you downloaded stay.\n\nYou then link your phone again. WhatsApp sends recent chats, but older messages and media may not come back. On your phone, remove the old Heya from Linked devices.")) : root.busy ? @tr("Your saved data is being converted safely.") : root.first-run ? (root.encrypted ? @tr("Encryption protects your saved chats and sign-in details using the OS key store.") : @tr("Unencrypted data needs no key store, but anyone with access to Heya’s data folder can read it.")) : root.encrypted ? @tr("Heya will restart and encrypt your saved chats and sign-in details using the OS key store.") : @tr("Heya will restart and store your chats and sign-in details without encryption.");
                         color: Theme.secondary; font-size: Metrics.body; wrap: word-wrap;
                         accessible-role: text; accessible-label: self.text;
                     }
-                    if root.first-run && !root.busy && root.error == "": Rectangle {
+                    if root.first-run && !root.erase && !root.busy && root.error == "": Rectangle {
                         height: 60px; border-radius: 12px; background: Theme.surface;
                         Text {
                             x: 16px; width: parent.width - 88px; height: parent.height;
@@ -78,7 +79,7 @@ export component StorageDialog inherits Rectangle {
                             activated => { root.close(); }
                         }
                         if root.error == "": confirm := SessionButton {
-                            label: root.first-run ? @tr("Continue") : @tr("Restart Heya");
+                            label: root.erase ? @tr("Delete and restart") : root.first-run ? @tr("Continue") : @tr("Restart Heya");
                             horizontal-stretch: 1;
                             activated => { root.confirm(); }
                         }

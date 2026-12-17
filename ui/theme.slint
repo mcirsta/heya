@@ -65,6 +65,8 @@ export global Theme {
     in property <string> font-family: "Inter";
     in property <string> emoji-font: "Noto Color Emoji";
     in property <bool> show-wallpaper: true;
+    // 1 is the theme's own doodle opacity.
+    in property <float> wallpaper-strength: 1;
     // The app supplies pixels decoded on its startup worker. The embedded
     // default also keeps the standalone Slint preview usable.
     in property <image> wallpaper-image: @image-url("assets/wallpaper.png");
@@ -95,7 +97,7 @@ export global Theme {
     out property <color> row-shadow: #0000001f;
     // doodle_ink() evaluated for the default chat backgrounds. The SVG itself
     // retains its per-path opacity, so the tile stays faint in either theme.
-    out property <color> wallpaper-ink: custom ? colors.wallpaper-ink : is-dark ? #ffffff29 : #1e1e1e1d;
+    out property <color> wallpaper-ink: (custom ? colors.wallpaper-ink : is-dark ? #ffffff29 : #1e1e1e1d).transparentize(1 - root.wallpaper-strength);
     public pure function raised-edge(fill: color) -> brush {
         return Theme.is-dark ? fill.mix(Theme.text, 0.872) : fill.mix(#ffffff, 0.52);
     }

@@ -14,6 +14,10 @@ pub use mode::{Mode, Status, change_mode, configure, status};
 pub trait SecretVault {
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, Failure>;
     fn write(&self, key: &[u8]) -> Result<(), Failure>;
+    /// Forgets the key. A vault that has none succeeds.
+    fn remove(&self) -> Result<(), Failure> {
+        Ok(())
+    }
 }
 
 struct DesktopVault<'a> {
@@ -43,6 +47,36 @@ impl SecretVault for DesktopVault<'_> {
         self.entry()?
             .set_secret(encode_key(key)?.as_bytes())
             .map_err(keyring_failure)
+    }
+
+    fn remove(&self) -> Result<(), Failure> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(keyring_failure(error)),
+        }
+    }
+}
+
+/// Deletes Heya's key and the two of the pre-release profile.
+pub struct EveryKey;
+impl SecretVault for EveryKey {
+    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, Failure> {
+        desktop_vault().read()
+    }
+    fn write(&self, key: &[u8]) -> Result<(), Failure> {
+        desktop_vault().write(key)
+    }
+    fn remove(&self) -> Result<(), Failure> {
+        ["master-v1", "session-v1", "archive-v1"]
+            .map(|name| {
+                DesktopVault {
+                    name,
+                    ..desktop_vault()
+                }
+                .remove()
+            })
+            .into_iter()
+            .collect()
     }
 }
 
@@ -134,7 +168,7 @@ pub struct SessionFiles {
     _lock: DirectoryLock,
 }
 
-struct DirectoryLock(File);
+pub(crate) struct DirectoryLock(File);
 impl Drop for DirectoryLock {
     fn drop(&mut self) {
         // A forked helper can briefly inherit this open file description before
@@ -147,6 +181,7 @@ impl Drop for DirectoryLock {
 // Pre-release storage reset: the former profile used two independent keyring
 // items. Keep it untouched; this profile uses one master key on every platform.
 const PROFILE_DIRECTORY: &str = "default-v2";
+pub(crate) const LOCK_FILE: &str = "session.lock";
 
 pub fn prepare() -> Result<Arc<SessionFiles>, Failure> {
     prepare_at(&profile_directory()?, &desktop_vault())
@@ -158,10 +193,22 @@ fn desktop_vault() -> DesktopVault<'static> {
         name: "master-v1",
     }
 }
-fn profile_directory() -> Result<PathBuf, Failure> {
+pub(crate) fn profile_directory() -> Result<PathBuf, Failure> {
     directories::ProjectDirs::from("org", "heya", "Heya")
         .map(|p| p.data_local_dir().join(PROFILE_DIRECTORY))
         .ok_or(Failure::DataDirectory)
+}
+
+/// False only where the key store was certainly never used.
+pub(crate) fn may_have_key(directory: &Path) -> bool {
+    mode::read(directory).map_or(true, |state| {
+        state.configured && state.mode == Mode::Encrypted
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn status_at(directory: &Path) -> Result<Status, Failure> {
+    mode::read(directory)
 }
 
 /// Startup probes only file presence. A first launch does not create keys or a
@@ -226,7 +273,7 @@ pub(crate) fn prepare_at(
     }))
 }
 
-fn lock_directory(directory: &Path) -> Result<DirectoryLock, Failure> {
+pub(crate) fn lock_directory(directory: &Path) -> Result<DirectoryLock, Failure> {
     fs::create_dir_all(directory).map_err(|_| Failure::DataDirectory)?;
     #[cfg(unix)]
     {
@@ -236,7 +283,7 @@ fn lock_directory(directory: &Path) -> Result<DirectoryLock, Failure> {
     }
     #[cfg(windows)]
     crate::windows_files::restrict_to_user(directory).map_err(|_| Failure::DataDirectory)?;
-    let lock = private_file(&directory.join("session.lock"))?;
+    let lock = private_file(&directory.join(LOCK_FILE))?;
     lock.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => Failure::AlreadyRunning,
         std::fs::TryLockError::Error(_) => Failure::DataDirectory,
@@ -317,6 +364,10 @@ pub(crate) mod tests {
         }
         fn write(&self, key: &[u8]) -> Result<(), Failure> {
             *self.0.borrow_mut() = Some(key.to_vec());
+            Ok(())
+        }
+        fn remove(&self) -> Result<(), Failure> {
+            *self.0.borrow_mut() = None;
             Ok(())
         }
     }

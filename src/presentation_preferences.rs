@@ -133,6 +133,10 @@ pub fn attach(
                 ui.invoke_open_storage_choice(value == 1);
                 return;
             }
+            if key == "delete_all_data" {
+                ui.invoke_open_erase_choice();
+                return;
+            }
             if key == "connection" {
                 if matches!(ui.get_connection_state(), 1..=6) {
                     ui.invoke_disconnect_account();
@@ -220,7 +224,9 @@ pub fn attach(
             };
             if changed {
                 apply(&ui, &settings);
-                if key != "input_volume" && key != "output_volume" {
+                // Rebuilding the rows would end a slider's drag.
+                if !["input_volume", "output_volume", "wallpaper_strength"].contains(&key.as_str())
+                {
                     refresh(&ui, &settings);
                 }
                 tx.send_replace(settings.clone());
@@ -316,6 +322,7 @@ fn apply(ui: &AppWindow, preferences: &Preferences) {
         .into(),
     );
     theme.set_show_wallpaper(preferences.show_wallpaper);
+    theme.set_wallpaper_strength(preferences.wallpaper_strength as f32 / 100.);
     ui.set_auto_download_photos(preferences.auto_download_photos);
     ui.set_enter_sends(preferences.enter_sends);
     ui.set_show_shortcut_hint(preferences.show_shortcut_hint);
@@ -709,6 +716,15 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                     "Proxy",
                     "Configure a proxy for the connection and media downloads.",
                 ),
+                SettingRow {
+                    action: "Delete…".into(),
+                    ..row(
+                        "delete_all_data",
+                        "Delete all local data",
+                        "Remove Heya's chats, settings and sign-in details from this computer and start again.",
+                        4,
+                    )
+                },
             ],
         ),
         (
@@ -839,6 +855,20 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
             ],
         ),
     ];
+    if p.show_wallpaper {
+        sections[0].1.insert(
+            3,
+            SettingRow {
+                value: p.wallpaper_strength as i32,
+                ..row(
+                    "wallpaper_strength",
+                    "Doodle strength",
+                    "How clearly the doodles show. 100% is the theme's usual look.",
+                    6,
+                )
+            },
+        );
+    }
     if crate::log_export::available()
         && let Some((_, rows)) = sections.iter_mut().find(|(title, _)| *title == "About")
     {
@@ -1324,6 +1354,34 @@ pub(crate) fn check_ui(runtime: &tokio::runtime::Runtime) {
     assert!(!ui.get_show_shortcut_hint());
     ui.invoke_preference_changed("show_wallpaper".into(), 0);
     assert!(!ui.global::<Theme>().get_show_wallpaper());
+    let strength_rows = || {
+        let sections: Vec<SettingRow> = ui
+            .get_settings_sections()
+            .iter()
+            .flat_map(|section| section.rows.iter().collect::<Vec<_>>())
+            .collect();
+        sections
+            .iter()
+            .filter(|row| row.key == "wallpaper_strength")
+            .count()
+    };
+    assert_eq!(strength_rows(), 0, "nothing to adjust without doodles");
+    ui.invoke_preference_changed("show_wallpaper".into(), 1);
+    assert_eq!(strength_rows(), 1);
+    let theme = ui.global::<Theme>();
+    for dark in [false, true] {
+        theme.set_dark(dark);
+        ui.invoke_preference_changed("wallpaper_strength".into(), 100);
+        let usual = theme.get_wallpaper_ink();
+        for (percent, expected) in [(0, 0), (50, usual.alpha() / 2), (300, usual.alpha() * 3)] {
+            ui.invoke_preference_changed("wallpaper_strength".into(), percent);
+            let ink = theme.get_wallpaper_ink();
+            assert!(ink.alpha().abs_diff(expected) <= 1, "{percent}%");
+            assert_eq!((ink.red(), ink.blue()), (usual.red(), usual.blue()));
+        }
+        ui.invoke_preference_changed("wallpaper_strength".into(), 100);
+        assert_eq!(theme.get_wallpaper_ink(), usual);
+    }
     // Opening a modal or settings must take focus away from the draft.
     ui.set_new_chat_open(true);
     let _ = element(&ui, "NewChatDialog::dialog");

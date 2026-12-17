@@ -410,7 +410,10 @@ export component AppWindow inherits Window {
     in-out property <bool> storage-target: true;
     in-out property <bool> storage-busy;
     in-out property <string> storage-error;
+    // The storage dialog asks about deleting all local data instead.
+    in-out property <bool> storage-erase;
     callback open-storage-choice(bool);
+    callback open-erase-choice();
     callback confirm-storage-choice();
     callback close-storage-choice();
     callback preference-changed(string, int);
@@ -1806,6 +1809,7 @@ export component AppWindow inherits Window {
         }
         if root.storage-dialog: StorageDialog {
             first-run: root.storage-first-run;
+            erase: root.storage-erase;
             encrypted <=> root.storage-target;
             busy: root.storage-busy;
             error: root.storage-error;

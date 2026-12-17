@@ -23,6 +23,9 @@ pub const THEMES: &[&str] = &[
     "Tokyo Night",
 ];
 
+/// The settings slider in `ui/settings.slint` ends here too.
+pub const MAX_WALLPAPER_STRENGTH: u32 = 300;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -34,6 +37,8 @@ pub struct Preferences {
     pub enter_sends: bool,
     pub show_shortcut_hint: bool,
     pub show_wallpaper: bool,
+    /// Opacity of the doodles, in percent of the theme's own.
+    pub wallpaper_strength: u32,
     pub auto_download_photos: bool,
     pub send_receipts: bool,
     pub notifications: bool,
@@ -66,6 +71,7 @@ impl Default for Preferences {
             enter_sends: true,
             show_shortcut_hint: true,
             show_wallpaper: true,
+            wallpaper_strength: 100,
             auto_download_photos: true,
             send_receipts: true,
             notifications: true,
@@ -90,6 +96,9 @@ impl Preferences {
         }
         if !["System", "Inter"].contains(&self.font.as_str()) {
             return Err("Unknown font");
+        }
+        if self.wallpaper_strength > MAX_WALLPAPER_STRENGTH {
+            return Err("Invalid wallpaper strength");
         }
         if !self.audio.valid() || !self.download_directory.is_absolute() {
             return Err("Invalid media settings");
@@ -147,6 +156,9 @@ impl Preferences {
                     _ => &mut self.tray_hint_shown,
                 };
                 *field = value == 1;
+            }
+            "wallpaper_strength" if (0..=MAX_WALLPAPER_STRENGTH as i32).contains(&value) => {
+                self.wallpaper_strength = value as u32
             }
             "input_volume" if (0..=100).contains(&value) => self.audio.input_volume = value as u32,
             "output_volume" if (0..=100).contains(&value) => {
@@ -242,6 +254,10 @@ mod tests {
         assert!(settings.change("input_volume", 65));
         assert!(settings.change("output_volume", 35));
         assert!(!settings.change("input_volume", 101));
+        assert_eq!(settings.wallpaper_strength, 100);
+        assert!(!settings.change("wallpaper_strength", -5));
+        assert!(!settings.change("wallpaper_strength", 305));
+        assert!(settings.change("wallpaper_strength", 300));
         for index in 0..THEMES.len() {
             assert!(settings.change("theme", index as i32));
             save(&path, &settings).unwrap();
@@ -285,7 +301,12 @@ mod tests {
         settings.version = 2;
         assert!(save(&path, &settings).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), previous);
-        for invalid in ["{broken", "{\"version\":2}", "{\"theme\":\"missing\"}"] {
+        for invalid in [
+            "{broken",
+            "{\"version\":2}",
+            "{\"theme\":\"missing\"}",
+            "{\"wallpaper_strength\":301}",
+        ] {
             std::fs::write(&path, invalid).unwrap();
             assert!(load(&path).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);

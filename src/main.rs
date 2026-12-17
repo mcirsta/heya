@@ -33,6 +33,7 @@ mod domain;
 mod downloads;
 mod downloads_file;
 mod downloads_picker;
+mod erase;
 mod fixtures;
 #[cfg(any(target_os = "linux", windows))]
 mod font_emoji;
@@ -214,6 +215,7 @@ mod windows_video;
 mod windows_wasapi;
 mod zip_store;
 
+use connection::Failure;
 use slint::ComponentHandle;
 use std::{path::PathBuf, time::Duration};
 
@@ -403,6 +405,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(options) = options? else {
         return Ok(());
     };
+    // Before the log, settings, databases and other instances.
+    let erased = (!options.demo).then(erase::run_if_requested).flatten();
     let trace = startup::Trace::start(options.startup_trace.clone());
     trace.install_panic_hook();
     trace.share();
@@ -427,7 +431,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     #[cfg(target_os = "macos")]
     trace.record("system", &macos::startup_system_info());
-    let result = run(options, &trace);
+    if let Some(erased) = &erased {
+        trace.record(
+            "delete_all_data",
+            match erased {
+                Ok(erase::Erased { key_removed: true }) => "ok",
+                Ok(_) => "ok; the key store kept its unused key",
+                Err(Failure::AlreadyRunning) => "failed; another Heya holds the data",
+                Err(_) => "failed; will retry at the next start",
+            },
+        );
+    }
+    let erase_failed = matches!(erased, Some(Err(_)));
+    let result = run(options, &trace, erase_failed);
     #[cfg(windows)]
     if result.is_err() {
         windows_native::attach_console_for_output();
@@ -443,7 +459,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::error::Error>> {
+fn run(
+    options: Options,
+    trace: &startup::Trace,
+    erase_failed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     trace.record("runtime_create", "begin");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -550,6 +570,11 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
                 window_saved,
             )
         }))?;
+    let storage_status = if erase_failed {
+        Some(Err(Failure::Erase))
+    } else {
+        storage_status
+    };
     let (mut preferences, preferences_path, preferences_status) = preferences;
     let wallpaper = wallpaper?;
     if let Some(theme) = options.theme {
@@ -648,6 +673,7 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
             options.offline,
             current_preferences.clone(),
             options.change_storage,
+            erase_failed,
         )
     };
     trace.record("presentation_attach", "ok");
@@ -883,12 +909,17 @@ fn run(options: Options, trace: &startup::Trace) -> Result<(), Box<dyn std::erro
     if let Some(error) = capture_error.borrow_mut().take() {
         return Err(std::io::Error::other(error).into());
     }
-    if let Some(mode) = storage_restart.0.get() {
+    let erase = storage_restart
+        .erase
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if erase || storage_restart.mode.get().is_some() {
         let mut restart = std::process::Command::new(std::env::current_exe()?);
-        restart.arg("--change-storage").arg(match mode {
-            storage::Mode::Encrypted => "encrypted",
-            storage::Mode::Unencrypted => "unencrypted",
-        });
+        if let Some(mode) = storage_restart.mode.get() {
+            restart.arg("--change-storage").arg(match mode {
+                storage::Mode::Encrypted => "encrypted",
+                storage::Mode::Unencrypted => "unencrypted",
+            });
+        }
         if options.offline {
             restart.arg("--offline");
         }

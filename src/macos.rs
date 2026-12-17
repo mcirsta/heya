@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn heya_window_restore(view: *mut c_void, size: *mut f64) -> u32;
     fn heya_window_save(view: *mut c_void, normal: u32, flags: u32);
     fn heya_dock_badge(count: u32);
+    fn heya_defaults_forget();
     fn heya_window_report(
         view: *mut c_void,
         surroundings: bool,
@@ -59,6 +60,12 @@ unsafe extern "C" {
     fn heya_pdf_confine() -> i32;
     fn heya_process_footprint(pid: i32) -> u64;
     fn heya_native_free(bytes: *mut c_void);
+}
+
+/// Window frames, the last folders of file panels and whatever else macOS keeps
+/// in Heya's user defaults. Called before AppKit starts.
+pub fn forget_defaults() {
+    unsafe { heya_defaults_forget() };
 }
 
 /// Called only from Slint's main-thread event callback.

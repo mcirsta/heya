@@ -279,12 +279,16 @@ pub fn attach(
     offline: bool,
     preferences: watch::Receiver<crate::preferences::Preferences>,
     change_storage: Option<crate::storage::Mode>,
+    // Data that should have been deleted is left: open nothing.
+    blocked: bool,
 ) -> JoinHandle<()> {
     let (requests, mut receiver) = watch::channel(Request::Idle);
-    requests.send_replace(Request::startup(
-        offline,
-        preferences.borrow().connect_automatically,
-    ));
+    if !blocked {
+        requests.send_replace(Request::startup(
+            offline,
+            preferences.borrow().connect_automatically,
+        ));
+    }
     let desired = receiver.clone();
     let (updates, snapshots) = watch::channel(Snapshot::new(Phase::Idle));
     publish(ui, &snapshots.borrow());

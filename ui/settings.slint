@@ -1,13 +1,14 @@
 import { ScrollView, ListView, AboutSlint, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { IconButton } from "components.slint";
+import { IconButton, Wallpaper } from "components.slint";
 
 export struct AudioDeviceRow {id:string,name:string,input:bool}
 export struct SettingRow {
     key: string,
     title: string,
     description: string,
-    // 0 switch, 1 choice, 2 unfinished, 3 information, 4 action, 5 volume
+    // 0 switch, 1 choice, 2 unfinished, 3 information, 4 action, 5 volume,
+    // 6 doodle strength with a preview
     kind: int,
     options: [string],
     value: int,
@@ -207,7 +208,8 @@ component SettingsRow inherits Rectangle {
     in property <SettingRow> entry;
     callback changed(string, int);
     private property <bool> stacked: self.width < 400px;
-    height: max(30px, labels.preferred-height) + (stacked && entry.kind != 3 ? 38px : 0px) + 10px;
+    private property <length> controls-height: max(30px, labels.preferred-height) + (stacked && entry.kind != 3 ? 38px : 0px) + 10px;
+    height: root.controls-height + (entry.kind == 6 ? 106px : 0px);
     labels := VerticalLayout {
         x: 0px;
         y: 0px;
@@ -260,11 +262,24 @@ component SettingsRow inherits Rectangle {
             slider:=Slider {minimum:0;maximum:100;value:root.entry.value;accessible-label:root.entry.title;changed(value)=>{root.changed(root.entry.key,round(value));}}
             Text{width:38px;text:round(slider.value) + "%";color:Theme.secondary;vertical-alignment:center;font-size:12px;}
         }
+        if root.entry.kind == 6: HorizontalLayout {
+            // Steps of 5, so the usual 100% is easy to find again.
+            property <int> strength: round(strength-slider.value / 5) * 5;
+            spacing:8px;
+            strength-slider:=Slider {minimum:0;maximum:300;step:5;value:root.entry.value;accessible-label:root.entry.title;changed(value)=>{root.changed(root.entry.key,round(value / 5) * 5);}}
+            Text{width:38px;text:parent.strength + "%";color:Theme.secondary;vertical-alignment:center;font-size:12px;}
+        }
         if root.entry.kind == 4: SoftButton {
             x: parent.width - self.width;
             text: root.entry.action;
             activated => { root.changed(root.entry.key,0); }
         }
+    }
+    // The chat is hidden behind the settings, so show the result here.
+    if root.entry.kind == 6: preview := Wallpaper {
+        x: 0px; y: root.controls-height;
+        width: root.width; height: 96px;
+        border-radius: 10px; border-width: 1px; border-color: Theme.outline;
     }
 }
 

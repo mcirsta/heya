@@ -24,6 +24,7 @@ pub enum Failure {
     LogoutUnconfirmed,
     StorageConversion,
     StorageCleanup,
+    Erase,
 }
 
 impl Failure {
@@ -34,6 +35,9 @@ impl Failure {
             }
             Self::StorageCleanup => {
                 "Could not finish storage cleanup; check folder permissions and restart Heya."
+            }
+            Self::Erase => {
+                "Heya could not delete all of its data, and has not opened what is left. Check the folder permissions and that no other Heya is open. Then quit and open Heya again to finish."
             }
             Self::Archive => {
                 "The chat archive could not be opened or saved. Check free space, permissions and the keyring if encryption is enabled. Unconfirmed sends have been retained."
