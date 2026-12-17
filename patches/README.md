@@ -151,6 +151,22 @@ change adds the `Win32_UI_WindowsAndMessaging` feature of the `windows` crate
 the renderer already uses. See [docs/windows.md](../docs/windows.md#text).
 Local, not submitted.
 
+## First frame of a macOS window
+
+`vendor/wgpu-hal` is the published wgpu-hal 30.0.1 crate with its MIT/Apache
+notices, without its lockfile. [wgpu-hal-first-frame.patch](wgpu-hal-first-frame.patch)
+backports wgpu's own [fix](https://github.com/gfx-rs/wgpu/pull/10302) (merged
+20 October 2026). On macOS, wgpu refused to draw while AppKit reported the window
+as not visible, which includes a window not shown yet. Slint draws its first frame
+then, and kept the window fully transparent until a later frame succeeded. Now
+wgpu refuses only once the window has been visible. Other platforms compile the
+same code as before.
+
+wgpu 30.0.2 lacks the fix; wgpu 31 has it. Remove this copy when Heya moves to the
+first tagged Slint that renders with wgpu 31, expected in 1.20. To reproduce,
+unpack the crates.io `wgpu-hal-30.0.1` source, delete `Cargo.lock` and apply the
+patch with `patch -p1`.
+
 ## Native clipboard URI lists
 
 `vendor/arboard` is the published arboard 3.6.1 crate, including its MIT/Apache

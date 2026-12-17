@@ -171,8 +171,8 @@ static void windowSurroundings(NSWindow *window, char *output, size_t capacity) 
 
 // What draws the window and whether it can be seen. Slint's GPU renderer draws
 // into a CAMetalLayer, its CPU renderer into a plain one. Slint keeps a window at
-// alpha 0 until its first GPU frame, which wgpu refuses while AppKit reports the
-// window occluded. Excludes titles and other applications. `surroundings` also
+// alpha 0 if the GPU frame it draws before showing it fails, until one succeeds
+// (see patches/wgpu-hal-first-frame.patch). Excludes titles and other applications. `surroundings` also
 // asks the window server, which is too slow for every sample.
 void heya_window_report(void *view, bool surroundings, char *output, size_t capacity) {
     NSCAssert(NSThread.isMainThread, @"AppKit requires the main thread");

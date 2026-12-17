@@ -229,10 +229,13 @@ up to a minute: one for each change, and one at 1, 5, 15 and 60 s if nothing did
   without naming any application;
 - `display_asleep`, `session_locked` and `session_on_console`.
 
-Slint keeps a new window at alpha 0 until its first GPU frame, and wgpu draws none
-while AppKit reports the window occluded. On an Intel iMac with macOS 15.8.3 a
-fully transparent window was still reported visible unless another window covered
-it. Why an M4 Mac showed only the Dock icon is not known yet.
+Up to alpha.7 wgpu refused the frame Slint draws before showing a window, so Slint
+kept the window at alpha 0 until macOS reported it visible and a later frame
+succeeded. `vendor/wgpu-hal` now has wgpu's fix. On an Intel iMac with macOS 15 a
+fully transparent window was still reported visible unless other windows covered
+it, so there the bug alone did not hide a window for good. Why an M4 Mac showed only
+the Dock icon is not proven: no log of a failed start exists. Heya can also open
+behind other windows when macOS does not activate it; that is separate.
 The log excludes account data,
 message content, QR payloads, arbitrary command-line arguments and panic payloads.
 GUI initialization errors include their platform error; panics record the last

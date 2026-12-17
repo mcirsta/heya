@@ -250,6 +250,25 @@
         }
       ]
     },
+    "wgpu-hal": {
+      "repository": "https://github.com/gfx-rs/wgpu",
+      "package_version": "30.0.1",
+      "crate_sha256": "b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58",
+      "role": "GPU layer of Slint's Skia renderer; macOS first-frame fix only",
+      "license": "MIT OR Apache-2.0",
+      "patches": [
+        {
+          "path": "patches/wgpu-hal-first-frame.patch",
+          "sha256": "58306183ebb35d920cac46b2c6e66febd8159c88782bd3c65e39edc48dd880bc",
+          "crate": "wgpu-hal",
+          "vendored_path": "vendor/wgpu-hal",
+          "status": "upstream PR 10302, merged; in wgpu 31, not in 30.0.2",
+          "reason": "macOS: wgpu refused the frame drawn before a window is shown, so Slint kept the window transparent until a later one",
+          "upstream_url": "https://github.com/gfx-rs/wgpu/pull/10302",
+          "upstream_commit": "05ae83af5ed55e826b91ea339f4210d586dfa337"
+        }
+      ]
+    },
     "fastframe-visual-assets": {
       "repository": "https://github.com/crmne/fastframe",
       "revision": "491f7194d555578bf75e2ce9706b2b2b4d42cf31",

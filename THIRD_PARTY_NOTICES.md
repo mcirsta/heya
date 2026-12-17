@@ -188,6 +188,12 @@ amalgamation is Copyright 2008-2020 Zetetic LLC under the BSD-style license in
 Windows CNG crypto provider is the only addition; see
 [patches/libsqlite3-sys-windows-cng.patch](patches/libsqlite3-sys-windows-cng.patch).
 
+## wgpu GPU layer
+
+`vendor/wgpu-hal` is the crates.io wgpu-hal 30.0.1 crate (gfx-rs/wgpu, MIT or
+Apache-2.0, notices in the folder) with wgpu's own macOS first-frame fix, recorded
+in `patches/wgpu-hal-first-frame.patch`.
+
 ## CMake build helper
 
 `vendor/cmake` is the crates.io cmake 0.1.58 crate (rust-lang/cmake-rs),
