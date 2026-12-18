@@ -69,6 +69,7 @@ fn cc_macos() {
         "CoreMedia",
         "CoreImage",
         "QuartzCore",
+        "Security",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

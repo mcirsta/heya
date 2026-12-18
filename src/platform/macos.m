@@ -7,6 +7,7 @@
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -495,6 +496,22 @@ void heya_window_save(void *view, uint32_t normal, uint32_t flags) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if ([defaults integerForKey:@"HeyaMainWindowMode"] != flags)
         [defaults setInteger:flags forKey:@"HeyaMainWindowMode"];
+}
+
+// Finding an item without its password needs no permission; deleting it needs
+// none either. Reading the password would ask for the user's.
+int32_t heya_keychain_delete(const char *service, const char *account) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    SecKeychainItemRef item = NULL;
+    OSStatus status = SecKeychainFindGenericPassword(NULL, (UInt32)strlen(service), service,
+        (UInt32)strlen(account), account, NULL, NULL, &item);
+    if (status == errSecSuccess) {
+        status = SecKeychainItemDelete(item);
+        CFRelease(item);
+    }
+#pragma clang diagnostic pop
+    return status;
 }
 
 void heya_defaults_forget(void) {

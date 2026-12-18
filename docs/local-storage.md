@@ -49,6 +49,13 @@ profile lock is held throughout, and its empty `session.lock` stays behind. If
 the key store refuses to forget a key, the data is still deleted and the startup
 log says so; that key no longer opens anything.
 
+On macOS each Heya build is new to the Keychain, because Heya has no Developer ID
+signature, so reading a key saved by an earlier build asks for the user's
+password. Deleting needs no secret: Heya finds its items without reading them and
+deletes them, with no prompt (`SecKeychainItemDelete`; alpha.8 read each key
+first and asked about two times per key). Linux and Windows delete through the
+`keyring` crate; an unlocked Secret Service collection is needed on Linux.
+
 Downloads, exported logs, logs written with `--startup-trace`, backups and
 snapshots are not touched, and files are deleted rather than overwritten. Heya
 does not unlink itself: the old entry stays under **Linked devices** on the phone

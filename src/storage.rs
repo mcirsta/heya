@@ -50,6 +50,17 @@ impl SecretVault for DesktopVault<'_> {
     }
 
     fn remove(&self) -> Result<(), Failure> {
+        // keyring reads the secret before deleting it, and reading asks for
+        // the user's password whenever this build is not the one that saved it.
+        #[cfg(target_os = "macos")]
+        return match crate::macos::delete_keychain_item(self.service, self.name) {
+            // errSecItemNotFound
+            0 | -25300 => Ok(()),
+            // errSecNotAvailable / errSecInteractionNotAllowed
+            -25291 | -25308 => Err(Failure::KeyringUnavailable),
+            _ => Err(Failure::Keyring),
+        };
+        #[cfg(not(target_os = "macos"))]
         match self.entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(keyring_failure(error)),
@@ -609,6 +620,34 @@ pub(crate) mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// Run by hand: macOS must not ask for a password. The entry is saved by
+    /// the `security` tool, so to this test program it is another app's, as
+    /// a key saved by the previous Heya build is to an updated one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "uses the login keychain; adds and deletes a disposable entry"]
+    fn another_programs_keychain_entry_is_deleted_without_its_secret() {
+        let name = format!("probe-{}", std::process::id());
+        let service = "org.heya.Heya.integration-tests";
+        let security = |args: &[&str]| {
+            std::process::Command::new("/usr/bin/security")
+                .args(args)
+                .args(["-s", service, "-a", &name])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(security(&["add-generic-password", "-w", "synthetic"]));
+        let vault = DesktopVault {
+            service,
+            name: &name,
+        };
+        assert_eq!(vault.remove(), Ok(()));
+        assert!(!security(&["find-generic-password"]));
+        assert_eq!(vault.remove(), Ok(()), "a missing entry is already removed");
     }
 
     #[test]

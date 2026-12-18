@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn heya_window_save(view: *mut c_void, normal: u32, flags: u32);
     fn heya_dock_badge(count: u32);
     fn heya_defaults_forget();
+    fn heya_keychain_delete(service: *const c_char, account: *const c_char) -> i32;
     fn heya_window_report(
         view: *mut c_void,
         surroundings: bool,
@@ -60,6 +61,15 @@ unsafe extern "C" {
     fn heya_pdf_confine() -> i32;
     fn heya_process_footprint(pid: i32) -> u64;
     fn heya_native_free(bytes: *mut c_void);
+}
+
+/// Deletes a generic password of the default keychain without reading it, so
+/// macOS does not ask for the user's password. Returns the OSStatus.
+pub fn delete_keychain_item(service: &str, account: &str) -> i32 {
+    let (Ok(service), Ok(account)) = (CString::new(service), CString::new(account)) else {
+        return -50; // errSecParam
+    };
+    unsafe { heya_keychain_delete(service.as_ptr(), account.as_ptr()) }
 }
 
 /// Window frames, the last folders of file panels and whatever else macOS keeps
