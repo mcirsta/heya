@@ -3,6 +3,8 @@
 //! is still reading the question. Other systems have nothing to ask here.
 use crate::voice_recorder::Input;
 
+// Only macOS refuses a device here, so only it constructs one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
     Microphone,
