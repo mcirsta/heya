@@ -72,8 +72,15 @@ installed (Arch: `gst-plugins-bad`); otherwise use headphones. Both branches use
 ringing does not make all subsequent audio late. Speaker preroll cannot block
 microphone startup.
 
-macOS uses AVAudioEngine with Core Audio device selection, native voice processing
-and microphone permission in the application bundle. It does not load GStreamer.
+macOS uses one Voice Processing I/O audio unit for both directions, so Apple's
+echo canceller sees what the call plays. The microphone is its input element (1)
+and the speaker its output element (0), set before initialization as Apple
+documents and Chromium's macOS capture does; both sides use 16 kHz mono and other
+apps are not ducked. Lock-free rings carry PCM between the realtime callbacks and
+the helper; a late reader drops old microphone audio rather than adding latency.
+An earlier AVAudioEngine version left about 10 dB more echo on an iMac and
+reported a variable multichannel format whose downmix was silence. Microphone
+permission comes from the application bundle. It does not load GStreamer.
 Windows uses WASAPI shared streams on the communications devices, in the
 communications category (driver voice processing where offered) and opted out of
 ducking; Heya adds no echo cancellation of its own
