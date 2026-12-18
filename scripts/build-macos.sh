@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a standalone, ad hoc signed macOS bundle and optional testing DMG.
+# Build a standalone, signed (ad hoc unless an identity is found) macOS bundle and optional testing DMG.
 set -eu
 cd "$(dirname "$0")/.."
 if [ "$(uname -s)" != Darwin ]; then
@@ -65,7 +65,28 @@ info={
 with (pathlib.Path(bundle)/'Contents/Info.plist').open('wb') as f:plistlib.dump(info,f)
 PY
 plutil -lint "$heya_bundle/Contents/Info.plist"
-codesign --force --sign - "$heya_bundle"
+# An ad hoc signature is the binary's hash, so every rebuild is a new app to the
+# Keychain and to privacy permissions. A stable identity keeps both across
+# rebuilds. HEYA_SIGN_IDENTITY names one ("-" forces ad hoc); otherwise a
+# "Heya Local Signing" certificate in the user's keychains is used if present.
+heya_identity=${HEYA_SIGN_IDENTITY-}
+if [ -z "$heya_identity" ]; then
+    heya_identity=-
+    # By SHA-1: a self-signed certificate is untrusted, and its hash still
+    # selects it unambiguously.
+    heya_local=$(security find-identity -p codesigning 2>/dev/null |
+        awk '/"Heya Local Signing"/ { print $2; exit }')
+    if [ -n "$heya_local" ]; then
+        heya_identity=$heya_local
+    fi
+fi
+if [ "$heya_identity" = - ]; then
+    codesign --force --sign - "$heya_bundle"
+    echo "Signed ad hoc: rebuilds ask again for the Keychain key and permissions"
+else
+    codesign --force --timestamp=none --sign "$heya_identity" "$heya_bundle"
+    echo "Signed with \"$heya_identity\""
+fi
 codesign --verify --deep --strict "$heya_bundle"
 python3 - "$heya_bundle/Contents/MacOS/heya" "$MACOSX_DEPLOYMENT_TARGET" <<'PY'
 import re,subprocess,sys

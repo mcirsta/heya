@@ -28,6 +28,18 @@ microphone and camera permission descriptions. The unbundled Cargo executable
 cannot request those permissions. Video calls use AVFoundation capture and
 VideoToolbox H.264 encoding/decoding; they do not add a GStreamer dependency.
 
+An ad hoc signature is the binary's hash, so macOS treats every rebuild as a new
+app: it asks for the login password before the build reads the key an earlier
+build saved, and asks again for microphone and camera access. To keep both
+across rebuilds, create a self-signed code-signing certificate once: in Keychain
+Access choose **Certificate Assistant → Create a Certificate…**, name it
+`Heya Local Signing`, Identity Type **Self Signed Root**, Certificate Type
+**Code Signing**. The build script signs with it when present (without a
+timestamp server); `HEYA_SIGN_IDENTITY` names another identity, and
+`HEYA_SIGN_IDENTITY=-` forces ad hoc. The first build signed this way is still
+new to macOS and prompts once more; the first signing may also ask to use the
+certificate's key (choose **Always Allow**). CI and published DMGs stay ad hoc.
+
 Install the bundle in Applications to make it available to macOS as a handler
 for `whatsapp:` links. macOS can open Heya or deliver the link to its running
 window. Choose **Settings → System → WhatsApp links → Make default** in Heya

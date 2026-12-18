@@ -51,7 +51,8 @@ log says so; that key no longer opens anything.
 
 On macOS each Heya build is new to the Keychain, because Heya has no Developer ID
 signature, so reading a key saved by an earlier build asks for the user's
-password. Deleting needs no secret: Heya finds its items without reading them and
+password; a build signed with a stable local certificate does not (see
+[macOS](macos.md)). Deleting needs no secret: Heya finds its items without reading them and
 deletes them, with no prompt (`SecKeychainItemDelete`; alpha.8 read each key
 first and asked about two times per key). Linux and Windows delete through the
 `keyring` crate; an unlocked Secret Service collection is needed on Linux.
