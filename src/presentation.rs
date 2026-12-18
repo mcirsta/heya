@@ -1614,6 +1614,7 @@ mod tests {
         crate::presentation_audio::check_ui();
         crate::presentation_calling::check_ui();
         crate::presentation_calling::workflow_tests::check_ui_flow(&runtime);
+        crate::presentation_settings_io::check_microphone_test_ui(&runtime);
         crate::presentation_video::check_ui();
         crate::presentation_hover_tests::check_ui();
         crate::presentation_hover_tests::check_action_flows();

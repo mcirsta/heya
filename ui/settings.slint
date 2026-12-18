@@ -8,13 +8,25 @@ export struct SettingRow {
     title: string,
     description: string,
     // 0 switch, 1 choice, 2 unfinished, 3 information, 4 action, 5 volume,
-    // 6 doodle strength with a preview
+    // 6 doodle strength with a preview, 7 microphone test with a level meter
     kind: int,
     options: [string],
     value: int,
     action: string,
 }
 export struct SettingSection { title: string, rows: [SettingRow] }
+
+// Live state of the one microphone test; the backend owns it.
+export global MicrophoneTest {
+    // 0 idle, 1 asking for permission, 2 opening, 3 listening
+    in property <int> phase;
+    // Peak of the latest frame, 0 to 100 on a 60 dB scale.
+    in property <int> level;
+    // Replaces the row's description while not empty.
+    in property <string> status;
+    // Exact silence: the meter is marked as a problem.
+    in property <bool> silent;
+}
 
 export component SoftButton inherits Rectangle {
     in property <string> text;
@@ -209,7 +221,8 @@ component SettingsRow inherits Rectangle {
     callback changed(string, int);
     private property <bool> stacked: self.width < 400px;
     private property <length> controls-height: max(30px, labels.preferred-height) + (stacked && entry.kind != 3 ? 38px : 0px) + 10px;
-    height: root.controls-height + (entry.kind == 6 ? 106px : 0px);
+    private property <string> description: entry.kind == 7 && MicrophoneTest.status != "" ? MicrophoneTest.status : entry.description;
+    height: root.controls-height + (entry.kind == 6 ? 106px : entry.kind == 7 ? 18px : 0px);
     labels := VerticalLayout {
         x: 0px;
         y: 0px;
@@ -224,9 +237,9 @@ component SettingsRow inherits Rectangle {
             wrap: word-wrap;
         }
 
-        if root.entry.description != "": Text {
-            text: root.entry.description;
-            color: Theme.secondary;
+        if root.description != "": Text {
+            text: root.description;
+            color: root.entry.kind == 7 && MicrophoneTest.silent ? Theme.text : Theme.secondary;
             font-size: 12.5px;
             wrap: word-wrap;
         }
@@ -273,6 +286,33 @@ component SettingsRow inherits Rectangle {
             x: parent.width - self.width;
             text: root.entry.action;
             activated => { root.changed(root.entry.key,0); }
+        }
+        if root.entry.kind == 7: SoftButton {
+            x: parent.width - self.width;
+            text: MicrophoneTest.phase == 0 ? root.entry.action : @tr("Stop test");
+            activated => { root.changed(root.entry.key,0); }
+        }
+    }
+    if root.entry.kind == 7: Rectangle {
+        x: 0px; y: root.controls-height + 2px;
+        width: root.width; height: 8px;
+        border-radius: 4px;
+        background: Theme.selected;
+        accessible-role: progress-indicator;
+        accessible-label: @tr("Microphone level");
+        accessible-value: MicrophoneTest.level + "%";
+        Rectangle {
+            x: 0px;
+            width: MicrophoneTest.phase == 3 ? parent.width * MicrophoneTest.level / 100 : 0px;
+            height: parent.height;
+            border-radius: parent.border-radius;
+            background: Theme.accent;
+            animate width { duration: 60ms; }
+        }
+        if MicrophoneTest.silent: Rectangle {
+            border-radius: parent.border-radius;
+            border-width: 1px;
+            border-color: #e45b63;
         }
     }
     // The chat is hidden behind the settings, so show the result here.

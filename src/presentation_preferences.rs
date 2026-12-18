@@ -50,7 +50,8 @@ pub fn attach(
     ui.set_settings_status(status.into());
     let (tx, mut rx) = watch::channel(settings.borrow().clone());
     let current = tx.subscribe();
-    let (operations, operation_task) = crate::presentation_settings_io::attach(ui, runtime);
+    let (operations, microphone_test, operation_task) =
+        crate::presentation_settings_io::attach(ui, runtime);
     {
         let tx = tx.clone();
         let settings = settings.clone();
@@ -126,6 +127,30 @@ pub fn attach(
                             }.into());
                         });
                     });
+                }
+                return;
+            }
+            if key == "microphone_test" {
+                use crate::microphone_test::Command;
+                let command = if ui.global::<crate::ui::MicrophoneTest>().get_phase() != 0 {
+                    Command::Stop
+                } else if ui.global::<crate::ui::AudioCall>().get_phase() != 0 {
+                    ui.global::<crate::ui::MicrophoneTest>()
+                        .set_status("End the call to test the microphone.".into());
+                    return;
+                } else {
+                    Command::Start {
+                        settings: settings.borrow().audio.clone(),
+                        input: if ui.get_demo_mode() {
+                            crate::voice_recorder::Input::Synthetic
+                        } else {
+                            crate::voice_recorder::Input::Microphone
+                        },
+                    }
+                };
+                if microphone_test.try_send(command).is_err() {
+                    ui.global::<crate::ui::MicrophoneTest>()
+                        .set_status("The microphone test is busy. Try again.".into());
                 }
                 return;
             }
@@ -559,6 +584,15 @@ fn refresh(ui: &AppWindow, p: &Preferences) {
                                 "Recording volume",
                                 "Level applied to new voice recordings.",
                                 5,
+                            )
+                        },
+                        SettingRow {
+                            action: "Test microphone".into(),
+                            ..row(
+                                "microphone_test",
+                                "Microphone test",
+                                "Speak to see the level a call would send. Nothing is recorded or played.",
+                                7,
                             )
                         },
                     ]);

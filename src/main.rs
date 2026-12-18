@@ -78,6 +78,7 @@ mod message_navigation;
 mod message_thumbnails;
 mod message_time;
 mod messaging;
+mod microphone_test;
 mod notifications;
 mod outgoing_video;
 mod own_account;
