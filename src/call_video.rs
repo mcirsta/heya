@@ -582,7 +582,9 @@ fn emit(out: &mut impl Write, tag: u8, pixels: Pixels) -> Result<(), Error> {
         .and_then(|_| out.write_all(&pixels.rgba))
         .map_err(|_| Error::Device)
 }
+// Tests turn synthetic pictures on every build, with or without a camera.
 #[cfg(any(
+    test,
     target_os = "macos",
     windows,
     all(target_os = "linux", feature = "media-gstreamer")
